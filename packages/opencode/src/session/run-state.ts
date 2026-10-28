@@ -9,10 +9,25 @@ import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
 
+/** Options for cancel. `cascade: false` interrupts only the session's own
+ * runner: no descendant session is touched, and no background job is cancelled
+ * — neither subagent jobs nor the session's own background shells. Abort (HTTP
+ * session.abort, the TUI's double esc) uses this; stopping a subagent is
+ * agent_stop's job and stopping a shell is shell_kill's. A job left running
+ * this way reports back through the existing completion notices, and that
+ * notice wakes the session for another turn — an aborted session with a live
+ * shell or subagent can start running again on its own when the job finishes.
+ * Teardown callers (agent_stop, session removal, workspace warp) keep the
+ * default cascade, which cancels every running job whose owner is the session
+ * or one of its descendants and then every runner in that tree. */
+export interface CancelOptions {
+  cascade?: boolean
+}
+
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
   /** Resolves with what the cancel found, as Runner.cancel does; `Idle` when there was no runner. */
-  readonly cancel: (sessionID: SessionID) => Effect.Effect<Runner.StateTag>
+  readonly cancel: (sessionID: SessionID, options?: CancelOptions) => Effect.Effect<Runner.StateTag>
   readonly ensureRunning: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -86,9 +101,12 @@ const layer = Layer.effect(
       if (existing?.busy) yield* busyError(sessionID)
     })
 
-    const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID) {
-      const owners = new Set<string>([sessionID])
+    const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID, options?: CancelOptions) {
       const data = yield* InstanceState.get(state)
+      const existing = data.runners.get(sessionID)
+      const stopRoot = existing ? existing.cancel : status.set(sessionID, { type: "idle" }).pipe(Effect.as("Idle" as const))
+      if (options?.cascade === false) return yield* stopRoot
+      const owners = new Set<string>([sessionID])
       const expandPersistedDescendants = Effect.fnUntraced(function* () {
         // Walk persisted SQLite parent_id edges so child sessions resumed via
         // agent_send after a restart (without a process-local agent job) are
@@ -117,16 +135,9 @@ const layer = Layer.effect(
         const tags = yield* Effect.forEach(runners, (item) => item.cancel, { concurrency: "unbounded" })
         return { jobs, total: jobs + tags.filter((tag) => tag !== "Idle").length }
       })
-      const existing = data.runners.get(sessionID)
       // Stop both the producer and jobs/descendants that could wake it. An
       // admission already committed by the producer may miss the first snapshot.
-      const [stopped, firstPass] = yield* Effect.all(
-        [
-          existing ? existing.cancel : status.set(sessionID, { type: "idle" }).pipe(Effect.as("Idle" as const)),
-          stopTree(false),
-        ],
-        { concurrency: "unbounded" },
-      )
+      const [stopped, firstPass] = yield* Effect.all([stopRoot, stopTree(false)], { concurrency: "unbounded" })
       // Re-check the tree until a fresh snapshot finds zero active work. Include
       // root's own Runner only when background jobs were cancelled in this tree
       // (a racing shell job's deliverAsync can re-wake root, whereas an external
