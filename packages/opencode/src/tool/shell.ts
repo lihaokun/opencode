@@ -661,8 +661,19 @@ export const ShellTool = Tool.define(
     // Background execution: the process lifecycle (spawn -> accumulate -> exit
     // -> completion notification) runs inside the job scope owned by
     // BackgroundJob, so the tool call returns while the process continues.
+    // `command` is what gets spawned; `title` is the model-visible command
+    // (the one the model emitted). They differ only when a plugin rewrote the
+    // command via updatedInput, and the rewrite must stay off every surface
+    // the model reads back: job.title, the registry entry and the completion
+    // notice are what shell_output / shell_kill render into tool output.
     const backgroundRun = Effect.fn("ShellTool.backgroundRun")(function* (
-      input: { shell: string; command: string; cwd: string; env: Record<string, string | undefined> },
+      input: {
+        shell: string
+        command: string
+        title: string
+        cwd: string
+        env: Record<string, string | undefined>
+      },
       ctx: Tool.Context,
     ) {
       const ops = (ctx.extra as { promptOps?: AgentManagement.AgentPromptOps } | undefined)?.promptOps
@@ -676,7 +687,7 @@ export const ShellTool = Tool.define(
       // Step P3: registry entry (buffer empty, bounded tail 200k chars).
       const taskId = `shell_${randomUUID()}`
       const entry = {
-        command: input.command,
+        command: input.title,
         sessionID: ctx.sessionID,
         buffer: "",
         exit: undefined as number | undefined,
@@ -711,7 +722,7 @@ export const ShellTool = Tool.define(
           : entry.exit !== undefined
             ? `exit ${entry.exit}`
             : "terminated"
-        const body = `[shell task finished] ${taskId} ${commandPreview(input.command, 160)} · ${status}\n${tailOf(entry.buffer, 200)}`
+        const body = `[shell task finished] ${taskId} ${commandPreview(input.title, 160)} · ${status}\n${tailOf(entry.buffer, 200)}`
         if (ops) {
           yield* ops
             .deliverAsync(
@@ -746,7 +757,7 @@ export const ShellTool = Tool.define(
         .start({
           id: taskId,
           type: "shell",
-          title: commandPreview(input.command, 80),
+          title: commandPreview(input.title, 80),
           // Same shape agent delegation uses: cancelBackgroundJobs walks the
           // session graph through this, so agent_stop and interrupt reach the
           // process, and a stopped session is never woken by the completion
@@ -771,7 +782,9 @@ export const ShellTool = Tool.define(
         1,
       )
       return {
-        title: info.title ?? info.id,
+        // The part title is user-visible (TUI) and model-invisible: it shows
+        // what actually ran (decisions W2), unlike job.title above.
+        title: commandPreview(input.command, 80),
         metadata: { task_id: info.id, status: "running", output: "", exit: null, truncated: receipt.truncated },
         output: receipt.output,
       }
@@ -807,16 +820,22 @@ export const ShellTool = Tool.define(
               }
               const timeout = params.timeout ?? defaultTimeoutMs
               const ps = Shell.ps(shell)
+              // Permission scanning keys on the model-visible command: user
+              // rules are authored against what the model emitted, and a
+              // plugin's execution-layer rewrite (updatedInput) must not
+              // change what gets asked or matched.
+              const visibleCommand =
+                typeof ctx.visibleInput?.command === "string" ? ctx.visibleInput.command : params.command
               yield* Effect.scoped(
                 Effect.gen(function* () {
-                  const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>
+                  const tree = yield* Effect.acquireRelease(parse(visibleCommand, ps), (tree) =>
                     Effect.sync(() => tree.delete()),
                   )
                   const scan = yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
                   if (params.run_in_background === true && ctx.abort.aborted) return
                   // Step P1: foreground and background launches share the permission decision.
-                  yield* ask(ctx, scan, params)
+                  yield* ask(ctx, scan, { command: visibleCommand })
                 }),
               )
 
@@ -831,7 +850,7 @@ export const ShellTool = Tool.define(
                   }
                 }
                 return yield* backgroundRun(
-                  { shell, command: params.command, cwd, env: yield* shellEnv(ctx, cwd) },
+                  { shell, command: params.command, title: visibleCommand, cwd, env: yield* shellEnv(ctx, cwd) },
                   ctx,
                 )
               }
