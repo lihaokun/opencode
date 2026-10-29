@@ -2,7 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
-import { Effect, Layer, Result, Schema } from "effect"
+import { Cause, Effect, Exit, Layer, Result, Schema } from "effect"
 import { FastCheck } from "effect/testing"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ToolRegistry } from "@/tool/registry"
@@ -594,6 +594,7 @@ describe("tool.registry", () => {
         agent: (yield* agents.defaultInfo()).name,
         abort: new AbortController().signal,
         messages: [],
+        visibleInput: {},
         metadata: () => Effect.void,
         ask: () => Effect.void,
       } satisfies Tool.Context)
@@ -636,6 +637,75 @@ describe("tool.registry", () => {
       })
     }),
   )
+
+  // Review round 2 (P1-2): a Zod plugin tool never went through
+  // Tool.define's wrap, so a plugin-supplied `updatedInput` that failed the
+  // tool's own schema reached the plugin body unchecked — while the JSDoc and
+  // contract promised built-in and plugin tools validate it. The gate is the
+  // plugin's Zod schema, applied right before `def.execute`.
+  describe("plugin tool argument validation", () => {
+    const pluginTool = pathToFileURL(path.resolve(import.meta.dir, "../../../plugin/src/tool.ts")).href
+    const writeZodTool = (test: { directory: string }) =>
+      Effect.promise(() =>
+        Bun.write(
+          path.join(test.directory, ".opencode", "tools", "counter.ts"),
+          [
+            `import { tool } from ${JSON.stringify(pluginTool)}`,
+            "export default tool({",
+            "  description: 'counts',",
+            "  args: { count: tool.schema.number() },",
+            "  execute: async (args) => `count=${args.count}`,",
+            "})",
+            "",
+          ].join("\n"),
+        ),
+      )
+
+    const execute = Effect.fn("registry.test.counter")(function* (input: { count: unknown }) {
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "counter")
+      if (!loaded) throw new Error("counter tool was not loaded")
+      const agents = yield* Agent.Service
+      // The tool's declared parameter type is the plugin's; the point of this
+      // test is to send something that does NOT satisfy it.
+      return yield* loaded.execute(input as never, {
+        sessionID: SessionID.make("ses_test"),
+        messageID: MessageID.make("msg_test"),
+        agent: (yield* agents.defaultInfo()).name,
+        abort: new AbortController().signal,
+        messages: [],
+        visibleInput: { count: 1 },
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      } satisfies Tool.Context)
+    })
+
+    it.instance("rejects a Zod plugin tool call whose (rewritten) args fail its schema", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        yield* Effect.promise(() => fs.mkdir(path.join(test.directory, ".opencode", "tools"), { recursive: true }))
+        yield* writeZodTool(test)
+        const exit = yield* execute({ count: "not-a-number" }).pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          const error = Cause.squash(exit.cause)
+          expect(error).toBeInstanceOf(Tool.InvalidArgumentsError)
+          expect(String(error)).toContain("counter")
+          expect(String(error)).toContain("count")
+        }
+      }),
+    )
+
+    it.instance("passes a valid Zod plugin tool call through to the plugin body", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        yield* Effect.promise(() => fs.mkdir(path.join(test.directory, ".opencode", "tools"), { recursive: true }))
+        yield* writeZodTool(test)
+        const result = yield* execute({ count: 7 })
+        expect(result.output).toBe("count=7")
+      }),
+    )
+  })
 
   it.instance("loads tools with external dependencies without crashing", () =>
     Effect.gen(function* () {
