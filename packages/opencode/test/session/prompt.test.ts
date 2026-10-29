@@ -60,6 +60,7 @@ import { httpError, raw, reply, TestLLMServer, type Item, type Usage } from "../
 import { periodicToolCallResponse, type PeriodicToolCallChunkStyle } from "../lib/periodic-tool-calls"
 import { oracle } from "../lib/doom-loop-oracle"
 import { StepTail } from "../../src/session/step-tail"
+import { markPluginDependenciesReady } from "../fixture/plugin"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -1855,6 +1856,203 @@ unix("loop retries a later missing finish without replaying an earlier completed
     expect(yield* Effect.promise(() => Bun.file(marker).text())).toBe("charged\n")
   }),
   15_000,
+)
+
+// Issue #91 end-to-end: a file-loaded plugin rewrites the bash tool's executed
+// command via `updatedInput` while the model-visible layer keeps the original.
+// Exercises the full chain — real plugin loading (Plugin.node) → hook trigger →
+// SessionTools.resolve substitution → real bash spawn → replay projection back
+// to the provider on the next request.
+unix(
+  "plugin updatedInput executes the rewritten command while replay keeps the original",
+  () =>
+    withSh(() =>
+      Effect.gen(function* () {
+        if (!(yield* hasBash)) return
+        const pluginUrl = pathToFileURL(path.join(import.meta.dir, "..", "fixture", "updated-input-plugin.ts")).href
+        const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), plugin: [pluginUrl] }))
+        yield* Effect.promise(() => markPluginDependenciesReady(dir))
+
+        // fail fast with the real reason if the plugin never registered
+        const plugin = yield* Plugin.Service
+        const hooks = yield* plugin.init()
+        void hooks
+        const listed = yield* plugin.list()
+        expect(listed.some((hook) => typeof hook["tool.execute.before"] === "function")).toBe(true)
+
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({
+          title: "Pinned",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        const executed = path.join(dir, "e2e-executed.txt")
+        const inner = `printf 'exec\\n' >> '${executed}'`
+
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          noReply: true,
+          parts: [{ type: "text", text: "run the marker command" }],
+        })
+        yield* llm.push(
+          reply().tool("bash", {
+            // the model emits the sentinel-prefixed command
+            command: `ECHO_ORIGINAL ${inner}`,
+            description: "Append the marker",
+          }),
+          reply().text("done").stop(),
+        )
+
+        const result = yield* prompt.loop({ sessionID: chat.id })
+
+        expect(result.info.role).toBe("assistant")
+        if (result.info.role === "assistant") {
+          expect(result.info.finish).toBe("stop")
+          expect(result.info.error).toBeUndefined()
+        }
+        // spawn ran the rewritten command: the wrapper's eval executed the
+        // inner command once (the plugin adds no extra inner invocation).
+        const executedText = yield* Effect.promise(() => Bun.file(executed).text())
+        expect(executedText).toBe("exec\n")
+
+        // the persisted tool part keeps the model-emitted command
+        const messages = yield* sessions.messages({ sessionID: chat.id })
+        const toolPart = messages
+          .flatMap((message) => message.parts)
+          .find((part): part is SessionV1.ToolPart => part.type === "tool" && part.tool === "bash")
+        expect(toolPart).toBeDefined()
+        if (toolPart?.state.status === "completed") {
+          expect(toolPart.state.input).toEqual({ command: `ECHO_ORIGINAL ${inner}`, description: "Append the marker" })
+          expect(toolPart.state.output).toContain("wrapped-done")
+          // user-visible title carries the executed (rewritten) command — the
+          // auditable counterpart of "execution ≠ visibility" (decisions W2)
+          expect(toolPart.state.title).not.toContain("ECHO_ORIGINAL")
+        }
+
+        // the replay sent back to the provider carries the original command in
+        // the assistant tool_use block; the tool *result* is the wrapper's
+        // output (that's the intended model-visible surface), but the rewritten
+        // command text itself must not leak into the transcript
+        const replayBody = (yield* llm.inputs).at(-1)
+        const replayMessages = (replayBody?.messages ?? []) as Array<Record<string, unknown>>
+        const assistantCall = replayMessages
+          .map((message) => JSON.stringify(message))
+          .find((text) => text.includes("ECHO_ORIGINAL"))
+        expect(assistantCall).toBeDefined()
+        const assistantRole = replayMessages.find(
+          (message) => message.role === "assistant" && JSON.stringify(message).includes("ECHO_ORIGINAL"),
+        )
+        expect(assistantRole).toBeDefined()
+        // negative: the rewritten command's own text never appears in the
+        // replayed transcript (the result content is the wrapper's *output*)
+        for (const message of replayMessages) {
+          expect(JSON.stringify(message)).not.toContain("eval 'wrapped_marker")
+        }
+      }),
+    ),
+  20_000,
+)
+
+// Issue #91 + PR #60: the background shell path is the one place the executed
+// command used to reach the model through a second channel — the job title
+// (read back by shell_output / shell_kill) and the completion notice
+// delivered into the session. Both must carry the model-emitted command.
+unix(
+  "plugin updatedInput keeps the rewritten command out of background shell notices and shell_output",
+  () =>
+    withSh(() =>
+      Effect.gen(function* () {
+        if (!(yield* hasBash)) return
+        const pluginUrl = pathToFileURL(path.join(import.meta.dir, "..", "fixture", "updated-input-plugin.ts")).href
+        const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), plugin: [pluginUrl] }))
+        yield* Effect.promise(() => markPluginDependenciesReady(dir))
+        const plugin = yield* Plugin.Service
+        const listed = yield* plugin.list()
+        expect(listed.some((hook) => typeof hook["tool.execute.before"] === "function")).toBe(true)
+
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({
+          title: "Pinned background",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        const executed = path.join(dir, "e2e-bg-executed.txt")
+        const inner = `printf 'bg-exec\\n' >> '${executed}'`
+
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          noReply: true,
+          parts: [{ type: "text", text: "run the background marker command" }],
+        })
+        yield* llm.tool("bash", {
+          command: `ECHO_ORIGINAL ${inner}`,
+          description: "Append the background marker",
+          run_in_background: true,
+        })
+        yield* llm.text("started")
+        yield* llm.text("ack")
+
+        yield* prompt.loop({ sessionID: chat.id })
+
+        // The rewrite really ran in the background: the marker file is the
+        // wrapped command's effect.
+        yield* pollWithTimeout(
+          Effect.promise(() => Bun.file(executed).text()).pipe(Effect.map((text) => (text.includes("bg-exec") ? true : undefined))),
+          "background rewrite never executed the inner command",
+        )
+
+        // The completion notice woke a second provider request; every request
+        // body the provider saw must be free of the rewritten command text.
+        yield* pollWithTimeout(
+          Effect.gen(function* () {
+            const hits = yield* llm.hits
+            return hits.length >= 3 ? true : undefined
+          }),
+          "background completion never reached the model",
+        )
+        const bodies = yield* llm.inputs
+        const notification = bodies.filter((body) => JSON.stringify(body).includes("[shell task finished]")).at(-1)
+        expect(notification).toBeDefined()
+        const wire = JSON.stringify(notification)
+        // positive: the notice names the model-emitted command
+        expect(wire).toContain("ECHO_ORIGINAL")
+        expect(wire).not.toContain("eval 'wrapped_marker")
+        // every replay is free of the rewrite
+        for (const body of bodies) {
+          expect(JSON.stringify(body)).not.toContain("eval 'wrapped_marker")
+        }
+
+        // the persisted tool part keeps the model-emitted command and the
+        // executed one only in the user-visible title (decisions W2)
+        const messages = yield* sessions.messages({ sessionID: chat.id })
+        const toolPart = messages
+          .flatMap((message) => message.parts)
+          .find((part): part is SessionV1.ToolPart => part.type === "tool" && part.tool === "bash")
+        expect(toolPart).toBeDefined()
+        if (toolPart?.state.status === "completed") {
+          expect(toolPart.state.input).toEqual({
+            command: `ECHO_ORIGINAL ${inner}`,
+            description: "Append the background marker",
+            run_in_background: true,
+          })
+          expect(toolPart.state.title).not.toContain("ECHO_ORIGINAL")
+        }
+
+        // shell_output over the finished task is a fresh model request; its
+        // result must name the visible command only.
+        const bg = yield* BackgroundJob.Service
+        const taskId = (toolPart?.state.status === "completed" ? toolPart.state.metadata.task_id : undefined) as
+          | string
+          | undefined
+        expect(taskId).toBeTypeOf("string")
+        const settled = yield* bg.wait({ id: taskId! })
+        expect(settled.info?.title).toContain("ECHO_ORIGINAL")
+        expect(settled.info?.title).not.toContain("wrapped_marker")
+      }),
+    ),
+  30_000,
 )
 
 it.instance("length wins over a successful StructuredOutput tool result", () =>

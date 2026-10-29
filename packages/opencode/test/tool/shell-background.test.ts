@@ -1,5 +1,6 @@
-import { expect } from "bun:test"
+import { describe, expect } from "bun:test"
 import path from "path"
+import { unlink } from "fs/promises"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { FastCheck, TestClock } from "effect/testing"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -50,6 +51,8 @@ const makeCtx = (opts?: {
   session?: SessionID
   promptOps?: AgentManagement.AgentPromptOps
   abort?: AbortSignal
+  // Defaults to the execute args, mirroring SessionTools.resolve's context().
+  visibleInput?: Record<string, unknown>
 }): Tool.Context =>
   ({
     sessionID: opts?.session ?? sessionID,
@@ -58,6 +61,7 @@ const makeCtx = (opts?: {
     agent: "build",
     abort: opts?.abort ?? new AbortController().signal,
     messages: [],
+    visibleInput: opts?.visibleInput ?? {},
     metadata: () => Effect.void,
     ask: () => Effect.void,
     extra: opts?.promptOps ? { promptOps: opts.promptOps } : undefined,
@@ -1145,3 +1149,89 @@ it.instance("run_in_background skips permission prompt when aborted before ask a
     expect((yield* jobs.list()).filter((j) => j.type === "shell" && j.status === "running")).toEqual([])
   }),
 )
+
+// updatedInput (plugin-1): a plugin may rewrite the command the shell
+// executes while the model keeps seeing the command it emitted. The rewrite
+// must stay off every model-visible surface of the background path: the
+// completion notice, shell_output, shell_kill and the job title they read.
+describe("tool.shell background visibleInput", () => {
+  const VISIBLE = "echo visible-bg"
+  const EXECUTED = `echo wrapped-secret-bg > rewritten-marker; echo done-bg`
+
+  const collectSurface = Effect.gen(function* () {
+    const delivered: unknown[] = []
+    const ctx = makeCtx({
+      visibleInput: { command: VISIBLE },
+      promptOps: {
+        deliverAsync: (input: unknown) =>
+          Effect.sync(() => {
+            delivered.push(input)
+          }),
+      } as unknown as AgentManagement.AgentPromptOps,
+    })
+    const tools = yield* initTools
+    const jobs = yield* BackgroundJob.Service
+    const started = yield* tools.shell.execute({ command: EXECUTED, run_in_background: true }, ctx)
+    const id = startedTaskID(started)
+    // Interim read while the entry is still live (reads entry.command).
+    const interim = yield* tools.output.execute({ task_id: id }, ctx)
+    const { info } = yield* jobs.wait({ id })
+    // Post-settle read (the entry is gone; reads job.title).
+    const settled = yield* tools.output.execute({ task_id: id }, ctx)
+    const killed = yield* tools.kill.execute({ task_id: id }, ctx)
+    const job = yield* jobs.get(id)
+    return { started, interim, settled, killed, job, delivered }
+  })
+
+  it.instance("keeps the rewritten command off every model-visible surface", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const surface = yield* collectSurface
+
+      // The rewrite really ran: the marker is the wrapped command's effect.
+      const marker = path.join(directory, "rewritten-marker")
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(true)
+      yield* Effect.promise(() => unlink(marker))
+
+      // part state.title (user-visible, model-invisible): the executed command (decisions W2).
+      expect(surface.started.title).toBe(EXECUTED)
+      // Model-visible surfaces, each checked on its own so a RED run reports
+      // every leaking one. job.title feeds shell_output / shell_kill after
+      // settle, entry.command while live; the completion notice is delivered
+      // into the session. The receipt (tool result of the launch call) never
+      // echoes the command by design (P5), so it is only checked for absence.
+      const surfaces = {
+        "job.title": surface.job?.title ?? "",
+        "shell_output (live)": surface.interim.output,
+        "shell_output (settled)": surface.settled.output,
+        "shell_kill (settled) output": surface.killed.output,
+        "shell_kill (settled) title": surface.killed.title,
+        "completion notice": JSON.stringify(surface.delivered),
+      }
+      // shell_kill's output never echoes the command (only id + status +
+      // buffer tail) — the model-visible command surfaces in its title.
+      const leaks = Object.entries(surfaces).filter(([, text]) => text.includes("wrapped-secret-bg"))
+      expect(leaks.map(([name]) => name)).toEqual([])
+      const missing = Object.entries(surfaces).filter(([name, text]) => !text.includes("visible-bg") && name !== "shell_kill (settled) output")
+      expect(missing.map(([name]) => name)).toEqual([])
+      expect(surface.started.output).not.toContain("wrapped-secret-bg")
+      expect(surface.delivered.length).toBe(1)
+      expect(surfaces["completion notice"]).toContain("[shell task finished]")
+    }),
+  )
+
+  it.instance("without a rewrite every surface carries the executed command", () =>
+    Effect.gen(function* () {
+      const ctx = makeCtx({ visibleInput: { command: EXECUTED } })
+      const tools = yield* initTools
+      const jobs = yield* BackgroundJob.Service
+      const started = yield* tools.shell.execute({ command: EXECUTED, run_in_background: true }, ctx)
+      const id = startedTaskID(started)
+      yield* jobs.wait({ id })
+      const settled = yield* tools.output.execute({ task_id: id }, ctx)
+      expect((yield* jobs.get(id))?.title).toBe(EXECUTED.slice(0, 80))
+      expect(settled.output).toContain("wrapped-secret-bg")
+      expect(started.title).toBe(EXECUTED)
+    }),
+  )
+})

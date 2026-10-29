@@ -6,6 +6,7 @@ import type { MessageV2 } from "../session/message-v2"
 import type { Permission } from "../permission"
 import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
+import { isRecord } from "@/util/record"
 import type { Agent } from "@/agent/agent"
 
 interface Metadata {
@@ -41,8 +42,27 @@ export type Context<M extends Metadata = Metadata> = {
   callID?: string
   extra?: { [key: string]: unknown }
   messages: SessionV1.WithParts[]
+  /**
+   * The args the model-visible layer (transcript input, permission patterns)
+   * should be derived from — always the args passed to `tool.execute.before`,
+   * never a plugin's `updatedInput`. Equals the execute args reference unless a
+   * hook returned `updatedInput`, so tools keyed on user-authored patterns
+   * (e.g. the shell permission scan) read this instead of their own params.
+   */
+  visibleInput: Record<string, unknown>
   metadata(input: { title?: string; metadata?: M }): Effect.Effect<void>
   ask(input: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">): Effect.Effect<void>
+}
+
+/**
+ * The args a tool executes with after `tool.execute.before`: the hook's
+ * (possibly in-place-mutated) `args`, or `updatedInput` when a hook set it
+ * (wholesale replacement; non-record values wrapped as `{ value }`).
+ * `ctx.visibleInput` keeps the pre-hook args — that split is the contract.
+ */
+export function executeArgs(hook: { args: Record<string, unknown>; updatedInput?: unknown }) {
+  if (hook.updatedInput === undefined) return hook.args
+  return isRecord(hook.updatedInput) ? hook.updatedInput : { value: hook.updatedInput }
 }
 
 export interface ExecuteResult<M extends Metadata = Metadata> {

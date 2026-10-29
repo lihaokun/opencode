@@ -142,11 +142,16 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
   callID: string
   ctx: Tool.Context
 }) {
-  yield* input.plugin.trigger(
+  const hook = yield* input.plugin.trigger<
+    "tool.execute.before",
+    { tool: string; sessionID: string; callID: string },
+    { args: Record<string, unknown>; updatedInput?: unknown }
+  >(
     "tool.execute.before",
     { tool: input.entry.key, sessionID: input.ctx.sessionID, callID: input.callID },
     { args: input.args },
   )
+  const params = Tool.executeArgs(hook)
   const result: CallToolResult = yield* Effect.gen(function* () {
     yield* input.ctx.ask({ permission: input.entry.key, metadata: {}, patterns: ["*"], always: ["*"] })
     const run = Effect.runPromiseWith(yield* Effect.context())
@@ -154,7 +159,7 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
       McpCatalog.callTool(
         input.entry.tool.client,
         input.entry.tool.def.name,
-        input.args,
+        params,
         input.ctx.abort,
         input.entry.tool.timeout,
         (text) =>
