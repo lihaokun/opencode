@@ -92,9 +92,12 @@ export const use = serviceUse(Service)
 
 const fail = (message: string) => new UpgradeFailedError({ stderr: message })
 
-// Best-effort filesystem step: a rejection must not surface. `Effect.ignore`
-// only drops failures — a rejected promise inside Effect.promise is a defect
-// and still dies — so the exit is captured instead.
+// A rejected promise inside Effect.promise is a DEFECT, not a failure: neither
+// Effect.ignore nor Effect.mapError sees it. So every fs step below goes
+// through one of two doors — `attempt` when a failure must vanish, and
+// Effect.tryPromise (rejection → error channel) when it must become an
+// UpgradeFailedError. Effect.promise is used only where the rejection is
+// already caught inside the callback.
 const attempt = (run: () => Promise<unknown>) => Effect.promise(run).pipe(Effect.exit, Effect.asVoid)
 
 const assetName = () => {
@@ -127,7 +130,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
         Stream.runDrain,
       )
       const drained = yield* Effect.exit(pumped)
-      yield* Effect.promise(async () => {
+      yield* Effect.tryPromise(async () => {
         await writer.end()
       }).pipe(Effect.mapError(() => fail(`cannot close ${dest}`)))
       if (Exit.isFailure(drained)) {
@@ -215,7 +218,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
         // failure exit is ignored rather than turned into a defect.
         const cleanup = attempt(() => fs.rm(stagingDir, { recursive: true, force: true }))
 
-        yield* Effect.promise(() => fs.mkdir(stagingDir, { recursive: true })).pipe(
+        yield* Effect.tryPromise(() => fs.mkdir(stagingDir, { recursive: true })).pipe(
           Effect.mapError(() => fail(`cannot create staging directory in ${binDir}`)),
         )
 
@@ -242,7 +245,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
           const expected = line.trim().split(/\s+/)[0]
           // Checksum read is one-shot: the memory-sensitive part is the download
           // (streamed above); a transient ~40MB buffer for hashing is acceptable.
-          const bytes = yield* Effect.promise(() => Bun.file(downloaded).arrayBuffer()).pipe(
+          const bytes = yield* Effect.tryPromise(() => Bun.file(downloaded).arrayBuffer()).pipe(
             Effect.mapError(() => fail("cannot read downloaded asset for checksum")),
           )
           const hasher = new Bun.CryptoHasher("sha256")
@@ -254,7 +257,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
 
           // Extract into staging (same directory tree as binDir => rename never
           // crosses a filesystem, so EXDEV cannot happen).
-          const extract = Effect.promise(async () => {
+          const extract = Effect.tryPromise(async () => {
             if (process.platform === "win32") {
               await Archive.extractZip(downloaded, stagingDir)
               return { code: 0, stderr: "" }
@@ -270,7 +273,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
 
           // The asset extracts to <name>/ with bin/ and package.json inside; rename
           // everything into binDir (no whitelist — new bundled files come along).
-          const entries = yield* Effect.promise(() => fs.readdir(stagingDir, { withFileTypes: true })).pipe(
+          const entries = yield* Effect.tryPromise(() => fs.readdir(stagingDir, { withFileTypes: true })).pipe(
             Effect.mapError(() => fail("staging directory unreadable")),
           )
           const topDir = path.join(stagingDir, entries.find((entry) => entry.isDirectory())?.name ?? "")
@@ -311,12 +314,12 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
             // below reports it.
             yield* attempt(() => fs.rm(parked, { force: true }))
             const live = moves[0][1]
-            yield* Effect.promise(() => fs.rename(live, parked)).pipe(
+            yield* Effect.tryPromise(() => fs.rename(live, parked)).pipe(
               Effect.mapError(() => fail("cannot park the running executable (is another fcode running?)")),
             )
           }
           for (const [from, to] of moves) {
-            yield* Effect.promise(() => fs.rename(from, to)).pipe(
+            yield* Effect.tryPromise(() => fs.rename(from, to)).pipe(
               Effect.mapError((error) => fail(`replacement failed (${String(error)}); rerun the upgrade`)),
             )
             // Defensive: the real assets carry 0755 on the binaries, but a packaging

@@ -103,7 +103,7 @@
   11. **清理**：staging 目录由 `Effect.ensuring(cleanup)` 兜底——所有退出（含下载失败、sums 404、解压失败、rename 失败）都删除 `.staging-<ver>`，`cleanup` 本身 `Effect.ignore`。Windows 的 `.old` **不在本次升级末尾删除**（2026-12-01 评审修订，P1-1）：运行中的进程映像就是被改名的那个文件，进程退出前删不掉，原稿的末尾 `rm` 接 `orDie` 会让每次真实 Windows 升级在替换完成后以 defect 失败。改为**下一次** Windows 升级开头先 ignore-删上一次遗留的 `.old`（此时持有它的进程已退出），删不掉就忽略，随后 `rename(live → .old)` 若因残留失败会报错。
   12. 返回 void
 - **分支覆盖**：守卫 2 路 / target 不可解析 / 下载失败 / 校验行缺失 / 校验不符 / 解压失败 / 就位缺文件 / rename 失败（Unix）/ Windows .old 路径 / 全成功——十路。
-- **退出覆盖**：仅两条正常退出（成功 void；各失败 UpgradeFailedError）；无异常逃逸（全部 catch 转 UpgradeFailedError）。**部分替换失败是唯一"现役目录被部分更新"的退出**——I_2 在此边界收窄为"fmcode 可执行文件本身无中间态"，见论证。
+- **退出覆盖**：仅两条正常退出（成功 void；各失败 UpgradeFailedError）；无异常逃逸——**前提是 fs 步骤走 `Effect.tryPromise`**（2026-12-01 评审修订：`Effect.promise` 里 promise 拒绝是 defect，`Effect.mapError` 看不到，原实现的所有 typed fs 错误对真实拒绝不可达；尽力而为的步骤用 `attempt`（`Effect.promise → Effect.exit → Effect.asVoid`），`Effect.ignore` 同样不吞 defect）。**部分替换失败是唯一"现役目录被部分更新"的退出**——I_2 在此边界收窄为"fmcode 可执行文件本身无中间态"，见论证。
 - **callee 契约**：`fs.rename`（同目录原子；跨设备 EXDEV——staging 与目标同在 binDir 下，同文件系统，不可达）；`fs.rm`（recursive force）；`CryptoHasher`（增量 update）；`downloadToFile`（§5.4）。
 - **显式假设链**：步骤 4 依赖 fork-release 资产 URL 形态（H1）；步骤 6 依赖 H4 条目格式；步骤 9 依赖资产布局（实测 `bin/fmcode`+`bin/rg`+`package.json`）；步骤 10 依赖 H2 可写。
 - **正确性论证**：

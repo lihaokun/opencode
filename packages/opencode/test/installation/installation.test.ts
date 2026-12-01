@@ -315,7 +315,7 @@ describe("installation", () => {
               expect(Cause.hasDies(result.cause)).toBe(false)
               const error = Cause.squash(result.cause)
               expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
-              expect((error as Installation.UpgradeFailedError).stderr).toContain("cannot park")
+              if (error instanceof Installation.UpgradeFailedError) expect(error.stderr).toContain("cannot park")
             }
           } else {
             expect(Exit.isSuccess(result)).toBe(true)
@@ -326,6 +326,38 @@ describe("installation", () => {
           fs.rmSync(binDir, { recursive: true, force: true })
         }
       }),
+    )
+
+    // A rejected fs promise is a defect inside Effect.promise, and
+    // Effect.mapError never sees defects — so every typed fs error in
+    // upgrade() was unreachable until the steps moved to Effect.tryPromise
+    // (found by the Windows CI run of the .old test). Make mkdir fail and
+    // insist on the typed failure with no Die in the cause.
+    testEffect(testLayer(fakeReleaseHandler({}))).effect(
+      "a failing filesystem step is reported as an UpgradeFailedError",
+      () =>
+        Effect.gen(function* () {
+          const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcode-mkdir-"))
+          const notADir = path.join(binDir, "bin")
+          fs.writeFileSync(notADir, "file where a directory is needed")
+          const original = process.execPath
+          try {
+            Object.defineProperty(process, "execPath", { value: path.join(notADir, "fcode"), configurable: true })
+            const result = yield* Effect.exit(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+            expect(Exit.isFailure(result)).toBe(true)
+            if (Exit.isFailure(result)) {
+              expect(Cause.hasDies(result.cause)).toBe(false)
+              const error = Cause.squash(result.cause)
+              expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+              if (error instanceof Installation.UpgradeFailedError) {
+                expect(error.stderr).toContain("cannot create staging directory")
+              }
+            }
+          } finally {
+            Object.defineProperty(process, "execPath", { value: original, configurable: true })
+            fs.rmSync(binDir, { recursive: true, force: true })
+          }
+        }),
     )
 
     // Review P2-1: the HTTP handler does not strip a leading v before calling

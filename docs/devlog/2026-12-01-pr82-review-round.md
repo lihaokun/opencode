@@ -38,6 +38,7 @@
 ## CI 第一轮回归抓到的问题（2026-12-01）
 
 - **Windows 1/3 红**：`.old` 用例的 `rm(fcode.exe.old)` 以裸 `SystemError(EISDIR)` 逃出——`Effect.promise(...).pipe(Effect.ignore)` **不吞 defect**（promise 拒绝在 `Effect.promise` 里是 Die，`Effect.ignore` 只丢 failure）。这是我在 P1-1 第一版修复里引入的同类缺陷（本意是"忽略失败"，实际只在 Linux 上没触发）。修法：本地 `attempt` helper（`Effect.promise → Effect.exit → Effect.asVoid`）替换全部 5 处 `Effect.ignore`（含 PR 原版 `downloadToFile` 里两处潜在的）。同一 shard 后续 `lsp.spawn` 30s 超时与 `mcp session recovery` `uv_spawn EUNKNOWN` 两个无关用例的失败疑为该逃逸 defect 的连带（时序上紧随其后），待下一轮 CI 确认。
+- **Windows 1/3 第二轮仍红（同一用例，新断言）**：`Cause.hasDies` 为真——`fs.rename(live → parked)` 的拒绝以 Die 逃出。根因是**上一条的同族但更深一层**：`Effect.promise(...).pipe(Effect.mapError(...))` 对 promise 拒绝无效（拒绝是 defect，mapError 只管 failure），所以 `upgrade()` 里"cannot park / replacement failed / cannot create staging / staging directory unreadable / cannot read downloaded asset / cannot close"这些 typed 错误**对真实 fs 拒绝全部不可达**，设计文档"无异常逃逸"的退出覆盖声明一直是假的；PR 原版的测试没抓到是因为 Linux 上 rename 都成功。修法：6 处带 mapError 的 `Effect.promise` 改 `Effect.tryPromise`，并新增 Linux 可复现的回归（binDir 是文件 → mkdir 拒绝 → 必须是 `UpgradeFailedError("cannot create staging directory")` 且无 Die；RED 已验证）。
 - **Windows 3/3 红**：`Prepare ripgrep` 步骤下载 `ripgrep-15.1.0-x86_64-pc-windows-msvc.zip` 得 HTTP **618**（GitHub 侧反爬/限流码），`filterStatusOk` 抛错——基础设施抖动，与本 PR 无关，重跑即可。
 - Linux 1/3 第一次（与 9 个包的 turbo test 并行时）出现 `test/cli/run/*` 3 个用例失败，之后同树连跑两次全绿、单独跑全绿；PR 未触及 `test/cli/run`。属已知的子进程测试在负载下的抖动。
 
