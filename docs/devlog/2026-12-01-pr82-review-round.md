@@ -35,6 +35,12 @@
 - **安装器对存量 release 的兼容**：决策 (a) 只认 `fcode-*`；老 tag 的 release notes 钉的是老安装器 URL，`--version <老tag>` 用户用那个。
 - **安装器默认 `autoupdate:false` 保持不变**（D2 只恢复程序默认值）；文档说明"保守选择，可改回 true"。
 
+## CI 第一轮回归抓到的问题（2026-12-01）
+
+- **Windows 1/3 红**：`.old` 用例的 `rm(fcode.exe.old)` 以裸 `SystemError(EISDIR)` 逃出——`Effect.promise(...).pipe(Effect.ignore)` **不吞 defect**（promise 拒绝在 `Effect.promise` 里是 Die，`Effect.ignore` 只丢 failure）。这是我在 P1-1 第一版修复里引入的同类缺陷（本意是"忽略失败"，实际只在 Linux 上没触发）。修法：本地 `attempt` helper（`Effect.promise → Effect.exit → Effect.asVoid`）替换全部 5 处 `Effect.ignore`（含 PR 原版 `downloadToFile` 里两处潜在的）。同一 shard 后续 `lsp.spawn` 30s 超时与 `mcp session recovery` `uv_spawn EUNKNOWN` 两个无关用例的失败疑为该逃逸 defect 的连带（时序上紧随其后），待下一轮 CI 确认。
+- **Windows 3/3 红**：`Prepare ripgrep` 步骤下载 `ripgrep-15.1.0-x86_64-pc-windows-msvc.zip` 得 HTTP **618**（GitHub 侧反爬/限流码），`filterStatusOk` 抛错——基础设施抖动，与本 PR 无关，重跑即可。
+- Linux 1/3 第一次（与 9 个包的 turbo test 并行时）出现 `test/cli/run/*` 3 个用例失败，之后同树连跑两次全绿、单独跑全绿；PR 未触及 `test/cli/run`。属已知的子进程测试在负载下的抖动。
+
 ## 度量
 
 | 指标 | 数值 |
