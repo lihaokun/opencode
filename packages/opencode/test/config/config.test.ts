@@ -1214,6 +1214,101 @@ npmRecordingIt.effect(
   30000,
 )
 
+// Review P2-5: the gate reuses ConfigPlugin.load, the exact scan the loader
+// runs (symlink: true), so the two can never disagree about what counts as a
+// plugin file. Verified against the old Glob scan: for this pattern the two
+// already agree on file/dir symlinks, so this case is a guard, not a RED.
+npmRecordingIt.effect(
+  "installs the plugin SDK for a symlinked plugin file",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      const elsewhere = path.join(dir, "elsewhere")
+      yield* FSUtil.use.ensureDir(path.join(configDir, "plugin"))
+      yield* FSUtil.use.ensureDir(elsewhere)
+      yield* FSUtil.use.writeWithDirs(path.join(elsewhere, "hello.ts"), "export default {}\n")
+      yield* Effect.promise(() =>
+        fs.symlink(path.join(elsewhere, "hello.ts"), path.join(configDir, "plugin", "hello.ts")),
+      )
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+          provideInstanceEffect(dir),
+        ),
+      )
+
+      const calls = yield* NpmTest.calls
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.dir).toBe(configDir)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// Review P2-5: a path plugin declared in the config ("./my-plugin.ts") imports
+// the SDK from the config directory's node_modules. Upstream installed into
+// every config directory unconditionally; the gate must keep this case or the
+// plugin's `import "@opencode-ai/plugin"` breaks.
+npmRecordingIt.effect(
+  "installs the plugin SDK for a path plugin declared in the config without a plugin/ directory",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(path.join(dir, "plugins", "my-plugin.ts"), "export default {}\n")
+      yield* FSUtil.use.writeWithDirs(
+        path.join(configDir, "opencode.json"),
+        JSON.stringify({ plugin: ["../plugins/my-plugin.ts"] }),
+      )
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+          provideInstanceEffect(dir),
+        ),
+      )
+
+      const calls = yield* NpmTest.calls
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.dir).toBe(configDir)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// And an npm-spec plugin declared in the config is NOT a reason to install
+// into the config directory (npm plugins bring their own dependency tree).
+npmRecordingIt.effect(
+  "does not install the plugin SDK for an npm-spec plugin declared in the config",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(
+        path.join(configDir, "opencode.json"),
+        JSON.stringify({ plugin: ["some-npm-plugin"] }),
+      )
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+          provideInstanceEffect(dir),
+        ),
+      )
+
+      expect(yield* NpmTest.calls).toEqual([])
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
 // Note: deduplication and serialization of npm installs is now handled by the
 // core Npm.Service (via EffectFlock). Those behaviors are tested in the core
 // package's npm tests, not here.

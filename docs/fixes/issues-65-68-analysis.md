@@ -21,6 +21,7 @@
 - 方案 1+2（钉 `packages/plugin/package.json` 的自身版本 + 有插件文件才装 + 版本一致不重复装）不依赖其他 issue，独立可交付。
 - 方案 4（借用的目录不碰）依赖 #66 的"借用目录"概念，**这条跟 #66 一起落**。
 - 已知的次生风险：方案 1 落地后安装会**成功**，如果同一台机器还跑官方版，两边会在同一个 `package.json` 里来回钉版本。在 #66 落地前这个窗口期存在，但只是启动时多一次 npm install 的抖动，不破坏东西。
+- **CI 护栏（2026-12-01 评审修订，D1）**：原计划的 `script/check-plugin-drift.ts`（编译仓库 `packages/plugin` 与 npm 同版本内容比对，fail-closed）已移除。原因：dev 上 #97 给 `packages/plugin/src/index.ts` 加了 `experimental.session.stop` 的类型声明而版本号保持 `1.18.31`，`.d.ts` 已与 npm 漂移；fork 不发 npm 不能 bump，#97 承重不能 revert——该检查在 dev 上必然失败且无解，会拦死后续所有触及 `packages/plugin` 的 PR（如 #93）。方案 1 的不变量从"源码 ≡ npm 同版本"收窄为"**运行时** `.js` 不漂移"（`.d.ts` 漂移只影响编辑器类型提示，本地插件拿到的类型可能落后于宿主），且不再有 CI 强制，靠评审把关。根治走方案 3（SDK 随二进制分发或运行时重定向 import），另开 issue 跟踪。
 
 ### #66 改名 oc-fm — 未做，最大的一个，是 #65 的前置
 

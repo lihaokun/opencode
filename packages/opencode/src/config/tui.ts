@@ -17,11 +17,11 @@ import { CurrentWorkingDirectory } from "./tui-cwd"
 import { ConfigPlugin } from "@/config/plugin"
 import { TuiKeybind } from "@opencode-ai/tui/config/keybind"
 import { InstallationLocal, PluginSdkVersion } from "@opencode-ai/core/installation/version"
-import { Glob } from "@opencode-ai/core/util/glob"
 import { makeRuntime } from "@opencode-ai/core/effect/runtime"
 import { Filesystem } from "@/util/filesystem"
 import { ConfigVariable } from "@/config/variable"
 import { Npm } from "@opencode-ai/core/npm"
+import { isPathPluginSpec } from "@/plugin/shared"
 import { FormatError, FormatUnknownError } from "@/cli/error"
 import { TuiConfig } from "@opencode-ai/tui/config"
 
@@ -232,14 +232,19 @@ const layer = Layer.effect(
     const directory = yield* CurrentWorkingDirectory
     const npm = yield* Npm.Service
     const data = yield* loadState({ directory })
-    // Only `.opencode` dirs (or OPENCODE_CONFIG_DIR) with local plugin files
-    // consume the @opencode-ai/plugin SDK — skip the install otherwise (#67).
+    // Only `.opencode` dirs (or OPENCODE_CONFIG_DIR) with local plugin files —
+    // or with a path plugin declared by a config file in that directory —
+    // consume the @opencode-ai/plugin SDK; skip the install otherwise (#67).
+    // Same scan as the loader (ConfigPlugin.load) so the two never disagree.
     const installDirs: string[] = []
     for (const dir of data.dirs) {
-      const files = yield* Effect.promise(() =>
-        Glob.scan("{plugin,plugins}/*.{ts,js}", { cwd: dir, absolute: true, dot: true }),
-      ).pipe(Effect.catch(() => Effect.succeed([] as string[])))
-      if (files.length > 0) installDirs.push(dir)
+      const files = yield* Effect.promise(() => ConfigPlugin.load(dir)).pipe(
+        Effect.catch(() => Effect.succeed([] as string[])),
+      )
+      const declared = data.pluginOrigins.some(
+        (origin) => path.dirname(origin.source) === dir && isPathPluginSpec(ConfigPlugin.pluginSpecifier(origin.spec)),
+      )
+      if (files.length > 0 || declared) installDirs.push(dir)
     }
     const deps = yield* Effect.forEach(
       installDirs,

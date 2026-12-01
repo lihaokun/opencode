@@ -11,6 +11,10 @@ import { ConfigPlugin } from "@/config/plugin"
 import { CurrentWorkingDirectory } from "@/config/tui-cwd"
 import { TuiConfig } from "../../src/config/tui"
 import { TestInstance } from "../fixture/fixture"
+import { Npm } from "@opencode-ai/core/npm"
+import { NpmTest } from "../fake/npm"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { tmpdirScoped, testInstanceStoreLayer } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([Config.node, FSUtil.node])))
@@ -891,4 +895,50 @@ it.instance("missing tui.json - silently treated as empty (ENOENT path)", () =>
       expect(config.theme).toBeUndefined()
     }),
   ),
+)
+
+// Review P2-5 (tui side): the TUI config layer runs its own SDK install gate
+// while the layer is built, keyed on OPENCODE_CONFIG_DIR and the cwd at that
+// moment — so the layer has to be built inside the test, after the env is set.
+const tuiGateLayer = () =>
+  LayerNode.compile(LayerNode.group([TuiConfig.node, FSUtil.node]), [[Npm.node, NpmTest.recording]]).pipe(
+    Layer.provide(Layer.succeed(CurrentWorkingDirectory, process.cwd())),
+  )
+
+const tuiGate = (declared: string) =>
+  Effect.gen(function* () {
+    yield* NpmTest.reset
+    const fs = yield* FSUtil.Service
+    const dir = yield* tmpdirScoped()
+    const configDir = path.join(dir, ".opencode")
+    yield* fs.ensureDir(configDir)
+    yield* fs.writeJson(path.join(configDir, "tui.json"), { plugin: [declared] })
+    yield* Effect.promise(() => Bun.write(path.join(dir, "my-plugin.ts"), "export default {}\n"))
+
+    const dirs = yield* withCleanState(
+      withEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
+          Effect.andThen(NpmTest.calls),
+          Effect.map((calls) => calls.map((call) => call.dir)),
+          Effect.provide(tuiGateLayer()),
+        ),
+      ),
+    )
+    // Only the install into THIS config dir is under test; the repo's own
+    // .opencode (cwd) legitimately declares a path plugin and may install too.
+    return dirs.includes(configDir)
+  }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node)))
+
+it.effect("tui: installs the plugin SDK for a config-declared path plugin", () =>
+  Effect.gen(function* () {
+    expect(yield* tuiGate("../my-plugin.ts")).toBe(true)
+  }),
+)
+
+it.effect("tui: does not install the plugin SDK for an npm-spec plugin only", () =>
+  Effect.gen(function* () {
+    expect(yield* tuiGate("some-npm-plugin")).toBe(false)
+  }),
 )

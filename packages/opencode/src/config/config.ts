@@ -12,7 +12,6 @@ import { Auth } from "../auth"
 import { Env } from "../env"
 import { applyEdits, modify } from "jsonc-parser"
 import { InstallationLocal, PluginSdkVersion } from "@opencode-ai/core/installation/version"
-import { Glob } from "@opencode-ai/core/util/glob"
 import { existsSync } from "fs"
 import { Account } from "@/account/account"
 import { isRecord } from "@/util/record"
@@ -37,6 +36,7 @@ import { ConfigPlugin } from "./plugin"
 import { ConfigVariable } from "./variable"
 import { ConfigV2Compat } from "./v2-compat"
 import { Npm } from "@opencode-ai/core/npm"
+import { isPathPluginSpec } from "@/plugin/shared"
 import { withTransientReadRetry } from "@/util/effect-http-client"
 
 // Custom merge function that concatenates array fields instead of replacing them
@@ -327,14 +327,22 @@ const layer = Layer.effect(
       }
     })
 
-    // Local plugins under `.opencode/plugin(s)` are the only consumers of the
-    // installed @opencode-ai/plugin SDK. Skip the install entirely when a
-    // directory has none (issue #67): no plugin files, no npm work, no warnings.
-    const hasPluginFiles = (dir: string) =>
-      Effect.promise(() => Glob.scan("{plugin,plugins}/*.{ts,js}", { cwd: dir, absolute: true, dot: true })).pipe(
-        Effect.map((files) => files.length > 0),
-        Effect.catch(() => Effect.succeed(false)),
+    // Local plugins consume the installed @opencode-ai/plugin SDK. Two kinds
+    // count (issue #67, review P2-5): files auto-discovered under
+    // `.opencode/plugin(s)` — ConfigPlugin.load is the same scan the loader
+    // below does, so symlinks are followed here too — and path plugins a config
+    // file declares (`"./my-plugin.ts"`, `file://…`), whose SDK import resolves
+    // from the declaring config file's directory. Everything else skips the
+    // install entirely: no npm work, no warnings.
+    const needsPluginSdk = Effect.fn("Config.needsPluginSdk")(function* (dir: string, plugins: Info["plugin_origins"]) {
+      const discovered = yield* Effect.promise(() => ConfigPlugin.load(dir)).pipe(
+        Effect.catch(() => Effect.succeed([])),
       )
+      if (discovered.length > 0) return true
+      return (plugins ?? []).some(
+        (origin) => path.dirname(origin.source) === dir && isPathPluginSpec(ConfigPlugin.pluginSpecifier(origin.spec)),
+      )
+    })
 
     const loadInstanceState = Effect.fn("Config.loadInstanceState")(
       function* (ctx: InstanceContext) {
@@ -463,7 +471,7 @@ const layer = Layer.effect(
           // Local plugins under `.opencode/plugin(s)` are the only consumers of
           // the installed @opencode-ai/plugin SDK — skip the install when a
           // directory has none (issue #67). Everything below still loads.
-          if (yield* hasPluginFiles(dir)) {
+          if (yield* needsPluginSdk(dir, result.plugin_origins)) {
             const dep = yield* npmSvc
               .install(dir, {
                 add: [
