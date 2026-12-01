@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
-import { Effect, Layer, Stream } from "effect"
+import { Cause, Effect, Exit, Layer, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { Installation } from "../../src/installation"
@@ -291,28 +291,41 @@ describe("installation", () => {
       }),
     )
 
-    // Review P1-1 (Windows path): the running exe is parked as .old and cannot
-    // be deleted until the process exits, so an rm that fails on it must not
-    // fail the upgrade. The parked name is hard-coded to fcode.exe.old, so the
-    // stand-in for the locked file — a directory where the file should be,
-    // which makes fs.rm(force) throw EISDIR — is only reached on win32 CI. On
-    // unix the same test reduces to the happy path with a stray directory
-    // beside the binary and passes either way.
-    testEffect(testLayer(fakeReleaseHandler({}))).effect(
-      "upgrade succeeds even when the parked .old cannot be removed",
-      () =>
-        Effect.gen(function* () {
-          const { dir: binDir, restore } = withBinDir()
-          try {
-            fs.mkdirSync(path.join(binDir, "fcode.exe.old"))
-            yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
-            const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
-            expect(fs.readFileSync(path.join(binDir, executable)).toString()).toContain("#!/bin/sh")
-          } finally {
-            restore()
-            fs.rmSync(binDir, { recursive: true, force: true })
+    // Review P1-1 (Windows path): a leftover .old that cannot be removed must
+    // never surface as a defect. The best-effort rm swallows everything
+    // (Effect.ignore alone still dies on a rejected promise — that is exactly
+    // how the first version of this fix failed Windows CI). The stand-in is a
+    // directory squatting the parked name: the rm fails (EISDIR) and is
+    // swallowed; on win32 the subsequent rename(live → parked) then
+    // legitimately fails and must come back as an UpgradeFailedError, not a
+    // raw SystemError. On unix the parked name is never touched, so the
+    // upgrade succeeds with the directory left beside the binary.
+    testEffect(testLayer(fakeReleaseHandler({}))).effect("an undeletable parked .old never escapes as a defect", () =>
+      Effect.gen(function* () {
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          fs.mkdirSync(path.join(binDir, "fcode.exe.old"))
+          const result = yield* Effect.exit(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+          if (process.platform === "win32") {
+            // rename(file → existing directory) is refused on Windows; the
+            // error must be the typed failure with the parking message.
+            expect(Exit.isFailure(result)).toBe(true)
+            if (Exit.isFailure(result)) {
+              // Typed failure only: the swallowed rm must not leave a Die behind.
+              expect(Cause.hasDies(result.cause)).toBe(false)
+              const error = Cause.squash(result.cause)
+              expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+              expect((error as Installation.UpgradeFailedError).stderr).toContain("cannot park")
+            }
+          } else {
+            expect(Exit.isSuccess(result)).toBe(true)
+            expect(fs.readFileSync(path.join(binDir, "fcode")).toString()).toContain("#!/bin/sh")
           }
-        }),
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
+      }),
     )
 
     // Review P2-1: the HTTP handler does not strip a leading v before calling

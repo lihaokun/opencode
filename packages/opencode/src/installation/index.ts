@@ -92,6 +92,11 @@ export const use = serviceUse(Service)
 
 const fail = (message: string) => new UpgradeFailedError({ stderr: message })
 
+// Best-effort filesystem step: a rejection must not surface. `Effect.ignore`
+// only drops failures — a rejected promise inside Effect.promise is a defect
+// and still dies — so the exit is captured instead.
+const attempt = (run: () => Promise<unknown>) => Effect.promise(run).pipe(Effect.exit, Effect.asVoid)
+
 const assetName = () => {
   const platform = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux"
   const extension = process.platform === "win32" ? ".zip" : ".tar.gz"
@@ -126,12 +131,12 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
         await writer.end()
       }).pipe(Effect.mapError(() => fail(`cannot close ${dest}`)))
       if (Exit.isFailure(drained)) {
-        yield* Effect.promise(() => fs.rm(dest, { force: true })).pipe(Effect.ignore)
+        yield* attempt(() => fs.rm(dest, { force: true }))
         const cause = Cause.squash(drained.cause)
         return yield* fail(`download failed: ${errorMessage(cause)}`)
       }
       if (written === 0) {
-        yield* Effect.promise(() => fs.rm(dest, { force: true })).pipe(Effect.ignore)
+        yield* attempt(() => fs.rm(dest, { force: true }))
         return yield* fail("download was empty")
       }
     })
@@ -208,7 +213,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
         const asset = assetName()
         // Non-critical: leftovers must never fail an upgrade, so every
         // failure exit is ignored rather than turned into a defect.
-        const cleanup = Effect.promise(() => fs.rm(stagingDir, { recursive: true, force: true })).pipe(Effect.ignore)
+        const cleanup = attempt(() => fs.rm(stagingDir, { recursive: true, force: true }))
 
         yield* Effect.promise(() => fs.mkdir(stagingDir, { recursive: true })).pipe(
           Effect.mapError(() => fail(`cannot create staging directory in ${binDir}`)),
@@ -304,7 +309,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
             // A .old left by the previous upgrade is deletable now (that
             // process is gone); a failure here means it is not, and the rename
             // below reports it.
-            yield* Effect.promise(() => fs.rm(parked, { force: true })).pipe(Effect.ignore)
+            yield* attempt(() => fs.rm(parked, { force: true }))
             const live = moves[0][1]
             yield* Effect.promise(() => fs.rename(live, parked)).pipe(
               Effect.mapError(() => fail("cannot park the running executable (is another fcode running?)")),
@@ -317,7 +322,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
             // Defensive: the real assets carry 0755 on the binaries, but a packaging
             // regression that dropped the bit would otherwise brick the install.
             if (to === path.join(binDir, executable) || to === path.join(binDir, rgExecutable)) {
-              yield* Effect.promise(() => fs.chmod(to, 0o755)).pipe(Effect.ignore)
+              yield* attempt(() => fs.chmod(to, 0o755))
             }
           }
           return undefined
