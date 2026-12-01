@@ -25,30 +25,38 @@ export async function upgrade() {
 
   const kind = Installation.getReleaseType(InstallationVersion, latest)
 
-  // Auto-install eligibility: autoupdate === true and a same-baseline patch.
-  // Everything else (baseline change, "notify", anything not true) only notifies.
-  if (config.autoupdate === true && kind === "patch") {
+  // Auto-install eligibility (upstream semantics kept): autoupdate is not
+  // "notify" and the release is a same-baseline patch. An unset autoupdate
+  // installs; a baseline change or "notify" only notifies.
+  const notify = () =>
+    GlobalBus.emit("event", {
+      directory: "global",
+      payload: {
+        type: Installation.Event.UpdateAvailable.type,
+        properties: { version: latest },
+      },
+    })
+
+  if (config.autoupdate !== "notify" && kind === "patch") {
     const method = await Installation.method().catch(() => undefined)
-    if (!method) return
-    await Installation.upgrade(method, latest)
-      .then(() =>
+    // Only a release install can replace itself; anything else (local build,
+    // npm, ...) gets the notification so the user still learns about it.
+    if (method === "curl") {
+      const done = await Installation.upgrade(method, latest)
+        .then(() => true)
+        .catch(() => false)
+      if (done) {
         GlobalBus.emit("event", {
           directory: "global",
           payload: {
             type: Installation.Event.Updated.type,
             properties: { version: latest },
           },
-        }),
-      )
-      .catch(() => {})
-    return
+        })
+      }
+      return
+    }
   }
 
-  GlobalBus.emit("event", {
-    directory: "global",
-    payload: {
-      type: Installation.Event.UpdateAvailable.type,
-      properties: { version: latest },
-    },
-  })
+  notify()
 }

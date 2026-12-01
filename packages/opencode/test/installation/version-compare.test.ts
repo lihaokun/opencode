@@ -36,6 +36,13 @@ describe("parseVersion", () => {
     accept("1.18.31-fmv2.2-beta.1", { generation: 2, ordinal: 2, channel: "beta", betaNumber: 1 })
   })
 
+  // Review P2-2: fork-release.yml accepts -beta.0 (k is (0|[1-9][0-9]*)), so a
+  // beta numbered 0 is a beta, not a stable equal to the release it leads to.
+  it("parses beta.0 as a beta channel version", () => {
+    accept("v1.18.31-fmv3-beta.0", { generation: 3, ordinal: 0, channel: "beta", betaNumber: 0 })
+    expect(compareVersion(v("1.18.31-fmv3"), v("1.18.31-fmv3-beta.0"))).toBe(1)
+  })
+
   it("rejects non-fork versions", () => {
     expect(parseVersion("1.18.31")).toBeUndefined()
     expect(parseVersion("1.18.31-beta.1")).toBeUndefined()

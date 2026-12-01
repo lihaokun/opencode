@@ -171,6 +171,20 @@ function testLayer(httpHandler: (request: HttpClientRequest.HttpClientRequest) =
   ])
 }
 
+// Points process.execPath at <tmpdir>/fcode(.exe) so upgrade() treats the
+// tmpdir as binDir. The caller must `restore()` in a finally and remove `dir`.
+function withBinDir() {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcode-upgrade-"))
+  const live = path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")
+  fs.writeFileSync(live, "#!/bin/sh\necho old\n", { mode: 0o755 })
+  const original = process.execPath
+  Object.defineProperty(process, "execPath", { value: live, configurable: true })
+  return {
+    dir: binDir,
+    restore: () => Object.defineProperty(process, "execPath", { value: original, configurable: true }),
+  }
+}
+
 describe("installation", () => {
   describe("latest", () => {
     testEffect(testLayer(() => jsonResponse({ tag_name: "v1.2.3-fmv1" }))).effect(
@@ -234,25 +248,113 @@ describe("installation", () => {
       }),
     )
 
+    // Review P1-1: every failure exit must remove the staging directory, not
+    // only the three that called cleanup explicitly. Download failure and a
+    // sha256sums.txt 404 are the two that used to leak it.
+    // 404, not 5xx: a transient status would go through withTransientReadRetry,
+    // whose backoff sleeps on the TestClock and never advances here.
     testEffect(
-      testLayer(fakeReleaseHandler({ corrupt: true })),
-    ).effect("leaves the live binary untouched on checksum mismatch", () =>
+      testLayer((request) => {
+        if (request.url.includes("sha256sums.txt")) return new Response("x", { status: 404 })
+        return new Response("asset", { status: 404 })
+      }),
+    ).effect("removes the staging directory when the download fails", () =>
       Effect.gen(function* () {
-        const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcode-live-"))
-        const live = path.join(binDir, "fcode")
-        fs.writeFileSync(live, "#!/bin/sh\necho old\n", { mode: 0o755 })
-        const original = process.execPath
+        const { dir: binDir, restore } = withBinDir()
         try {
-          Object.defineProperty(process, "execPath", { value: live, configurable: true })
           const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
-          expect(error.stderr).toContain("checksum mismatch")
-          expect(fs.readFileSync(live, "utf8")).toContain("echo old")
+          expect(error.stderr).toContain("download failed")
           expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
         } finally {
-          Object.defineProperty(process, "execPath", { value: original, configurable: true })
+          restore()
           fs.rmSync(binDir, { recursive: true, force: true })
         }
       }),
+    )
+
+    testEffect(
+      testLayer((request) => {
+        if (request.url.includes("sha256sums.txt")) return new Response("x", { status: 404 })
+        return new Response("asset")
+      }),
+    ).effect("removes the staging directory when the checksums file is missing", () =>
+      Effect.gen(function* () {
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+          expect(error.stderr).toContain("cannot download sha256sums.txt")
+          expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
+      }),
+    )
+
+    // Review P1-1 (Windows path): the running exe is parked as .old and cannot
+    // be deleted until the process exits, so an rm that fails on it must not
+    // fail the upgrade. The parked name is hard-coded to fcode.exe.old, so the
+    // stand-in for the locked file — a directory where the file should be,
+    // which makes fs.rm(force) throw EISDIR — is only reached on win32 CI. On
+    // unix the same test reduces to the happy path with a stray directory
+    // beside the binary and passes either way.
+    testEffect(testLayer(fakeReleaseHandler({}))).effect(
+      "upgrade succeeds even when the parked .old cannot be removed",
+      () =>
+        Effect.gen(function* () {
+          const { dir: binDir, restore } = withBinDir()
+          try {
+            fs.mkdirSync(path.join(binDir, "fcode.exe.old"))
+            yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
+            const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
+            expect(fs.readFileSync(path.join(binDir, executable)).toString()).toContain("#!/bin/sh")
+          } finally {
+            restore()
+            fs.rmSync(binDir, { recursive: true, force: true })
+          }
+        }),
+    )
+
+    // Review P2-1: the HTTP handler does not strip a leading v before calling
+    // upgrade(); the asset URL must be built from the stripped target.
+    testEffect(
+      testLayer((request) => {
+        if (request.url.includes("vv1.18.31-fmv2.1")) return new Response("double v", { status: 404 })
+        return fakeReleaseHandler({})(request)
+      }),
+    ).effect("strips a leading v from the target before building the asset URL", () =>
+      Effect.gen(function* () {
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          yield* Installation.use.upgrade("curl", "v1.18.31-fmv2.1")
+          const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
+          expect(fs.existsSync(path.join(binDir, executable))).toBe(true)
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
+      }),
+    )
+
+    testEffect(testLayer(fakeReleaseHandler({ corrupt: true }))).effect(
+      "leaves the live binary untouched on checksum mismatch",
+      () =>
+        Effect.gen(function* () {
+          const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcode-live-"))
+          const live = path.join(binDir, "fcode")
+          fs.writeFileSync(live, "#!/bin/sh\necho old\n", { mode: 0o755 })
+          const original = process.execPath
+          try {
+            Object.defineProperty(process, "execPath", { value: live, configurable: true })
+            const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+            expect(error.stderr).toContain("checksum mismatch")
+            expect(fs.readFileSync(live, "utf8")).toContain("echo old")
+            expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
+          } finally {
+            Object.defineProperty(process, "execPath", { value: original, configurable: true })
+            fs.rmSync(binDir, { recursive: true, force: true })
+          }
+        }),
     )
 
     // The happy path: download → verify → extract → replace → chmod. This is
@@ -261,7 +363,7 @@ describe("installation", () => {
     // package.json land beside it, executability is (re)asserted, and the
     // staging directory is gone. Runs on every platform CI covers (win32
     // included — the extract path differs there); the .old parking is
-    // exercised on win32, asserted non-strictly below.
+    // exercised on win32 and its residue asserted platform-conditionally below.
     testEffect(testLayer(fakeReleaseHandler({}))).effect("replaces the live binary through the full upgrade flow", () =>
       Effect.gen(function* () {
         const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcode-upgrade-"))
@@ -287,10 +389,13 @@ describe("installation", () => {
             expect(fs.statSync(newBin).mode & 0o777).toBe(0o755)
             expect(fs.statSync(path.join(binDir, rgName)).mode & 0o777).toBe(0o755)
           }
-          // Staging cleaned up; no .old residue on unix (win32 may leave
-          // none too — the running exe here is not locked in the test env).
+          // Staging cleaned up. On unix nothing is parked; on win32 the parked
+          // .old stays until the next upgrade (the running exe cannot be
+          // deleted while it runs), so only its absence on unix is asserted.
           expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
-          expect(fs.existsSync(path.join(binDir, `${executable}.old`))).toBe(false)
+          if (process.platform !== "win32") {
+            expect(fs.existsSync(path.join(binDir, `${executable}.old`))).toBe(false)
+          }
         } finally {
           Object.defineProperty(process, "execPath", { value: original, configurable: true })
           fs.rmSync(binDir, { recursive: true, force: true })
@@ -326,7 +431,10 @@ describe("installation", () => {
         Effect.gen(function* () {
           const original = process.execPath
           try {
-            Object.defineProperty(process, "execPath", { value: "/home/u/workspace/fcode/build/fcode", configurable: true })
+            Object.defineProperty(process, "execPath", {
+              value: "/home/u/workspace/fcode/build/fcode",
+              configurable: true,
+            })
             expect(yield* Installation.use.method()).toBe("unknown")
           } finally {
             Object.defineProperty(process, "execPath", { value: original, configurable: true })

@@ -13,15 +13,15 @@
 // keys at module evaluation time).
 
 const ALIASES: [fcodeKey: string, openCodeKey: string][] = [
-  // User-facing switches registered in core/src/flag/flag.ts (all 44 keys).
-  // Generated from flag.ts; keep in sync via the CI alignment check.
+  // User-facing switches registered in core/src/flag/flag.ts, plus the
+  // OPENCODE_EXPERIMENTAL_* keys served through RuntimeFlags (same env
+  // surface). Generated from flag.ts; keep in sync via the alignment test.
   ["FCODE_AUTO_HEAP_SNAPSHOT", "OPENCODE_AUTO_HEAP_SNAPSHOT"],
   ["FCODE_GIT_BASH_PATH", "OPENCODE_GIT_BASH_PATH"],
   ["FCODE_CONFIG", "OPENCODE_CONFIG"],
   ["FCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_CONTENT"],
   ["FCODE_CONFIG_DIR", "OPENCODE_CONFIG_DIR"],
   ["FCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_AUTOUPDATE"],
-  ["FCODE_ALWAYS_NOTIFY_UPDATE", "OPENCODE_ALWAYS_NOTIFY_UPDATE"],
   ["FCODE_DISABLE_PRUNE", "OPENCODE_DISABLE_PRUNE"],
   ["FCODE_DISABLE_TERMINAL_TITLE", "OPENCODE_DISABLE_TERMINAL_TITLE"],
   ["FCODE_SHOW_TTFD", "OPENCODE_SHOW_TTFD"],

@@ -125,7 +125,6 @@ async function showRemovalSummary(targets: RemovalTargets, method: Installation.
   if (targets.shellConfig) {
     prompts.log.info(`  ✓ Shell PATH in ${shortenPath(targets.shellConfig)}`)
   }
-
 }
 
 async function executeUninstall(method: Installation.Method, targets: RemovalTargets) {
@@ -188,7 +187,7 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
   prompts.log.success("Thank you for using fcode!")
 }
 
-async function getShellConfigFile(): Promise<string | null> {
+export async function getShellConfigFile(): Promise<string | null> {
   const shell = path.basename(process.env.SHELL || "bash")
   const home = os.homedir()
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, ".config")
@@ -222,9 +221,9 @@ async function getShellConfigFile(): Promise<string | null> {
     if (!exists) continue
 
     const content = await Filesystem.readText(file).catch(() => "")
-    // Both marker forms: fcode's own PATH lines, and the legacy opencode
-    // lines a user may have inherited when reusing an old shell config.
-    if (content.includes("# fcode") || content.includes(".fcode/bin") || content.includes("# opencode") || content.includes(".opencode/bin")) {
+    // Only fcode's own markers: the official opencode keeps its own install
+    // directory and PATH lines, and removing those is not fcode's to do.
+    if (content.includes("# fcode") || content.includes(".fcode/bin")) {
       return file
     }
   }
@@ -232,7 +231,7 @@ async function getShellConfigFile(): Promise<string | null> {
   return null
 }
 
-async function cleanShellConfig(file: string) {
+export async function cleanShellConfig(file: string) {
   const content = await Filesystem.readText(file)
   const lines = content.split("\n")
 
@@ -242,27 +241,19 @@ async function cleanShellConfig(file: string) {
   for (const line of lines) {
     const trimmed = line.trim()
 
-    if (trimmed === "# fcode" || trimmed === "# opencode") {
+    if (trimmed === "# fcode") {
       skip = true
       continue
     }
 
     if (skip) {
       skip = false
-      if (
-        trimmed.includes(".fcode/bin") ||
-        trimmed.includes(".opencode/bin") ||
-        trimmed.includes("fish_add_path")
-      ) {
+      if (trimmed.includes(".fcode/bin") || trimmed.includes("fish_add_path")) {
         continue
       }
     }
 
-    if (
-      (trimmed.startsWith("export PATH=") && (trimmed.includes(".fcode/bin") || trimmed.includes(".opencode/bin"))) ||
-      ((trimmed.startsWith("fish_add_path") || trimmed.startsWith("export PATH=")) &&
-        (trimmed.includes(".fcode") || trimmed.includes(".opencode")))
-    ) {
+    if ((trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")) && trimmed.includes(".fcode")) {
       continue
     }
 

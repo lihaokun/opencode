@@ -38,9 +38,12 @@ export const UpgradeCommand = {
     }
 
     // Manual command: an explicit target is the user's instruction — downgrades
-    // and cross-channel moves are allowed. Only the exact re-install of the
-    // running version is skipped.
-    if (!args.target && compareVersion(parsed, parseVersion(InstallationVersion) ?? parsed) <= 0) {
+    // and cross-channel moves are allowed. Without one, only the exact
+    // re-install of the running version is skipped, and only when the running
+    // version is parseable: a local build with a fork-looking version string
+    // would otherwise compare equal to itself and refuse every upgrade.
+    const current = parseVersion(InstallationVersion)
+    if (!args.target && current && compareVersion(parsed, current) <= 0) {
       prompts.log.warn(`fcode upgrade skipped: ${target} is already installed`)
       prompts.outro("Done")
       return

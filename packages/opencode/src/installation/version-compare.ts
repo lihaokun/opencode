@@ -12,9 +12,7 @@
 const BASELINE = String.raw`[0-9]+\.[0-9]+\.[0-9]+`
 // Mirrors fork-release.yml:82 — M/k take no leading zero.
 const NUM = String.raw`(?:0|[1-9][0-9]*)`
-const FORK_TAG = new RegExp(
-  String.raw`^(${BASELINE})-fmv(${NUM})(?:\.(${NUM}))?(?:-beta\.(${NUM}))?$`,
-)
+const FORK_TAG = new RegExp(String.raw`^(${BASELINE})-fmv(${NUM})(?:\.(${NUM}))?(?:-beta\.(${NUM}))?$`)
 
 export interface ForkVersion {
   baseline: { major: number; minor: number; patch: number }
@@ -27,7 +25,7 @@ export interface ForkVersion {
 export function parseVersion(text: string): ForkVersion | undefined {
   const match = FORK_TAG.exec(text.replace(/^v/, ""))
   if (!match) return undefined
-  // Groups: 1 = whole baseline, 2..4 = baseline segments, 5 = N, 6 = M, 7 = k.
+  // Groups: 1 = baseline, 2 = N, 3 = M, 4 = k.
   const baseline = match[1].split(".").map(Number)
   const generation = Number(match[2])
   const ordinal = match[3] ? Number(match[3]) : 0
@@ -36,7 +34,7 @@ export function parseVersion(text: string): ForkVersion | undefined {
     baseline: { major: baseline[0], minor: baseline[1], patch: baseline[2] },
     generation,
     ordinal,
-    channel: betaNumber > 0 ? "beta" : "stable",
+    channel: match[4] !== undefined ? "beta" : "stable",
     betaNumber,
   }
 }

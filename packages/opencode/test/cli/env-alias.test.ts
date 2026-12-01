@@ -56,12 +56,7 @@ describe("env-alias alignment with flag.ts", () => {
   // cache file override (internal state plumbing), the pure-mode switch
   // (set by our own index.ts), and the workspace correlation id (set by the
   // control plane). None of these is a setting a user writes in their shell.
-  const EXCLUDED = new Set([
-    "OPENCODE_CLIENT",
-    "OPENCODE_PLUGIN_META_FILE",
-    "OPENCODE_PURE",
-    "OPENCODE_WORKSPACE_ID",
-  ])
+  const EXCLUDED = new Set(["OPENCODE_CLIENT", "OPENCODE_PLUGIN_META_FILE", "OPENCODE_PURE", "OPENCODE_WORKSPACE_ID"])
 
   it("covers every flag.ts key except the documented exclusions", async () => {
     const flagSource = await Bun.file(
@@ -80,5 +75,28 @@ describe("env-alias alignment with flag.ts", () => {
     // And the exclusion list must not grow stale either.
     const stale = [...EXCLUDED].filter((key) => !flagKeys.includes(key))
     expect(stale).toEqual([])
+  })
+
+  // Reverse direction: an alias whose OPENCODE side is read nowhere in src is
+  // a dangling switch — the user sets it, nothing reads it (that is how
+  // OPENCODE_ALWAYS_NOTIFY_UPDATE survived after its only consumer was deleted).
+  // Readers = any "OPENCODE_X" / process.env.OPENCODE_X literal in
+  // packages/opencode/src or packages/core/src, outside env-alias.ts itself.
+  it("has no alias whose target is read nowhere", async () => {
+    const aliasSource = await Bun.file(path.join(import.meta.dir, "..", "..", "src", "env-alias.ts")).text()
+    const aliasTargets = [...aliasSource.matchAll(/"(OPENCODE_[A-Z_0-9]+)"\s*\]/g)].map((m) => m[1])
+    const root = path.join(import.meta.dir, "..", "..", "..")
+    const readKeys = new Set<string>()
+    const walk = async (dir: string) => {
+      for (const entry of await Array.fromAsync(new Bun.Glob("**/*.{ts,tsx}").scan({ cwd: dir, absolute: true }))) {
+        if (entry.endsWith(path.join("src", "env-alias.ts"))) continue
+        const text = await Bun.file(entry).text()
+        for (const m of text.matchAll(/OPENCODE_[A-Z_0-9]+/g)) readKeys.add(m[0])
+      }
+    }
+    await walk(path.join(root, "opencode", "src"))
+    await walk(path.join(root, "core", "src"))
+    const dangling = aliasTargets.filter((key) => !readKeys.has(key))
+    expect(dangling).toEqual([])
   })
 })
