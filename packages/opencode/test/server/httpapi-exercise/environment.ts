@@ -13,6 +13,7 @@ process.env.XDG_CACHE_HOME = path.join(exerciseGlobalRoot, "cache")
 process.env.OPENCODE_DISABLE_SHARE = "true"
 export const exerciseConfigDirectory = path.join(exerciseGlobalRoot, "config", "fcode")
 export const exerciseDataDirectory = path.join(exerciseGlobalRoot, "data", "fcode")
+export const exerciseAuthDirectory = path.join(exerciseGlobalRoot, "auth-workspace")
 
 const preserveExerciseDatabase = !!process.env.OPENCODE_HTTPAPI_EXERCISE_DB
 export const exerciseDatabasePath =
