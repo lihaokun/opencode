@@ -111,7 +111,7 @@ jobs:
           sed "s/__RELEASE_TAG__/$TAG/g" >> notes.md <<'INSTALL'
           ## 安装本版本
 
-          需要 **Python 3.9+**。脚本自动选包、校验 SHA-256、安装 `fcode` 和 `rg`、配置用户 PATH；默认关闭官方自动更新与 `opencode` / `opencode-go` provider，保留自定义配置。
+          需要 **Python 3.9+**。脚本自动选包、校验 SHA-256、安装 `fcode` 和 `rg`、配置用户 PATH；默认写入 `autoupdate: false` 并禁用 `opencode` / `opencode-go` 官方 provider，保留自定义配置（`fcode` 自身的更新只读本 fork 的 release，想开启可改回 `true`）。
 
           **macOS / Linux：**
 

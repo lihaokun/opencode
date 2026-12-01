@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install lihaokun/opencode releases or build the fork using Python 3.9+."""
+"""Install lihaokun/opencode releases (binary: fcode) or build the fork using Python 3.9+."""
 
 import argparse
 import hashlib
@@ -21,6 +21,9 @@ from urllib.request import Request, urlopen
 
 REPOSITORY = "lihaokun/opencode"
 API = f"https://api.github.com/repos/{REPOSITORY}"
+# The user-facing binary and asset prefix (rename, issue #66). Internal package
+# names, the config file name (opencode.json) and OPENCODE_* env vars are unchanged.
+BINARY = "fcode"
 MODES = ("release", "build")
 CHANNELS = ("stable", "beta")
 OFFICIAL = ("opencode", "opencode-go")
@@ -48,7 +51,7 @@ def select_release(releases, channel, version=None):
 
 
 def fetch(url, destination=None):
-    headers = {"User-Agent": "opencode-fork-installer", "Accept": "application/vnd.github+json"}
+    headers = {"User-Agent": "fcode-fork-installer", "Accept": "application/vnd.github+json"}
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token and urlparse(url).hostname == "api.github.com":
         headers["Authorization"] = f"Bearer {token}"
@@ -85,7 +88,7 @@ def platform_key():
         raise ValueError("No fork release for this platform; use a supported host or build from source")
     if system == "linux" and platform.libc_ver()[0] != "glibc":
         raise ValueError("Fork release packages require glibc; no musl release is published")
-    return f"opencode-{system}-{arch}"
+    return f"{BINARY}-{system}-{arch}"
 
 
 def download_release(release, key, directory):
@@ -118,7 +121,7 @@ def download_release(release, key, directory):
 
 
 def extract_binaries(archive, key, directory):
-    names = [name + (".exe" if "-windows-" in key else "") for name in ("opencode", "rg")]
+    names = [name + (".exe" if "-windows-" in key else "") for name in (BINARY, "rg")]
     result = []
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as bundle:
@@ -177,8 +180,8 @@ def build_source(source, ref, directory):
     package = source / "packages" / "opencode"
     subprocess.run(["bun", "run", "script/build.ts", "--single", "--skip-install"], cwd=package, env=env, check=True)
     extension = ".exe" if system == "windows" else ""
-    binary = package / "dist" / f"opencode-{system}-{host['arch']}" / "bin" / ("opencode" + extension)
-    targets = [directory / (name + extension) for name in ("opencode", "rg")]
+    binary = package / "dist" / f"{BINARY}-{system}-{host['arch']}" / "bin" / (BINARY + extension)
+    targets = [directory / (name + extension) for name in (BINARY, "rg")]
     shutil.copy2(binary, targets[0])
     shutil.copy2(shutil.which("rg"), targets[1])
     return targets, version
@@ -344,7 +347,7 @@ def configure_path(directory):
         return
     profile.parent.mkdir(parents=True, exist_ok=True)
     with profile.open("ab") as output:
-        output.write(f"\n# lihaokun/opencode\n{command}\n".encode("utf-8"))
+        output.write(f"\n# fcode\n{command}\n".encode("utf-8"))
 
 
 def arguments(argv=None):
@@ -360,11 +363,13 @@ def arguments(argv=None):
   python3 script/fm-install.py --mode build --source .   # build this local checkout
 
 Defaults shared by ALL modes:
-  Set global autoupdate=false and disable providers opencode and opencode-go.
+  Set global autoupdate=false and disable providers opencode and opencode-go
+  (autoupdate=false is a conservative default; fcode's own updater only reads
+  this fork's releases, so "autoupdate": true is safe to set).
   Preserve custom providers, credentials, other settings and existing disabled providers.
   Download programs and clone source only from lihaokun/opencode.
   Add the install directory to your user PATH unless --no-modify-path is given.
-  Global defaults remain subject to OpenCode's normal configuration precedence.
+  Global defaults remain subject to fcode's normal configuration precedence.
 
 Requirements:
   Python 3.9+. Download mode does not require Bun.
@@ -372,10 +377,12 @@ Requirements:
   Linux packages require glibc; x64 packages require AVX2.
   Build mode also requires Git, rg (ripgrep), the checkout's packageManager Bun
   version, and native build dependencies. It does not install these tools for you.
-  Builds always use OPENCODE_CHANNEL=dev to retain the opencode-dev.db data directory.
+  Builds always use OPENCODE_CHANNEL=dev (database opencode-dev.db); release packages use
+  OPENCODE_CHANNEL=latest (database opencode.db) - two separate files, see FORK_INSTALL.md.
 
-After installing, reopen your terminal and check opencode --version.
-To update this fork, rerun this installer; opencode upgrade uses the upstream channel.
+After installing, reopen your terminal and check fcode --version.
+To update this fork, rerun this installer or run fcode upgrade (fork releases only).
+Do not run `opencode upgrade` on an old opencode binary: it uses the upstream channel.
 More details: FORK_INSTALL.md
 """,
     )
@@ -389,11 +396,11 @@ More details: FORK_INSTALL.md
                         help="build mode only: fork branch/tag to clone (default: dev); cannot combine with --source")
     parser.add_argument("--source", type=Path,
                         help="build mode only: use a local checkout without switching branches; writes dependencies and dist; cannot combine with --ref")
-    parser.add_argument("--install-dir", type=Path, default=Path.home() / ".opencode" / "bin",
-                        help="directory for opencode and rg (default: ~/.opencode/bin)")
+    parser.add_argument("--install-dir", type=Path, default=Path.home() / ".fcode" / "bin",
+                        help=f"directory for {BINARY} and rg (default: ~/.fcode/bin)")
     parser.add_argument("--config-dir", type=Path,
-                        default=Path(os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")) / "opencode",
-                        help="global config directory to update (default: $XDG_CONFIG_HOME/opencode or ~/.config/opencode); does not change OpenCode's runtime config path")
+                        default=Path(os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")) / BINARY,
+                        help=f"global config directory to update (default: $XDG_CONFIG_HOME/{BINARY} or ~/.config/{BINARY}); does not change fcode's runtime config path")
     parser.add_argument("--no-modify-path", action="store_true",
                         help="do not edit shell profiles or Windows user PATH; add --install-dir to PATH yourself")
     args = parser.parse_args(argv)
@@ -423,7 +430,7 @@ def main(argv=None):
     # Step P1: validate arguments and existing configuration before downloading/building.
     args = arguments(argv)
     config = prepare_config(args.config_dir)
-    with tempfile.TemporaryDirectory(prefix="opencode-fm-install-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="fcode-install-") as temporary:
         directory = Path(temporary)
         # Step P2: prepare the fork program; never fall back to an upstream installer.
         if args.mode == "build":
@@ -449,8 +456,8 @@ def main(argv=None):
         except OSError as error:
             print(f"Installed, but could not update PATH ({error}). Add {args.install_dir} to your user PATH.", file=sys.stderr)
     print(f"Installed {version} to {args.install_dir}")
-    print(f"Config: {config[0]} (official auto-update and opencode/opencode-go disabled)")
-    print(f"Open a new terminal with {args.install_dir} first on PATH; run opencode --version.")
+    print(f"Config: {config[0]} (autoupdate off, providers opencode/opencode-go disabled)")
+    print(f"Open a new terminal with {args.install_dir} first on PATH; run {BINARY} --version.")
 
 
 if __name__ == "__main__":

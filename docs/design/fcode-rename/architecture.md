@@ -148,12 +148,14 @@ ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
 - 想带会话历史：用户自己移动数据库（README 写明，先退出所有进程）：
 
 ```bash
-mkdir -p ~/.local/share/fmcode
-mv ~/.local/share/opencode/opencode-dev.db* ~/.local/share/fmcode/   # 旧 fork release（channel=dev 构建）用户
-# 或：mv ~/.local/share/opencode/opencode.db* ~/.local/share/fmcode/  # 官方 latest 形态或选项 b 后的 fork release 用户
+mkdir -p ~/.local/share/fcode
+# 旧 fork release（channel=dev 构建）用户：release channel 已改为 latest，库名随之从 opencode-dev.db 变为 opencode.db，所以要改名而不只是移动
+mv ~/.local/share/opencode/opencode-dev.db    ~/.local/share/fcode/opencode.db
+mv ~/.local/share/opencode/opencode-dev.db-wal ~/.local/share/fcode/opencode.db-wal 2>/dev/null
+mv ~/.local/share/opencode/opencode-dev.db-shm ~/.local/share/fcode/opencode.db-shm 2>/dev/null
 ```
 
-两个 glob 二选一按实际文件名；`*` 同时覆盖 `-wal`/`-shm`。文件名不改（决策）使迁移退化为一次 mv，无重命名环节。
+（2026-12-01 评审修订：原稿写 `mv opencode-dev.db* ~/.local/share/fmcode/`，保留了 `-dev` 文件名，但选项 b 把 release channel 改成 `latest` 后运行时读的是 `opencode.db`，照原稿做会得到空历史。库名"不改"的决策指文件名里的 `opencode` 前缀，不含 channel 段。）`-wal`/`-shm` 必须与主库同名同行移动。数据目录按 XDG（macOS 为 `~/Library/Application Support`）。
 - 快照与 tool-output 不移（临时性质，issue 已定）。
 - 配置：步骤 1 后 `~/.config/fmcode/` 自动创建且为空——官方配置不自动继承（配置内容的继承/二选一属步骤 2）。想在步骤 1 阶段复用官方配置：手动复制 `~/.config/opencode/opencode.json` 到 `~/.config/fmcode/`。
 

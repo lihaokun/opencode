@@ -114,48 +114,7 @@ Linux 包要求 glibc，x64 发布包要求 AVX2。目前没有 musl、Windows A
 
 ---
 
-## 二、手动：从 Releases 安装（fcode 改名后的约定）
-
-> 这是改名（#66）后发布工作流产出的命名；改名前的存量 release 资产是 `opencode-*`。
-
-选对应平台的包。解压后 `bin/` 里有 `fcode` 和 `rg`（ripgrep），**两个文件放在同一目录并把该目录加入 PATH**：程序按 PATH 找 `rg`，找不到会去 GitHub 下载。
-
-| 平台 | 资产 |
-|---|---|
-| Windows x64 | `fcode-windows-x64.zip` |
-| macOS Apple Silicon | `fcode-darwin-arm64.tar.gz` |
-| macOS Intel | `fcode-darwin-x64.tar.gz` |
-| Linux x64 | `fcode-linux-x64.tar.gz` |
-| Linux arm64 | `fcode-linux-arm64.tar.gz` |
-
-**Windows**（PowerShell，在下载目录执行）：
-
-```powershell
-Expand-Archive .\fcode-windows-x64.zip -DestinationPath $env:TEMP\fcode -Force
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.fcode\bin" | Out-Null
-Copy-Item "$env:TEMP\fcode\fcode-windows-x64\bin\*" "$env:USERPROFILE\.fcode\bin" -Force
-[Environment]::SetEnvironmentVariable("Path", "$env:USERPROFILE\.fcode\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
-```
-
-重开终端后 `fcode --version` 应显示本版本号。二进制未签名，SmartScreen 若拦截选"仍要运行"。
-
-**macOS / Linux**（把 `darwin-arm64` 换成你的包名；bash 用户把 `~/.zshrc` 换成 `~/.bashrc`）：
-
-```bash
-tar -xzf fcode-darwin-arm64.tar.gz
-mkdir -p ~/.fcode/bin && cp fcode-darwin-arm64/bin/* ~/.fcode/bin/
-echo 'export PATH="$HOME/.fcode/bin:$PATH"' >> ~/.zshrc
-```
-
-macOS 若提示"无法打开"（未签名、未公证）：`xattr -dr com.apple.quarantine ~/.fcode/bin`。
-
-装了官方版（`curl … | bash` 或 `npm i -g opencode-ai`）的话，官方版与 fcode 目录分离（`~/.opencode/bin` vs `~/.fcode/bin`），互不覆盖，两份各自升级。fcode 自身的自动更新只从本 fork 的 release 取版本，无需关闭（想关仍然支持，见下文）。
-
-校验：`sha256sum -c sha256sums.txt --ignore-missing`；Windows 用 `Get-FileHash .\fcode-windows-x64.zip` 与 `sha256sums.txt` 对照。
-
----
-
-## 三、手动：从源码构建
+## 附：从源码手动构建（不经过安装器）
 
 ### TL;DR
 
@@ -205,22 +164,41 @@ echo 'export PATH="$HOME/.fcode/bin:$PATH"' >> ~/.zshrc
 
 若 `~/.local/bin` 里还留着旧的 `opencode`/`fcode`，一并清理，避免 PATH 顺序命中旧版本。
 
-### 4. 自动更新（可选关闭）
-
-自动更新只从本 fork 的 release 取版本：正式版（`releases/latest`）跟正式版，beta（tag 带 `-beta.N`）跟 beta，互不交叉；比较用 fork 专用顺序（基线 → 代际 → 序号 → 正式版高于其 beta → beta 号），只在目标严格更新时升级，绝不降级。基线 major/minor 变化只提示不自动装。
-
-想关（二选一）：
-
-- config 里 `autoupdate: false`（`false` 完全关 / `"notify"` 只提示 / `true` 自动装，默认 `true`）
-- 环境变量 `OPENCODE_DISABLE_AUTOUPDATE=1`（或新前缀 `FCODE_DISABLE_AUTOUPDATE`，旧前缀仍可用）
-
----
-
 ### 备注
 
 - 每次改了 fork 代码想重装:重跑第 1、2 步即可（`bun install` 会重新应用 patches）。
 - 想换后缀/channel/安装目录,改对应的环境变量即可,无需改脚本。
 - 源码构建产物目录名形如 `dist/fcode-linux-x64/`（与 release 资产同名），其中的二进制是 `bin/fcode`。
+
+---
+
+## 自动更新
+
+`fcode` 的自动更新只从本 fork 的 release 取版本：正式版（`releases/latest`）跟正式版，beta（tag 带 `-beta.N`）跟 beta，互不交叉；比较用 fork 专用顺序（基线 → 代际 → 序号 → 正式版高于其 beta → beta 号），只在目标严格更新时升级，绝不降级。基线 major/minor 变化只提示不自动装。手动 `fcode upgrade [target]` 是显式指令，允许降级和跨渠道。
+
+- 未配置 `autoupdate`（默认）：自动安装 patch 级更新。
+- `autoupdate: "notify"`：只提示；`autoupdate: false`：完全不检查。
+- `OPENCODE_DISABLE_AUTOUPDATE=1`（或 `FCODE_DISABLE_AUTOUPDATE=1`）：环境变量级关闭。
+- 安装器默认写入 `"autoupdate": false`，这是保守选择；自从更新器只读本 fork 的 release（#65）起不再是安全必需，可自行改为 `true`。
+
+Windows 上升级时正在运行的 `fcode.exe` 会被改名为 `fcode.exe.old` 占位（运行中的文件不能删除），**下一次升级**开始时清理它——期间多出一个 `.old` 文件属正常。
+
+---
+
+## 从旧版 fork（`opencode` 命名）迁移
+
+改名前的 fork release（≤ `v1.18.31-fmv3-beta.22`）二进制叫 `opencode`、装在 `~/.opencode/bin`、资产名 `opencode-*`。fcode 与它目录隔离、互不覆盖，迁移步骤：
+
+1. **不要**在旧二进制上运行 `opencode upgrade`——旧版的更新器走上游渠道，会装回官方版。直接用本页顶部的安装器安装 `fcode`（安装器只认 `fcode-*` 资产；要装改名前的旧 tag 请用那个 tag 页面里钉死的旧安装器）。
+2. 想带走会话历史，先退出所有进程，再移动数据库——注意 **release 的 channel 已从 `dev` 改为 `latest`，文件名要跟着改**（旧 release 的库是 `opencode-dev.db`，新 release 读 `opencode.db`）。数据目录是 XDG 的 `<data>/opencode` → `<data>/fcode`（Linux 默认 `~/.local/share/`，macOS 默认 `~/Library/Application Support/`），下面以 Linux 为例：
+   ```bash
+   mkdir -p ~/.local/share/fcode
+   mv ~/.local/share/opencode/opencode-dev.db ~/.local/share/fcode/opencode.db
+   mv ~/.local/share/opencode/opencode-dev.db-wal ~/.local/share/fcode/opencode.db-wal 2>/dev/null
+   mv ~/.local/share/opencode/opencode-dev.db-shm ~/.local/share/fcode/opencode.db-shm 2>/dev/null
+   ```
+3. 配置：`cp ~/.config/opencode/opencode.json ~/.config/fcode/`（文件名不变，只换目录）。凭据不继承（`auth.json` 在各自 data 目录），fcode 首次需要重新登录，MCP 的 OAuth 也要重新走。
+4. 把 `~/.fcode/bin` 放到 PATH 前面（安装器会做），确认 `fcode --version`，然后删除旧的 `~/.opencode/bin` 和 shell 配置里的 `# lihaokun/opencode` 行（`fcode uninstall` 只清 fcode 自己的 `# fcode` 标记，不会动旧行）。
 
 ---
 
