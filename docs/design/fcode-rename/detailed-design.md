@@ -81,7 +81,7 @@
 - **schema/helper 删除**：`NpmPackage`、`BrewFormula`、`BrewInfoV2`、`ChocoPackage`、`ScoopManifest`、`getBrewFormula`、`upgradeScriptShell`、`NpmConfig` import、`httpOk` 若无消费者随之删。
 - **`cli/upgrade.ts`**：`method === "unknown"` → 现状 return（不升级）；`method === "curl"` → 因 upgrade 为 stub，行为改为发 `UpdateAvailable` 事件（notify 语义）后 return——**自动更新在 #65 落地前整体降级为纯提示**，与 release note 现行"autoupdate: false"要求一致但不再危险。
 - **`cli/cmd/upgrade.ts`**：`--method` 选项与 choices 删除（`detectedMethod` 直用）；`method === "unknown"` 的"仍要安装？"交互随 stub 语义调整——unknown 时直接提示手动安装方式并退出（不再提供绕过）；有 target 或无 target 均走 stub 提示（"从 release 页下载安装"），不执行替换。
-- **uninstall.ts**：映射表删除；`method` 参数保留（curl → 清 binary/shell PATH；unknown → 只清目录）。
+- **uninstall.ts**：映射表删除；`method` 参数保留（curl → 清 binary/shell PATH；unknown → 只清目录）。shell 配置清理**只匹配 fcode 自己的标记**（`# fcode` / `.fcode/bin`）——官方 opencode 的 PATH 行属于另一份安装，目录隔离后不在 fcode 卸载范围内（2026-12-01 评审修订 P2-4）。
 - **正确性论证**（升级链路收敛）：
   - 前置: 决策"release-only 分发"
   - 论证: latest() 指向 fork ⇒ 提示的版本号正确；upgrade stub ⇒ 不存在"换回官方版"的执行路径（危害根除）；手动命令给出明确指引 ⇒ 用户可完成升级（下载新 release 手动装，#65 后自动化）

@@ -100,7 +100,7 @@
   8. **解压**：`Archive.extractZip`（win）/ `extractTarGz`（§5.5，新）到 `<binDir>/.staging-${target}/`——失败 → 清理 → UpgradeFailedError
   9. **就位检查**：staging 内 `<topDir>/bin/` 存在且含 `fmcode`（win: `fmcode.exe`）与 `rg`——**缺 → 清理 → UpgradeFailedError**（解压成功但内容异常）
   10. **替换**：staging 内**全部文件**（`bin/fmcode`、`bin/rg`、`package.json`，含未来新增捆绑——无白名单，决策 5）逐个 `fs.rename` 到 `binDir` 对应位置；**Windows 对 fmcode 可执行文件**：先 `rename(binDir/fmcode.exe → binDir/fmcode.exe.old)` 再 rename 新文件；顺序先 fmcode 后 rg 后其余（决策 5）。任一 rename 失败 → **中止但不清除已替换文件**（失败点之后的步骤未执行；已 rename 的文件保留——回滚已改名者无法恢复被覆盖前的状态一致性，如实保留 + 报错，见论证）
-  11. **清理**：`fs.rm(stagingDir)` + Windows `fs.rm(binDir/fmcode.exe.old)`（失败不抛——非关键路径）
+  11. **清理**：staging 目录由 `Effect.ensuring(cleanup)` 兜底——所有退出（含下载失败、sums 404、解压失败、rename 失败）都删除 `.staging-<ver>`，`cleanup` 本身 `Effect.ignore`。Windows 的 `.old` **不在本次升级末尾删除**（2026-12-01 评审修订，P1-1）：运行中的进程映像就是被改名的那个文件，进程退出前删不掉，原稿的末尾 `rm` 接 `orDie` 会让每次真实 Windows 升级在替换完成后以 defect 失败。改为**下一次** Windows 升级开头先 ignore-删上一次遗留的 `.old`（此时持有它的进程已退出），删不掉就忽略，随后 `rename(live → .old)` 若因残留失败会报错。
   12. 返回 void
 - **分支覆盖**：守卫 2 路 / target 不可解析 / 下载失败 / 校验行缺失 / 校验不符 / 解压失败 / 就位缺文件 / rename 失败（Unix）/ Windows .old 路径 / 全成功——十路。
 - **退出覆盖**：仅两条正常退出（成功 void；各失败 UpgradeFailedError）；无异常逃逸（全部 catch 转 UpgradeFailedError）。**部分替换失败是唯一"现役目录被部分更新"的退出**——I_2 在此边界收窄为"fmcode 可执行文件本身无中间态"，见论证。
@@ -136,8 +136,8 @@
   3. `latest = await Installation.latest(current.channel).catch(() => undefined)` → undefined return（静默，H3）
   4. `parsed = parseVersion(latest)` → undefined return（发布异常防御）
   5. `compareVersion(parsed, current) <= 0` → return（**I_1/I_5：不降级、不重装**）
-  6. `kind = getReleaseType(InstallationVersion, latest)`（基线域）；`config.autoupdate === true && kind === "patch"` 不成立 → 发 `UpdateAvailable` 事件 → return
-  7. 资格成立 → `Installation.upgrade(method, latest)` → 成功发 `Updated` 事件（现状形状）；失败静默（catch(() => {})）
+  6. `kind = getReleaseType(InstallationVersion, latest)`（基线域）；`config.autoupdate !== "notify" && kind === "patch"` 不成立 → 发 `UpdateAvailable` 事件 → return（2026-12-01 评审修订 P1-6：`autoupdate` 在 schema 中可选，未配置时沿用上游语义**自动装** patch；原稿 `=== true` 让未配置退化为仅提示，与 FORK_INSTALL/调研矛盾）
+  7. 资格成立 → `method === "curl"` 才执行 `Installation.upgrade`（`"unknown"` 是 truthy，原 `if (!method)` 拦不住它，会把 unknown 传进 upgrade 再静默吞掉——评审 P2-6b），否则走通知；成功发 `Updated` 事件，失败静默（下次启动重试）
 - **分支覆盖**：关闭 / 不可解析 / 网络失败 / 相等 / 降级 / 基线 major / 基线 minor / notify 且 patch / 自动且 patch 全链。
 - **正确性论证**：
   - 前置: 决策 1/8；I_1
@@ -149,7 +149,7 @@
 
 - **实现思路**：现状流程保留（latest 取当前渠道、显示 From→To），改动两点：
   1. **不做比较守卫**（决策 8）：`target` 显式给出时直接 `upgrade(method, target)`——允许降级/跨渠道；`parseVersion` 校验 target，undefined → 报错"unknown version format"
-  2. 无 target 时行为 = 取当前渠道 latest + 显示（无资格门，升级动作照常执行——手动语义：用户敲了命令就是要装）；**已是最新判定用 `compareVersion(parsed, current) === 0`**（现状代码是字符串相等——`v` 前缀/格式差异会误判，此处显式换比较器）
+  2. 无 target 时行为 = 取当前渠道 latest + 显示（无资格门，升级动作照常执行——手动语义：用户敲了命令就是要装）；**已是最新判定用 `compareVersion(parsed, current) <= 0` 且仅当 `current` 可解析**（评审 P2-3：`parseVersion(x) ?? parsed` 会让本地构建的版本与自身比较相等而拒绝一切升级）
 - **正确性论证**：手动显式指令优先；`parseVersion` 挡住乱串；stub→实装后此命令自动获得真升级（不改调用形状）。
 
 ### 5.8 清理

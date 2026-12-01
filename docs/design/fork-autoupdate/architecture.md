@@ -19,7 +19,7 @@ TUI 启动（cli/upgrade.ts，后台 fork）
       beta：  GET repos/lihaokun/opencode/releases?per_page=100 → 过滤 prerelease==true ∧ tag 匹配 fork 模式 → 比较器取最大
   → compareVersion(latest, current) <= 0 ？ → 返回（不降级、不重装）
   → kind = getReleaseType(current, latest)（基线域 major/minor/patch）
-  → 自动安装资格 = autoupdate == true ∧ kind == patch
+  → 自动安装资格 = autoupdate ≠ "notify"（未配置即自动装）∧ kind == patch
       否 → 发 UpdateAvailable，返回
       是 → upgrade(method, latest)：
         1. 资产名 fmcode-<os>-<arch>.<ext>（ext：win=zip，其余=tar.gz）
@@ -27,7 +27,8 @@ TUI 启动（cli/upgrade.ts，后台 fork）
         3. sha256 校验资产 → 不符则中止（原二进制不动）
         4. 解压到 <binDir>/.staging-<ver>/
         5. staging 内全部文件 rename 到 <binDir>/（资产内容实测为 bin/fmcode + bin/rg + package.json——整体替换，不做白名单挑选；顺序先 fmcode 后其余）；Windows：运行中 exe 先 rename 为 .old
-        6. 清理 staging 与 .old；发 Updated 事件
+        6. 清理 staging（Effect.ensuring 兜底所有退出）；发 Updated 事件
+        Windows 的 .old 由下一次升级开头清理（运行中的 exe 删不掉）
         任何一步失败 → 清理 staging，保留原二进制，静默（与现状 catch(() => {}) 一致）
 ```
 
@@ -114,7 +115,7 @@ upgrade(method, target) -> Effect<void, UpgradeFailedError>：
 3. **stable 渠道用 `/releases/latest`**：GitHub 端点语义天然排除 pre-release/draft，零过滤代码。
 4. **不做 TTL 缓存**（用户裁决）：单机用户远碰不到 60/hr/IP 匿名限额，TUI 每启动一次检查一次即可；省掉 state 文件与失效逻辑。若未来限额成为问题，引入条件 = 用户量级 × 检查频率逼近限额，再补缓存。
 5. **staging + 整体 rename**：资产解压出多个文件（fmcode、rg、package.json），非原子批量——先全部就位于 `<binDir>/.staging-<ver>/` 再逐个 rename，失败窗口收敛到单次 rename 之间；顺序先 fmcode 后其余。**不做文件白名单**：资产里有什么就替换什么（新增捆绑文件随升级自动到位），避免"白名单漏新文件"这类漂移。
-6. **Windows 先改名再放新**：运行中 exe 不可覆盖 → rename 为 `fmcode.exe.old` 后放入新文件，下次启动清理 `.old`；`.old` 清理失败不阻断。
+6. **Windows 先改名再放新**：运行中 exe 不可覆盖 → rename 为 `fmcode.exe.old` 后放入新文件，**下次升级**开始时清理 `.old`（不是"下次启动"——没有启动清扫代码；也不是本次末尾——运行中的进程映像就是它，删不掉）；`.old` 清理失败不阻断。
 7. **sha256 校验失败/下载失败 → 原二进制不动**：替换流程的任何前置失败都不触碰现役文件（fail-safe 优先于可用性）。
 8. **自动禁降级、手动允许降级**（用户裁决）：自动路径只在 compareVersion(latest, current) == 1 时行动（I_1）；手动 `upgrade <target>` 是显式指令，允许任意可解析版本含降级与跨渠道——不代用户做主。两入口在细化分叉。
 
