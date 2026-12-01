@@ -145,17 +145,19 @@ if (!skipInstall) {
 }
 for (const item of targets) {
   // Two different names come out of this loop:
-  // - `name` is the dist directory and asset name: fcode-<os>-<arch>. The
-  //   fork-release workflow's ASSETS keys must match it exactly (it installs
-  // rg into dist/$key/bin and archives the whole $key/ directory).
-  // - the Bun compile target is derived separately from the os/arch parts;
-  //   deriving it from `name` breaks the moment the asset prefix diverges
-  //   from the package name (it used to be name.replace(pkg.name, "bun")).
-  const osName = item.os === "win32" ? "windows" : item.os
-  const name = ["fcode", osName, item.arch, item.avx2 === false ? "baseline" : undefined, item.abi === undefined ? undefined : item.abi]
+  // - `name` is the dist directory and asset name: fcode-<os>-<arch>[-baseline][-musl].
+  //   The fork-release workflow's ASSETS keys must match it exactly (it installs
+  //   rg into dist/$key/bin and archives the whole $key/ directory).
+  // - the Bun compile target carries the same optional suffixes in the same
+  //   order (bun-<os>-<arch>[-baseline][-musl]); dropping them, as an earlier
+  //   version of this line did, silently builds AVX2 + glibc binaries into
+  //   the baseline/musl dist directories.
+  const suffix = [item.avx2 === false ? "baseline" : undefined, item.abi === undefined ? undefined : item.abi]
     .filter(Boolean)
     .join("-")
-  const bunTarget = ["bun", osName, item.arch].join("-")
+  const osName = item.os === "win32" ? "windows" : item.os
+  const name = ["fcode", osName, item.arch, suffix].filter(Boolean).join("-")
+  const bunTarget = ["bun", osName, item.arch, suffix].filter(Boolean).join("-")
   console.log(`building ${name}`)
   await $`mkdir -p dist/${name}/bin`
 

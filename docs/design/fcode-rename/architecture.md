@@ -124,7 +124,7 @@ ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
 模块名称：产物命名与发布
 
 - script/build.ts：outfile dist/<name>/bin/fmcode；smoke test 路径同步；--user-agent 不改
-- packages/opencode/package.json：bin 字段 {"fmcode": "./bin/fmcode"}
+- packages/opencode/package.json：bin 字段删除（npm shim 对 fork 无意义，见细化 §5.6；2026-12-01 评审修订）
 - fork-release.yml：资产名 fmcode-<os>-<arch>；OPENCODE_CHANNEL=dev → latest（调研 §1.4 选项 b）；安装说明 ~/.fmcode/bin；release note"关闭自动更新"一节保留至 #65 落地
 - FORK_INSTALL.md：安装路径、迁移步骤（见 §6，含两种库名 glob）、先卸官方包说明（调研 §4.3）、凭据不继承说明（§4.2）
 ```

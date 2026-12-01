@@ -290,9 +290,6 @@
     "packages/core": {
       "name": "@opencode-ai/core",
       "version": "1.18.31",
-      "bin": {
-        "opencode": "./bin/opencode",
-      },
       "dependencies": {
         "@ai-sdk/alibaba": "1.0.17",
         "@ai-sdk/amazon-bedrock": "4.0.166",
@@ -562,9 +559,6 @@
     "packages/opencode": {
       "name": "opencode",
       "version": "1.18.31",
-      "bin": {
-        "fmcode": "./bin/fmcode",
-      },
       "dependencies": {
         "@actions/core": "1.11.1",
         "@actions/github": "6.0.1",

@@ -95,7 +95,8 @@
 ### 5.6 构建与发布
 
 - `script/build.ts`：`outfile: dist/<name>/bin/opencode` → `bin/fmcode`；smoke test `binaryPath` 同步；`--user-agent=opencode/${Script.version}` 不改。
-- `package.json` bin：`{"fmcode": "./bin/fmcode"}`。
+- `package.json` bin 字段**删除**（2026-12-01 评审修订，D3）：原指向 npm 发布用的 node shim `bin/opencode`（从 npm 拉 `opencode-<platform>` 包再启动），fork 的 package 为 `private: true` 且不发 npm，shim 对 fork 永远跑不通；连同 shim 文件一起删除，`packages/core/package.json` 同一性质的死 bin 字段一并删除。`bun.lock` 只删对应 workspace bin 块（手工编辑，`--frozen-lockfile` 验证通过；整体重锁会引入与本改动无关的 hoisting 漂移）。
+- `nix/opencode.nix` 与 `packages/opencode/Dockerfile`（2026-12-01 评审补充，D5）：产物路径 `dist/<name>/bin/fcode`、`$out/bin/fcode`、`share/fcode/schema.json`、completion `--cmd fcode`、Docker `ENTRYPOINT ["fcode"]`。注意 `nix-eval` 只求值 drvPath 不执行 installPhase，此路径改动未被 CI 验证；nix 包的 attr 名（`packages.<system>.opencode`）与 `opencode-desktop` 不改（内部包名，见调研 §1.3）。
 - `fork-release.yml`：资产名生成处 `opencode-` → `fmcode-`；`OPENCODE_CHANNEL: dev` → `latest`（§1.4 选项 b）；内嵌 INSTALL heredoc 的 `~/.opencode/bin` → `~/.fmcode/bin`；`__DOCS_BRANCH__` 链接不变。
 - `FORK_INSTALL.md`：二进制名、安装路径、迁移步骤（架构 §6：一条 mv，无重命名）、先卸官方包说明、`fmcode --version` 校验命令。
 
