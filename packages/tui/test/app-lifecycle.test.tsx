@@ -143,8 +143,12 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
   }
 })
 
-test("a single ctrl+c key press only warns; the second inside the window exits", async () => {
-  const setup = await createTestRenderer({ width: 80, height: 24, useThread: false })
+// Shared harness for the key-binding tests below: mounts the real app over a
+// test renderer with a configured provider (zero providers would auto-open the
+// connect-provider dialog, which pushes the keymap into "modal" mode and the
+// base-mode app_exit binding never fires — see the devlog for PR #88).
+async function mountApp(width = 80) {
+  const setup = await createTestRenderer({ width, height: 24, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
   const events = createEventSource()
@@ -157,10 +161,6 @@ test("a single ctrl+c key press only warns; the second inside the window exits",
     version: "0.0.0-test",
     time: { created: 0, updated: 0 },
   }
-  // A configured provider keeps the app in base mode: with zero providers the
-  // app force-opens the connect-provider dialog once sync completes, which
-  // pushes the "modal" mode and the base-mode app_exit binding stops
-  // matching — the keystroke guard could never fire.
   const provider = {
     id: "test",
     name: "Test",
@@ -168,8 +168,8 @@ test("a single ctrl+c key press only warns; the second inside the window exits",
   }
   const calls = createFetch((url) => {
     if (url.pathname === "/session") return json([demoSession])
-    // The app now lives past the first app.exit press, so the session route's
-    // own session.get fires; without this it errors and navigates home.
+    // The app lives past the first app.exit press, so the session route's own
+    // session.get fires; without this it errors and navigates home.
     if (url.pathname === "/session/dummy") return json(demoSession)
     if (url.pathname === "/part") return json([])
     if (url.pathname === "/config/providers") return json({ providers: [provider], default: { test: "test-model" } })
@@ -189,30 +189,44 @@ test("a single ctrl+c key press only warns; the second inside the window exits",
     return true
   }) as typeof process.stdout.write
 
-  try {
-    const { run } = await import("../src/app")
-    const task = Effect.runPromise(
-      run({
-        url: "http://test",
-        directory,
-        config: createTuiResolvedConfig({ plugin_enabled: {} }),
-        fetch: calls.fetch,
-        events: events.source,
-        args: { continue: true },
-        pluginHost: {
-          async start(input) {
-            api = input.api
-            started()
-          },
-          async dispose() {},
+  const { run } = await import("../src/app")
+  const task = Effect.runPromise(
+    run({
+      url: "http://test",
+      directory,
+      config: createTuiResolvedConfig({ plugin_enabled: {} }),
+      fetch: calls.fetch,
+      events: events.source,
+      args: { continue: true },
+      pluginHost: {
+        async start(input) {
+          api = input.api
+          started()
         },
-      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
-    )
+        async dispose() {},
+      },
+    }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+  )
+  await ready
+  await setup.renderOnce()
+  await setup.renderOnce()
+  return {
+    setup,
+    api: () => api,
+    task,
+    stdout: () => stdout,
+    async dispose() {
+      process.stdout.write = originalWrite
+      if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+      mock.restore()
+    },
+  }
+}
 
-    await ready
-    await setup.renderOnce()
-    await setup.renderOnce()
-
+test("a single ctrl+c key press only warns; the second inside the window exits", async () => {
+  const app = await mountApp()
+  const setup = app.setup
+  try {
     // The two-press guard is on the key binding, so drive it with the real
     // keymap through the rendered app rather than dispatching the command.
     // The toast is the observable first-press effect; wait for it so the
@@ -225,11 +239,35 @@ test("a single ctrl+c key press only warns; the second inside the window exits",
     expect(setup.captureCharFrame()).not.toContain("Press ctrl+c again")
 
     setup.mockInput.pressKey("d", { ctrl: true })
-    await task
+    await app.task
   } finally {
-    process.stdout.write = originalWrite
-    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-    mock.restore()
+    await app.dispose()
+  }
+})
+
+test("leader q names the whole sequence in the exit toast", async () => {
+  // Review of PR #88: ctx.event is only the last key of a sequence, so the
+  // leader binding used to toast "Press q again to exit" — and plain q only
+  // types into the prompt. The toast must show the full "ctrl+x q".
+  const app = await mountApp(100)
+  const setup = app.setup
+  try {
+    setup.mockInput.pressKey("x", { ctrl: true })
+    await setup.renderOnce()
+    // The leader key is pending, not yet an exit attempt: nothing toasted.
+    expect(setup.captureCharFrame()).not.toContain("again to exit")
+    setup.mockInput.pressKey("q")
+    await setup.waitForFrame((frame) => frame.includes("Press ctrl+x q again to exit"))
+    expect(setup.renderer.isDestroyed).toBe(false)
+    expect(setup.captureCharFrame()).not.toContain("Press q again")
+
+    // Second press inside the window exits through the same binding.
+    setup.mockInput.pressKey("x", { ctrl: true })
+    await setup.renderOnce()
+    setup.mockInput.pressKey("q")
+    await app.task
+  } finally {
+    await app.dispose()
   }
 })
 
