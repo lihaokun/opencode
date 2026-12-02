@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { ProviderTransform } from "@/provider/transform"
+import type { Provider } from "@/provider/provider"
 import { LLMRequestPrep } from "@/session/llm/request"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -6244,18 +6245,34 @@ describe("ProviderTransform.maxOutputTokens", () => {
 
 describe("ProviderTransform.outputTokenMaxSource", () => {
   const model = (output: number) => ({ limit: { output }, capabilities: { reasoning: true } }) as any
+  const core = (output: number, override?: number) => ProviderTransform.maxOutputTokens(model(output), override)
 
   test("reports the server default when no limit and no override exist", () => {
-    expect(ProviderTransform.outputTokenMaxSource(model(0))).toBe("omitted-server-default")
+    expect(ProviderTransform.outputTokenMaxSource(model(0), undefined, undefined, undefined)).toBe(
+      "omitted-server-default",
+    )
   })
 
   test("reports the model declaration when the limit is known", () => {
-    expect(ProviderTransform.outputTokenMaxSource(model(131_072))).toBe("model-declared")
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), undefined, 131_072, 131_072)).toBe("model-declared")
   })
 
   test("reports the explicit flag whenever the override is present", () => {
-    expect(ProviderTransform.outputTokenMaxSource(model(131_072), 64_000)).toBe("explicit-flag")
-    expect(ProviderTransform.outputTokenMaxSource(model(0), 48_000)).toBe("explicit-flag")
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), 64_000, core(131_072, 64_000), core(131_072, 64_000))).toBe(
+      "explicit-flag",
+    )
+    expect(ProviderTransform.outputTokenMaxSource(model(0), 48_000, core(0, 48_000), core(0, 48_000))).toBe(
+      "explicit-flag",
+    )
+  })
+
+  test("reports the plugin when chat.params rewrote or cleared the transport value (#105)", () => {
+    // codex/cerebras/copilot clear the limit for specific models: the core
+    // bucket would claim "model-declared" while the wire carries no max_tokens.
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), undefined, 131_072, undefined)).toBe("plugin-override")
+    expect(ProviderTransform.outputTokenMaxSource(model(0), undefined, undefined, 8_192)).toBe("plugin-override")
+    // Budget subtraction before the hook is still the core value, not a plugin override.
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), undefined, 117_964, 117_964)).toBe("model-declared")
   })
 })
 
@@ -6286,9 +6303,14 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
       headers: {},
       release_date: "2026-01-01",
       ...overrides,
-    }) as any
+    }) as unknown as Provider.Model
 
-  const normalize = (mdl: any, variant: string | undefined, options: Record<string, any>, maxOutputTokens: number) =>
+  const normalize = (
+    mdl: Provider.Model,
+    variant: string | undefined,
+    options: Record<string, any>,
+    maxOutputTokens: number | undefined,
+  ) =>
     ProviderTransform.normalizeReasoningBudget({
       model: mdl,
       variant,
@@ -6611,7 +6633,7 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
       model: unknownEnvelope,
       variant: "high",
       options,
-      maxOutputTokens: undefined as unknown as number,
+      maxOutputTokens: undefined,
     })
     expect(normalized).toEqual(options)
 
@@ -6620,7 +6642,7 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
       ProviderTransform.transportMaxOutputTokens({
         model: unknownEnvelope,
         options: normalized,
-        maxOutputTokens: undefined as unknown as number,
+        maxOutputTokens: undefined,
       }),
     ).toBeUndefined()
   })

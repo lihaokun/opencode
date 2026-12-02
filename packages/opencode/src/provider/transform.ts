@@ -1521,11 +1521,20 @@ export function maxOutputTokens(model: Provider.Model, outputTokenMax?: number):
 // on the wire came from. Catalog and config limits merge into the same field
 // before request time, so "model-declared" covers both; the buckets line up
 // with the issue's expectation that an omitted parameter is reported as the
-// server default rather than masquerading as a known limit.
+// server default rather than masquerading as a known limit. `transport` is the
+// core value handed to the chat.params plugin hook and `effective` is what the
+// hook returned: when a plugin rewrote or cleared the limit (codex, cerebras,
+// copilot omit it for specific models) the core buckets no longer describe
+// the wire, so the plugin is reported as the source. No default parameters on
+// purpose — an explicit `undefined` for `effective` must mean "the plugin
+// cleared it", not fall back to `transport`.
 export function outputTokenMaxSource(
   model: Provider.Model,
-  outputTokenMax?: number,
-): "explicit-flag" | "model-declared" | "omitted-server-default" {
+  outputTokenMax: number | undefined,
+  transport: number | undefined,
+  effective: number | undefined,
+): "explicit-flag" | "model-declared" | "omitted-server-default" | "plugin-override" {
+  if (effective !== transport) return "plugin-override"
   if (outputTokenMax !== undefined) return "explicit-flag"
   return model.limit.output === 0 ? "omitted-server-default" : "model-declared"
 }

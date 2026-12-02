@@ -507,15 +507,22 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
   const toolChoice = request.toolChoice ? yield* lowerToolChoice(request.toolChoice) : undefined
   const generation = request.generation
   const toolSchemaCompatibility = request.model.compatibility?.toolSchema
+  const thinking = yield* lowerThinking(request)
   // max_tokens is mandatory on Anthropic Messages. Callers pass limit.output
   // straight through, where 0 is the "unknown" shape — `?? 4096` does not fire
   // for it (0 is not nullish), so guard it explicitly and declare the
   // adapter-level fallback instead of writing a fabricated 0 onto the wire.
   const outputLimit = request.model.defaults?.limits?.output ?? request.model.route.defaults.limits?.output ?? 4096
-  const resolvedMaxTokens = generation?.maxTokens ?? (outputLimit > 0 ? outputLimit : 4096)
+  // Anthropic requires max_tokens > budget_tokens. With an unknown limit the
+  // 4096 fallback alone would be rejected once a thinking budget is present, so
+  // the budget is added on top — the same total the AI SDK adapter derives for
+  // unknown models (4096 + budget). Known-limit requests already carry the
+  // budget-adjusted envelope from the caller and are left untouched.
+  const budget = thinking?.budget_tokens ?? 0
+  const resolvedMaxTokens = generation?.maxTokens ?? (outputLimit > 0 ? outputLimit : Math.max(4096, budget + 4096))
   if (generation?.maxTokens === undefined && outputLimit === 0) {
     yield* Effect.logWarning(
-      `Anthropic Messages: unknown output limit for "${request.model.id}"; using the adapter default max_tokens 4096.`,
+      `Anthropic Messages: unknown output limit for "${request.model.id}"; using the adapter default max_tokens ${resolvedMaxTokens}.`,
     )
   }
   // Allocate the 4-breakpoint budget in invalidation order: tools → system →
@@ -558,7 +565,7 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
     top_p: generation?.topP,
     top_k: generation?.topK,
     stop_sequences: generation?.stop,
-    thinking: yield* lowerThinking(request),
+    thinking,
   }
 })
 

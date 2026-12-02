@@ -23,7 +23,7 @@
   re-export（无 consumer）。
 - **M2 请求贯通**：`overflow.usable` 两分支分别解耦——reserve 已知
   `min(20k, limit.output)` / 未知 20k；无 input 分支已知 `context -
-  limit.output` / 未知 `context - 20k`（判定收紧 12k，保守侧）。新增诊断
+  limit.output` / 未知 `context - 20k`（usable 升高 12k，预检推迟）。新增诊断
   纯函数 `outputTokenMaxSource`（三桶：`explicit-flag` / `model-declared` /
   `omitted-server-default`）+ request prep 后 `logInfo("llm output limit")`。
 - **M3 native Anthropic 守卫**：`anthropic-messages.ts` 协议层
@@ -43,8 +43,10 @@
    映射，不触协议序列化，0 值守卫的 wire 断言必须落在 `LLMClient.prepare`
    的实际 body 上。第六部分已回填该偏差及理由。
 4. **overflow 未知分支用 20k 而非 0/32k**：预检是本地启发式，有界本地常数
-   合法（与 wire 注入的本质区别：它不声称来自模型能力）；从 `context-32k`
-   收紧到 `context-20k`，方向保守，不会漏检。
+   合法（与 wire 注入的本质区别：它不声称来自模型能力）。从 `context-32k`
+   到 `context-20k` 让预检推迟 12k——两个常数在模型能力未知时都无依据，取
+   `COMPACTION_BUFFER` 只为与 `limit.input` 分支共用同一常数；真实溢出仍由
+   provider context-overflow 错误兜底（评审轮修正了初稿"收紧"的方向描述）。
 
 ## 踩过的坑
 
@@ -74,6 +76,30 @@
   RED 测试在旧代码上的实际观测（`max_tokens: 0`）是修正方案正确性的最终
   裁判。
 
+## 评审轮（PR #105，reviewer lihaokun，2026-11-26）
+
+三条意见全部核实成立，均已修：
+
+1. **诊断日志位置**：原打在 `chat.params` hook 之前，codex/cerebras/copilot 清掉
+   `maxOutputTokens` 后日志仍报 core 值。移到 hook 之后，加 `core` 字段，
+   `outputTokenMaxSource` 升为四桶（`plugin-override` = hook 返回值 ≠ 入参）。
+   实现时踩了 JS 默认参数坑：`effective` 参数给默认值会让显式 `undefined`
+   （"插件清掉了"）回落成 transport，被自己新加的用例抓住——四入参改为全部
+   显式传。
+2. **native Anthropic 未知额度 + thinking budget**：裸 4096 回落遇
+   `budget_tokens ≥ 4096` 必 400（Anthropic 要求 `max_tokens > budget_tokens`）。
+   按 reviewer 建议回落值改为 `max(4096, budget + 4096)`，与 AI-SDK 未知模型
+   的 `4096 + budget` 同一总数。顺带发现既有偏差：native 已知额度路径的
+   `transportMaxOutputTokens` 减掉 budget 后协议层不加回（AI SDK 会加），
+   wire `max_tokens = limit − budget`，比 AI-SDK 路径少一个 budget——按用户
+   裁决本 PR 不扩面，记入修正方案 §4.3。
+3. **措辞与清理**：`context−32k → context−20k` 是 usable 升高、压缩预检
+   **推迟** 12k，初稿写成"收紧"方向反了（测试断言 380_000 本身正确）；
+   去掉两处 RED 阶段遗留的 `undefined as unknown as number`；normalize 工厂
+   `as any` 收紧为 `as unknown as Provider.Model`；star import 改命名导入。
+
+合并 dev（8 commits，无冲突）后在新基线上复跑。
+
 ## 度量
 
 | 指标           | 数值                   |
@@ -82,8 +108,8 @@
 | 修改代码行数   | ~45（净变更中非新增部分） |
 | 删除代码行数   | 51                     |
 | 涉及文件数     | 11（源码 6 + 测试 4 + 文档 3，CLAUDE.md 与 devlog 另计） |
-| 新增测试用例数 | 14（helper 8 + wire 3 + 协议 3） |
+| 新增测试用例数 | 19（helper 9 + wire 3 + 协议 6 + compaction 1） |
 | 测试通过率     | opencode provider 752/756（4 失败为存量 gateway mock 问题）、session 731/738+1todo、llm 包 303/303（+30 skip） |
-| 发现 bug 数    | 3（初稿方案错误 2：`??` 不跳 0、overflow 分支混淆；`reasoningBudgetError` 类型遗漏 1） |
-| 修复 bug 数    | 3                      |
-| 迭代轮次       | 设计 5 轮（文档评审）/实现 1 轮/修复 1 轮（类型 + 测试超时） |
+| 发现 bug 数    | 6（初稿方案 2、类型遗漏 1、评审轮 3：日志位置、native budget 400、方向措辞） |
+| 修复 bug 数    | 6                      |
+| 迭代轮次       | 设计 5 轮（文档评审）/实现 1 轮/修复 1 轮（类型 + 测试超时）/评审修复 1 轮 |

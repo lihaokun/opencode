@@ -110,12 +110,6 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     options,
     maxOutputTokens: coreMaxOutputTokens,
   })
-  yield* Effect.logInfo("llm output limit", {
-    providerID: input.model.providerID,
-    modelID: input.model.id,
-    maxOutputTokens: maxOutputTokens ?? "omitted",
-    source: ProviderTransform.outputTokenMaxSource(input.model, input.flags.outputTokenMax),
-  })
 
   const messages =
     isOpenaiOauth || input.isWorkflow
@@ -149,6 +143,20 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
       options,
     },
   )
+  // Logged after chat.params so the value is what actually goes on the wire;
+  // a plugin that rewrote or cleared the limit is reported as the source.
+  yield* Effect.logInfo("llm output limit", {
+    providerID: input.model.providerID,
+    modelID: input.model.id,
+    maxOutputTokens: params.maxOutputTokens ?? "omitted",
+    core: coreMaxOutputTokens ?? "omitted",
+    source: ProviderTransform.outputTokenMaxSource(
+      input.model,
+      input.flags.outputTokenMax,
+      maxOutputTokens,
+      params.maxOutputTokens,
+    ),
+  })
 
   const { headers } = yield* input.plugin.trigger(
     "chat.headers",

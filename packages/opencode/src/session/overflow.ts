@@ -24,7 +24,9 @@ export function usable(input: { cfg: ConfigV1.Info; model: Provider.Model; outpu
 
   if (input.model.limit.input) return Math.max(0, input.model.limit.input - reserve)
   // No input limit: reserve the full output envelope when known, otherwise
-  // fall back to the compaction buffer (tightens the check — conservative).
+  // fall back to the compaction buffer. Compared with the former 32k envelope
+  // this lowers the reserve by 12k, so the preflight triggers 12k later — a
+  // heuristic either way, since the model's real output capacity is unknown.
   const envelope = ProviderTransform.maxOutputTokens(input.model, input.outputTokenMax)
   return Math.max(0, context - (envelope ?? COMPACTION_BUFFER))
 }
