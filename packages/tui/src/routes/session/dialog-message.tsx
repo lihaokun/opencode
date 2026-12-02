@@ -47,7 +47,7 @@ export function DialogMessage(props: {
   // would overstate what this revert changes.
   const revertedCount = createMemo(() => {
     const all = sync.data.message[props.sessionID] ?? []
-    const boundary = sync.session?.get(props.sessionID)?.revert
+    const boundary = sync.session.get(props.sessionID)?.revert
     const visible = boundary ? all.filter((x) => compareMessageToRevert(x, boundary) < 0) : all
     const index = visible.findIndex((x) => x.id === props.messageID)
     if (index === -1) return 0
