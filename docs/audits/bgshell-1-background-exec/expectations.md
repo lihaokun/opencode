@@ -44,7 +44,7 @@
 - P6 run 内：spawn → 流累积（appendCapped）→ exitCode await；失败错误经 `errorPreview` 单行/UTF-16 安全截断
 - P7 run 内末尾：完成通知经 `ops.deliverAsync(..., "current")` 投递，非中断失败由 `Effect.catchCauseIf` 记警告吸收（不吞中断）
 - P8 run 结算：`shellTasks.delete` 挂 `Effect.ensuring` 三路均达
-- P9 会话级 cancel 级联经 `metadata.sessionId`、持久化 SQLite 子会话及 `agent` 委派图（含已结算节点）循环终止所有归属后台任务及活跃 runner（含重唤醒的根会话与后代 runner）；`Session.remove` 与 HTTP `DELETE /session/:id` 共用单 Pass 级联 helper
+- P9 会话级 cancel 级联经 `metadata.sessionId`、持久化 SQLite 子会话及 `agent` 委派图（含已结算节点）循环终止所有归属后台任务及活跃 runner（含重唤醒的根会话与后代 runner）；`Session.remove` 与 HTTP `DELETE /session/:id` 共用单 Pass 级联 helper。**例外（PR #88，2026-12）**：HTTP `session.abort`（TUI 双击 esc）以 `{ cascade: false }` 调 `SessionRunState.cancel`，只中断本会话自己的 runner、不进入 P9 级联——本会话的后台 shell 继续运行，其完成通知（P7）随后会唤醒刚被 abort 的会话；停 shell 用 `shell_kill`
 
 ## 5. 行为契约（语义）
 

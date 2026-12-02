@@ -47,18 +47,37 @@
 6. **按键级测试要喂饱启动语义（修订轮新增）**：用 `mockInput.pressKey` 驱动 base-mode binding 的测试，fixture 必须配置至少一个 provider——空 provider 集会让 app 在 sync complete 后自动弹 connect-provider 对话框（`sync.data.provider.length === 0` effect），对话框把 keymap 推入 `modal` 模式，base-mode binding 从此不匹配任何按键，表象是"按键没反应/测试超时"，真实原因是夹具没有还原真实启动状态。定位手段：`api.keymap.getData("opencode.mode")` 直接读当前模式。
 7. **`@opentui/keymap` 的 binding `cmd` 是一等公民（修订轮新增）**：`Binding.cmd` 原生接受 handler 函数，`gather()` 返回的 binding 数组可以在注册前 `.map()` 覆盖 `cmd` 注入自定义行为，且用户 keybind override 照常生效。这给"同一命令、按键入口与命令入口不同行为"提供了官方挂钩点，不必为门控拆成两个命令。
 
+## Review 第二轮修订（2026-12-02，rebase 到含 PR #60 的 dev）
+
+Maintainer 第二轮 review 六条全部成立，另有两处 rebase 连带项。逐条：
+
+1. **[P1] `cascade: false` 语义收口**：拍板为「只中断本会话自己的 runner」——不取消子 agent、**也不取消本会话自己启动的后台 shell**。dev 上 `cancel` 已被 PR #60 重写（persisted-descendant 遍历 + shell/agent 统一取消 + 后代 runner + `includeRoot` 防重唤醒循环），不能把旧行塞回去；改为在函数头提取 `stopRoot`，`cascade === false` 直接短路返回，默认路径逐字不动。补回归：agent 子 job + `type: "shell"` 自有 job 同时在跑，`cascade: false` 两者都 `running`、默认两者都 `cancelled`。
+   - **显式接受的后果**：esc 后存活的后台 shell 完成时，Step P7 的 `deliverAsync` 会把 `[shell task finished]` 投回刚被 abort 的会话并 `startRun`——会话会在 shell 结束时自己再跑一轮。这与子 agent 完成后 `reportRunEnd` 唤醒父会话是同一机制；此前不可达只因默认级联把 shell 一并杀掉。`shell.ts` 的「a stopped session is never woken」注释对 abort 路径已失真，改为注明例外；`bgshell-1` expectations P9 行同步记录该例外。用户确认按 maintainer 语义做，PR 回复中把该后果写明。
+2. **[P1] `<leader>q` toast 显示 `Press q again`**：`ctx.event` 只是尾键。maintainer 建议的 `formatKeyBindings([binding])` 直接用不了——`gather()` 返回的 `Binding` 没有 `sequence`，且逗号串在 `gather()` 层未拆分（拆分是 keymap 注册期 expander），直接解析会把整串当一个序列（探针实测渲染出 `ctrl+c , ctrl+d , ctrl+x q`）。修法：`gather()` 结果按逗号 `flatMap` 成每键一个 binding、各自闭包捕获 `key`，toast 用 `formatKeySequence(ctx.keymap.parseKeySequence(key), tuiConfig)`（经 live keymap 解析 `<leader>`，用户改 leader 键跟随）。新增按键级用例：真实 keymap 驱动 ctrl+x → q，断言 `Press ctrl+x q again to exit`。
+3. **[P2] 双句号**：`${recover}.${staleLine}` → `${recover}${staleLine}`；纯函数 + 渲染各补 `not.toContain("..")`。
+4. **[P2] 活跃 revert 下计数偏大**：`sync.data.message` 不过滤 reverted 消息，`all.length - index` 会把已隐藏尾部重复计入。改为按 `compareMessageToRevert(msg, session.revert) < 0` 过滤可见集再数。新增渲染用例：revert 在 msg_3、选 msg_2 → "2 messages"（非 "4"）。口径从「DB 删除集」改为「当前可见集」（用户拍板照 maintainer；两者各有依据，fix 文档记录了决策）。
+5. **[P3] PR 标题去斜杠**：`fix(tui/session)` → `fix(tui)`。
+6. **[P3] 卫生**：删 `ExitConfirmDecision` 未用的 `"reset"`；`import * as Selection` → `import { Selection }`。
+
+### 踩坑与经验（第二轮）
+
+1. **`@opentui/keymap` 的 `Binding` 形状要在源码里核，不能按直觉**：(a) `gather()` 返回的 binding 只有原始 `key`、没有已解析的 `sequence`，`formatCommandBindings` 对它输出空串；(b) `"a,b,c"` 的逗号拆分是**注册期** `commaBindingExpander` 做的，`gather()` 层仍是一个 binding；(c) binding `cmd` 内 `ctx.keymap.getPendingSequence()` 已是空（`sequence-clear` 先于 `runBinding` 的 observable 效果，实测为准）。三版 toast 文案都是靠临时 throw 帧文本探出来的，按"理应如此"写断言会全错。
+2. **渲染测试 stub 缺字段会让整文件全红**：`revertedCount` 新读 `sync.session.get`，stub 只有 `data.*` → 13 个用例同时 TypeError。修 stub 不修产品（真实上下文里 `session` 恒存在，`?.` 只会把夹具缺口藏进产品代码）。
+3. **`cascade: false` 跳过 `includeRoot` 循环的副作用要单独讲清**：reviewer 的措辞只覆盖"不取消"，没有覆盖"会被唤醒"。"不杀 X" 和 "X 完成后会不会唤醒会话"是两个不变量维度，拆开核实后再让用户拍板，不能默认 maintainer 两者都想过。
+4. **`bun run typecheck` 走 turbo 缓存**：改 `app.tsx` 后首轮 28/30 cache hit，必须 `--force` 全量跑（CLAUDE.md 既有条目「本地 turbo typecheck 通过≠干净环境通过」同型）。
+
 ## 度量
 
 | 指标           | 数值                   |
 | -------------- | ---------------------- |
-| 新增代码行数   | 945（含文档 350；产品源码约 190，测试约 400） |
+| 新增代码行数   | 第一轮 945；第二轮 +~120（产品 ~60，测试 ~60）；另 docs ~90 行修订 |
 | 修改代码行数   | 54 删除 / 复用行内改动 |
 | 删除代码行数   | 54                     |
 | 涉及文件数     | 16                     |
-| 新增测试用例数 | 18（confirm-exit 5 + cascade 2 + message-mouse 8 + dialog-message 渲染 5，另有 app-lifecycle 改造 1） |
-| 测试通过率     | tui 271/271；opencode prompt.test 新增用例全绿（全量文件存在与本改动无关的既有 flake，见下） |
+| 新增测试用例数 | 第一轮 18；第二轮 +3（leader q 按键级 1、活跃 revert 计数 1、双句号纯函数 1）+ 2 条既有用例扩展（cascade 双 job、stale 渲染补 `..` 断言），共 21 |
+| 测试通过率     | 第一轮：tui 271/271。第二轮（rebase 后）：tui 284（280 pass / 4 skip / 0 fail）；opencode `prompt.test.ts` cascade 用例 2/2、`lifecycle.test.ts` 32/32、`run-state.test.ts` 3/3（全量文件存在与本改动无关的既有 flake，见下） |
 | 发现 bug 数    | 2（fixture 缺端点、SDKProvider fetch 缺省发真实请求）——均为测试基建问题，非产品缺陷 |
-| 修复 bug 数    | 2                      |
-| 迭代轮次       | 设计 1 轮（文档评审通过）；实现 3 轮（每修复一轮）；#69 渲染测试调试 2 轮 |
+| 修复 bug 数    | 2（测试基建）+ 第二轮 4（产品：leader-q toast、双句号、revert 计数、cascade 语义收口） |
+| 迭代轮次       | 设计 1 轮；实现 3 轮；#69 渲染测试调试 2 轮；review 修复 3 轮（10-29 review、11-06 自审、12-02 第二轮 review） |
 
 > flake 说明：`packages/opencode/test/session/prompt.test.ts` 全量跑在本机偶发 5s 超时（三轮分别 7/6/2 个），失败集合在干净 dev 基线（独立 worktree）同样出现且两轮间不重叠；所有失败用例在分支上隔离单测连跑 5 次全绿。判定为共享机负载型既有 flake，与本分支改动无关，未在本分支内修。

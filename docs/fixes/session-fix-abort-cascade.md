@@ -81,6 +81,15 @@ TUI 中主 agent 运行时按两次 esc（5 秒内）打断本轮 run，所有�
 
 修改后的预期行为（用复现用例走一遍）：abort 后父 runner 中断、assistant message 记 `MessageAbortedError`；子 job `running` 不变；子完成后 `reportRunEnd` 发布 `Agent completed: …` 并唤醒父会话（#53 已打通的 parent wake 通道）。
 
+### 修订（review 第二轮，rebase 到含 PR #60 的 dev）
+
+合入前 maintainer 拍板：**`cascade: false` = 只中断本会话自己的 runner**——既不取消子 agent job，**也不取消本会话自己启动的后台 shell**（停子 agent 用 `agent_stop`，停后台 shell 用 `shell_kill`）。实现按 dev 上 `cancel` 的新结构（PR #60 合入后）重写，不是把旧行 `if (cascade !== false) cancelBackgroundJobs(...)` 塞回去：
+
+- `cascade === false` → 直接 `stopRoot`（`existing.cancel`，无 runner 则 `status.set idle`）后返回；**完全跳过** `expandPersistedDescendants`、`cancelBackgroundJobsPass`、后代 runner 取消、`includeRoot` 防重唤醒循环。
+- 默认路径（`agent_stop`、`Session.remove`、`DELETE /session/:id`、workspace warp）逐字不动，PR #60 的级联与 T10 replacement-run 契约完整保留。
+
+**已被接受的后果（maintainer 语义的一部分，此处显式记录）**：abort 后仍存活的后台 shell 完成时，`ShellTool.backgroundRun` Step P7 经 `ops.deliverAsync` 投递 `[shell task finished] …` 到本会话 → `prompt()` 写一条 user 消息 → `loop()` → `ensureRunning` 的 `Idle` 分支 `startRun`——**刚被 esc 停掉的会话会在 shell 结束时自己再跑一轮**。这与子 agent 完成后 `reportRunEnd` 唤醒父会话是同一机制、同一语义（PR 描述与 devlog 第一轮本就写明「子完成后经既有通知唤醒父会话」）。此前该路径不可达，因为默认级联把 shell 一并杀掉、不再有完成通知；`shell.ts` 的 metadata 注释「a stopped session is never woken by the completion notification」对 abort 路径不再成立，已改为注明 abort 是例外。
+
 **范围声明**：本修复只动 TUI/CLI 实际走过的 V1 链路（`SessionPrompt`）。`packages/core` 的 V2 `SessionRunner` 是平行 runtime，产品主路径零 V2 消费者（见 CLAUDE.md 已知限制），本issue 不涉 V2；若日后 app/serve 启用且发现同型级联，另行开单。
 
 ## 第五部分：正确性论证
@@ -93,27 +102,34 @@ TUI 中主 agent 运行时按两次 esc（5 秒内）打断本轮 run，所有�
    - abort 后父会话 `assertNotBusy` 恢复可用、可重新 prompt——runner 分支未动，天然保持。
 3. **无回归引入**：依赖第六部分用例 (a)(b)(c)(d)；其中 (c) 直接锁定 `agent_stop` 整树停止的既有断言（`test/agent-management/lifecycle.test.ts` "cancels the whole subtree and reports every member" 继续绿），(d) 锁定 `remove` 级联。
 
+修订（review 第二轮）：
+
+1. **根因消除**：abort 路径现在在任何树遍历之前短路，没有任何 job/后代被触碰；级联的唯一入口是默认路径。
+2. **不变量保持**：`stopRoot` 与默认路径首 pass 的 root 分支是同一个 Effect（`existing.cancel` / `status.set idle`），runner 转 Idle、`onInterrupt`、status 发布逐字等价；默认路径的 `Effect.all([stopRoot, stopTree(false)])` 与改前等价。
+3. **无回归**：`lifecycle.test.ts` 32/32、`run-state.test.ts` 3/3（含 T10 replacement run）在 rebase 后的分支上全绿；新增用例同时放 agent 子 job 与 `type: "shell"` 自有 job，`cascade: false` 两者都 `running`、默认两者都 `cancelled`。
+
 ## 第六部分：测试用例清单（计划）
 
 | 类型 | 用例描述 | 状态（修复后回填） |
 |------|---------|------------------|
-| 回归 | `test/session/prompt.test.ts`：父会话 loop hang 在 LLM，注册 `metadata.parentSessionId = parent` 的 running job；`prompt.cancel(parent, { cascade: false })` → job 仍 `running`，父会话 runner 已 idle | 待加 |
-| 新增 | 同上但默认参（不传 options）→ job 被 `cancelled`（级联默认保持，锁 teardown 语义不回退） | 待加 |
-| 新增 | `lifecycle.stop` 整树级联负例：既有 "cancels the whole subtree" 断言不修改、保持绿 | 待复跑 |
-| 新增 | abort 后子 delegation 完成仍回填父会话（经 lifecycle.create 真实 delegation：abort 父 runner → 放行子 job → 父收到 `Agent completed` 通知消息） | 待加 |
+| 回归 | `test/session/prompt.test.ts` "cancel with cascade false leaves subagent and own shell jobs running"：agent 子 job + `type: "shell"` 自有 job 同时在跑；`cascade: false` → 两者仍 `running`，父会话 runner 已 idle | 已加（第二轮扩展为双 job） |
+| 新增 | 同上但默认参（不传 options）→ 两个 job 都被 `cancelled`（级联默认保持，锁 teardown 语义不回退） | 已加（第二轮扩展为双 job） |
+| 新增 | `lifecycle.stop` 整树级联负例：既有 "cancels the whole subtree" 断言不修改、保持绿 | 已复跑：rebase 后 32/32 绿 |
+| 新增 | abort 后子 delegation 完成仍回填父会话（经 lifecycle.create 真实 delegation：abort 父 runner → 放行子 job → 父收到 `Agent completed` 通知消息） | 未加：第一轮以 tmux 真实模型端测覆盖（子跑满 120s 后结果回填父会话），进程内用例留待后续 |
 
 ## 第七部分：代码更新清单（计划）
 
 | 文件 | 函数 / 行号 | 改动概述 | 状态（修复后回填） |
 |------|------------|---------|------------------|
-| `packages/opencode/src/session/run-state.ts` | `cancel`（LL81-90） | 增加 `options?: { cascade?: boolean }`，false 时跳过 `cancelBackgroundJobs` | 待改 |
-| `packages/opencode/src/session/prompt.ts` | `Interface.cancel`（LL110）+ `cancel`（LL175-178） | 签名加可选参数并透传 | 待改 |
-| `packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts` | `abort`（LL246-249） | 传 `{ cascade: false }` | 待改 |
-| `packages/opencode/test/session/prompt.test.ts` | 新用例 | 第六部分 (a)(b)(d) | 待改 |
+| `packages/opencode/src/session/run-state.ts` | `cancel` | 第二轮按 dev 新结构重写：`stopRoot` 前置，`cascade === false` 时短路返回；默认路径不动；`CancelOptions` docstring 改为「只中断本会话 runner」并写明 shell 唤醒后果 | 已改 |
+| `packages/opencode/src/session/prompt.ts` | `Interface.cancel` + `cancel` | 签名加可选参数并透传 | 已改 |
+| `packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts` | `abort` | 传 `{ cascade: false }` | 已改 |
+| `packages/opencode/test/session/prompt.test.ts` | 新用例 | 第六部分回归 + 默认级联两条，均含 shell job | 已改 |
+| `packages/opencode/src/tool/shell.ts` | `backgroundRun` metadata 注释 | 「a stopped session is never woken」对 abort 路径不再成立，注明 abort 是例外 | 已改（第二轮） |
 
 ## 第八部分：文档更新清单（计划）
 
 | 文档路径 | 要改什么 | 状态（修复后回填） |
 |---------|---------|------------------|
-| `docs/devlog/2026-10-28-tui-esc-exit-message-menu.md` | 三合一修复 devlog（含度量段） | 待加 |
-| 无契约文档涉及 — `SessionRunState.cancel` / `SessionPrompt.cancel` 的旧签名行为（无条件级联）未见任何 design/spec 文档声明；新增可选参数为纯扩展。 | — | — |
+| `docs/devlog/2026-10-28-tui-esc-exit-message-menu.md` | 三合一修复 devlog（含度量段） | 已加；第二轮追加「review 第二轮修订」节 |
+| 无契约文档涉及 — `SessionRunState.cancel` / `SessionPrompt.cancel` 的旧签名行为（无条件级联）未见任何 design/spec 文档声明；新增可选参数为纯扩展。`bgshell-1` 子计划（PR #60）的 Step P9 注释描述的是默认路径，abort 的 `cascade: false` 是其显式例外，已在该子计划的 expectations 中核对不受影响。 | 已核对 |
