@@ -1082,11 +1082,11 @@ cancelled 通知同强度。
 
 报告、停止通知与 `agent_send` 的返回之所以对不上号，是因为它们都没有 run 的身份。本次给每个子 agent
 会话记录当前 run 的编号、起止时间、唤醒来源与结局，以及上一个 run 的结束（会话元数据 `agentRun`），三处都
-提供 run 号与时间；其中停止通知只能标为取消后读取的记录快照，不能据此推断哪次执行被取消（2026-11-02 复审修正，见 `session-fix-run-observations.md`）。每步请求末尾附一张不入历史的进度视图：当前时间、自身位置、谁在跑（带上一个 run 的
+提供 run 号与时间；其中停止通知只能标为取消后读取的记录快照，不能据此推断哪次执行被取消（2026-11-02 复审修正，见 `session-fix-run-observations.md`）。每步请求末尾附一张不入历史的进度视图：当前时间、谁在跑（带上一个 run 的
 结束）、谁在最近 10 分钟内停了。在跑行里的"上一个 run 已于某时结束"正好覆盖"报告排到发送之后"的那一步。
 
 2026-11-03 口径澄清：总览也只统计视图纳入的集合；已结束且过窗的子共同退出明细与计数，不能永久显示为 idle。
-筛选后无项则不注入这一节。运行项和未结算的 cut off 项仍保留；不删除 Session，也不限制显式查询。见 `session-fix-tail-window-counts.md`。
+已有直接子但筛选后无项时只保留 `Your subagents: 0 running.`，无直接子则不注入这一节。运行项和未结算的 cut off 项仍保留；不删除 Session，也不限制显式查询。见 `session-fix-tail-window-counts.md` 与 2026-11-10 的 `session-fix-tail-zero-running.md`。
 
 run 的结束由两件事共同定义：循环正常退出，且插件的停止钩子放行（issue #81，与 Claude Code 的
 `SubagentStop` 同义：阻止即同一 run 继续，父只在放行后收到那一次报告）。被取消的 run、因后代仍在跑而

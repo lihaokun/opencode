@@ -35,7 +35,7 @@
 | Hook input                                        | `{ sessionID, parentID?, agent, message: { info: AssistantMessage, parts: Part[] }, continuations: NonNegativeInt }`（`agent` 是本轮用户消息的 agent；continuations 由钩子之外的新用户消息与工具调用清零）                                             | 主契约 §4.4   | `plugin/src/index.ts` + `session/prompt.ts` | 类型声明 + 测试断言输入形状                                                          |
 | Hook output                                       | `{ decision: "allow" \| "block"; reason?: string }`，默认 allow                                                                                                                                                                                        | 主契约 §4.4   | 同上                                        | block 无 reason ⇒ 视为 allow；后写者胜                                               |
 | Config.stop_hook_block_cap                        | `NonNegativeInt`，缺省 8；0 = 不调用钩子                                                                                                                                                                                                               | 主契约 §4.4   | `core/src/v1/config/config.ts`              | schema 校验                                                                          |
-| 进度视图第一行                                    | `Now: <ISO+tz>. You are in run <n>, step <s>.` / 主会话 `You are at step <s>.`                                                                                                                                                                         | 主契约 §4.5   | `session/step-tail.ts`                      | 测试断言文本                                                                         |
+| 进度视图第一行                                    | `Now: <ISO+tz>.`；主会话与子会话相同，不展示自身 run 号与步号                                                                                                                                                                         | 主契约 §4.5   | `session/step-tail.ts`                      | 测试断言文本                                                                         |
 | 进度视图总览行                                    | `Your subagents: <d> direct, <r> running, <i> idle.`                                                                                                                                                                                                   | 主契约 §4.5   | 同上                                        | 同上                                                                                 |
 | 在跑行                                            | `<session_id>  <name>  run <n> since HH:MM:SS (<来源>), last step HH:MM:SS[; run <n−1> ended HH:MM:SS (<结局>)]`                                                                                                                                       | 主契约 §4.5   | 同上                                        | 同上                                                                                 |
 | 已结束行                                          | `<session_id>  <name>  run <n> ended HH:MM:SS (<结局>)`                                                                                                                                                                                                | 主契约 §4.5   | 同上                                        | 同上                                                                                 |
@@ -47,7 +47,7 @@
 | 摘要后缀                                          | ` (run <n>, ended HH:MM:SS)`（与属性同条件）                                                                                                                                                                                                           | 主契约 §4.6   | `session/prompt.ts` reportRunEnd            | server 独占措辞；TUI 原样显示                                                        |
 | renderTermination 操作与记录行 | 操作行由 cancel 返回状态决定；独立的 `Latest run record after cancellation: N, ...` 为读取快照；无记录省略后者 | 主契约 §4.6 / §5.4.2 | `agent-management/lifecycle.ts` | 不声称取消的执行号 |
 | `Runner.cancel` / `SessionRunState.cancel` 返回值 | 取消前状态标签 `Idle \| Running \| Shell \| ShellThenRun`（无 runner 时 `Idle`）                                                                                                                                                                       | 主契约 §5.4.2 | `effect/runner.ts`、`session/run-state.ts`  | renderTermination 操作行                                                             |
-| agent_send 返回首句                               | 六种写法见主契约 §4.6；末尾恒加 `Current state of one agent: agent_status(target="…").`                                                                                                                                                                | 主契约 §4.6   | `tool/agent.ts`                             | 测试六例                                                                             |
+| agent_send 返回首句                               | 六种写法见主契约 §4.6；保留 Accepted、单向消息与通知说明，不附带状态查询调用提示                                                                                                                                                                | 主契约 §4.6   | `tool/agent.ts`                             | 测试六例                                                                             |
 | agent_status 参数                                 | `{ target: string }`                                                                                                                                                                                                                                   | 主契约 §4.7   | `tool/agent.ts`                             | schema                                                                               |
 | agent_status 返回行                               | `session_id / name / agent_type / relation / status / run / previous run / last step / workdir`，run 行五种写法；非子会话无 run 与 previous run 行，在跑时有 last step 行                                                                              | 主契约 §4.7   | 同上                                        | 测试逐行                                                                             |
 | agent_status 失败文本                             | 被拒 `agent_list is denied for you, and agent_status shows the same information.`；非邻居 `<id> is not one of your neighbours; only yourself, your parent, your direct children and your siblings can be looked up.`；名字零匹配 / 多匹配同 agent_send | 主契约 §3     | `tool/agent.ts`                             | 测试两例                                                                             |
@@ -101,9 +101,9 @@
 
 **进度视图（commit 3）**
 
-- S14 门：无直接子或 `agent_list` deny → 不附带；筛选后无有效项同样不附带子 Agent 节
+- S14 门：无直接子或 `agent_list` deny → 不附带；已有直接子但筛选后无有效项则保留零运行行
 - S15 采集：一次 children SQL 和一次 status.list；窗口下界取 `min(now − 10min, previousStepStart)`。状态由 work 持有，首步初始化，同号 re-arm 保留（含根），新号或新 loop 重置；收到带 finish 的响应即推进，先于各提前退出分支；预检撤回/provider 拒绝不推进。
-- S16 渲染：在跑升序（`started_at ?? created`）、已结束降序（`ended_at ?? started_at`）、cut off 行不受窗口限制、各 10 行、省略行、上一个 run 的分号句；总览计数为两个列表截断前的集合，过窗结束/空闲无记录项不计数；两列表空时整节省略，重复计数独立保留；节序在重复计数之前
+- S16 渲染：在跑升序（`started_at ?? created`）、已结束降序（`ended_at ?? started_at`）、cut off 行不受窗口限制、各 10 行、省略行、上一个 run 的分号句；总览计数为两个列表截断前的集合，过窗结束/空闲无记录项不计数；已有直接子但两列表空时输出 `Your subagents: 0 running.`，时钟随之保留；重复计数独立保留；节序在重复计数之前
 - S17 删除花名册注入（`applyAgentRoster` 调用与实现），保留 sentinel 常量
 
 **报告与 agent_send（commit 4）**
@@ -111,7 +111,7 @@
 - S18 `reportRunEnd` 读关闭后的 agentRun → 已关闭才加 run / ended 属性与摘要后缀
 - S19 `Runner.cancel` / `SessionRunState.cancel` 返回取消前状态标签
 - S20 `renderTermination`：cancel → 读取最新记录；操作行与记录快照行独立，不从前后记录推导被取消的 run。
-- S21 `agent_send` 在 deliver **之前**取状态与 agentRun 快照 → 六种措辞 + agent_status 提示行；投递失败不输出
+- S21 `agent_send` 在 deliver **之前**取状态与 agentRun 快照 → 六种措辞与既有接受/单向消息说明；不附带状态查询提示，投递失败不输出
 
 **agent_status / agent_list（commit 5）**
 
@@ -128,7 +128,7 @@
 - run 号只在新 run 开始时加一：work 首次执行，或续跑时记录已被 `onExit` 关闭；普通 re-arm 不加；遗留打开记录在新 run 开始时关为 lost。
 - 首次 run 的唤醒来源是创建者（父）；结束报告唤醒的 run 来源记为发报告的子；人经 TUI 的 agent-message 路由记 `user`，经普通 prompt 端点记 `system`；其余记 `system`。
 - 结束报告标明实际关闭的 run，停止通知只附最新记录快照、不声称取消身份；run 号允许不连续，不回溯补发报告；同一 run 号的报告至多一份；lost 的 run 没有报告；崩溃后不补发通知。
-- `agent_send` 的六种措辞按投递前快照选择；非子会话只写 running / idle；末尾恒附 `agent_status` 提示行；既有三句单向消息说明保留；stopped / lost 的第二句不假定停止者是调用者。
+- `agent_send` 的六种措辞按投递前快照选择；非子会话只写 running / idle；不附带 `agent_status` 查询提示；既有三句单向消息说明保留；stopped / lost 的第二句不假定停止者是调用者。
 - `agent_status` 的可查范围、解析与权限与 `agent_list` 完全相同；`agent_list` 被禁用时 `agent_status` 不出现在工具表、执行也被拒（有意的不对称：`agent_list` 自身无执行期检查）。
 - `agent_list` 不带参数时默认上限 50；计数行按过滤后、截断前的集合统计；`query` 不匹配 `agent_type`；自己的行恒在第一行（§6 第 18 点）。
 - 进度视图只在有直接子且 `agent_list` 非 deny 的会话出现；两个列表各最多 10 行；窗口至少覆盖上一次带视图的步开始以来（压缩等不出视图的迭代不推进它），首步为 run 开始以来；cut off 行不受窗口限制；"last step" 是状态投影最近一次置 busy 的时间；花名册不再写入历史。
@@ -156,7 +156,7 @@
 - **INV-7（= I7）** 对任意步序列（工具步、询问钩子的最终回答、带中途插入新消息的最终回答）与任意 cap（1–8），钩子连续阻止长度不限：父收到的报告恰一份，其创建时间不早于最后一次询问；每次询问的 `continuations` 等于按定义推进的参照值；每个请求的最后一条用户消息文本等于当时最新的 reason 或插入消息；每次询问之前子会话的 `SessionStatus` 事件序列中没有 idle。—— T8
 - **INV-7b** 每段连续无工具、无新输入的退出尝试中询问与阻止次数 ≤ cap；一步含工具调用或钩子之外的新用户消息后计数从 0 重新累积。—— T8（steer、超 cap 的阻止）；定值用例（新 run 再次询问）
 - **INV-8（= I8）** 相邻两步请求的历史部分逐字相同（R1 扩展到带进度视图的会话）；视图文本不出现在会话历史与压缩输入中。
-- **INV-8b** 随机生成子集合（状态、记录、创建时间、最后一步时间）与窗口：在跑列表恰等于投影 running 的子按 `started_at ?? created` 升序取前 10；已结束列表恰等于空闲且有 run 记录且（已关闭且 `ended_at ≥ windowStart`，或未关闭）的子按 `ended_at ?? started_at` 降序取前 10；总览 direct/running/idle 为这两个集合截断前的大小，总数等于两分项之和；过窗结束项/空闲无记录项加入输入不影响输出；集合空返回 undefined。省略计数等于被截去的数量；非空视图行数恰为标题、各行与省略行之和（名字与唤醒来源名含换行、制表符、`]` 时也不多出一行）；同一输入两次渲染文本相同。—— T7 与 FastCheck 退窗性质
+- **INV-8b** 随机生成子集合（状态、记录、创建时间、最后一步时间）与窗口：在跑列表恰等于投影 running 的子按 `started_at ?? created` 升序取前 10；已结束列表恰等于空闲且有 run 记录且（已关闭且 `ended_at ≥ windowStart`，或未关闭）的子按 `ended_at ?? started_at` 降序取前 10；总览 direct/running/idle 为这两个集合截断前的大小，总数等于两分项之和。无子输入返回 undefined；已有子但两集合空时只返回 `Your subagents: 0 running.`。过窗结束项/空闲无记录项加入已有子集合不影响输出，加入空输入则产生零运行行。省略计数等于被截去的数量；非空视图行数恰为标题、各行与省略行之和（名字与唤醒来源名含换行、制表符、`]` 时也不多出一行），零运行视图恰为一行；同一输入两次渲染文本相同。—— T7 与 FastCheck 退窗性质
 - **INV-9（= I9）** 对权限规则形态 {无规则、`agent_list: deny` 通配、`agent_list` 具体 pattern 的 deny（`Permission.disabled` 只认 `pattern === "*"`，故不隐藏）、`agent_status: deny`} × 深度 {< limit, ≥ limit} 的全部组合，工具表中 `agent_status ∈ tools ⇔ agent_list ∈ tools`；`agent_list` 通配 deny 时 `agent_status` 执行被拒。—— 枚举
 - **INV-10（= I10）** 对任意发送方字段，`render()` 的输出与基线逐字相同；四条路径的 metadata 形状固定。—— 枚举
 - **INV-11（= I11）** 对同一会话的任意并发 patch 序列（随机的 setTitle / setMetadata / touch / setAgentModel；另 `updateMetadata` 并发自增 N 次恰得 N，每次写入的值各不相同），锁内按序发布的 `session.updated` 行序列中，title / metadata.note / agent / model.id 四个字段都不会回到出现过的值（丢失的更新就是回退），每次写入的值都在某一行出现过，最终行等于最后一个事件的行。这蕴含"每个字段等于最后一次写该字段的值"。—— T9
