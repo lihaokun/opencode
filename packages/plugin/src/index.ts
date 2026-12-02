@@ -266,7 +266,31 @@ export interface Hooks {
   ) => Promise<void>
   "tool.execute.before"?: (
     input: { tool: string; sessionID: string; callID: string },
-    output: { args: any },
+    output: {
+      args: any
+      /**
+       * When set, replaces the args the tool executes with — wholesale, not a
+       * merge, so spread the fields you are not rewriting:
+       *
+       * ```
+       * output.updatedInput = { ...output.args, command: wrap(output.args.command) }
+       * ```
+       *
+       * Writing `{ command }` alone would drop the model's `description`,
+       * `workdir`, `timeout` or `run_in_background`. The model-visible input
+       * (session transcript, replays, background shell notices and
+       * `shell_output`) and permission evaluation keep the original `args`, so
+       * an execution-layer rewrite (e.g. wrapping a command in a sandbox) stays
+       * invisible to the model. Must satisfy the tool's parameter schema:
+       * built-in and plugin tools reject invalid rewrites with a schema-invalid
+       * tool error before the tool body runs; MCP tools have no core-side
+       * schema, so a rewrite reaches the server as-is (server-side validation
+       * applies). Non-object values are wrapped as `{ value }`. Hooks that only
+       * mutate `args` in place are unaffected. Not honored by the MCP resource
+       * tools or synthetic agent delegations.
+       */
+      updatedInput?: any
+    },
   ) => Promise<void>
   "shell.env"?: (
     input: { cwd: string; sessionID?: string; callID?: string },

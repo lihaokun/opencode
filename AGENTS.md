@@ -161,3 +161,8 @@ const table = sqliteTable("session", {
 - Keep delivery vocabulary explicit. Prompts steer by default and promote at the next safe provider-turn boundary while the current drain requires continuation. An explicit `queue` input remains pending until the Session would otherwise become idle; promote one queued input at that boundary, then reevaluate continuation before promoting another. Promoting any new user input resets the selected agent's provider-turn allowance; a batch of steers resets it once.
 - Keep EventV2 replay owner claims separate from clustered Session execution ownership.
 - Keep the System Context algebra, registry, and built-ins in `src/system-context`; keep Context Source producers with their observed domains, and keep Session History selection plus Context Epoch persistence Session-owned.
+
+## Plugin Tool Input
+
+- `tool.execute.before` may set `output.updatedInput` to replace the args a tool executes with. It replaces wholesale, so a plugin that rewrites one field spreads the rest: `{ ...output.args, command: wrapped }`. The model-visible layer — `part.state.input`, the `tool.execute.after` args, permission patterns, background shell completion notices and `shell_output` / `shell_kill` output — keeps the original `args`. A tool that derives user-facing patterns from its input reads `ctx.visibleInput`, never its own params; `Tool.Context.visibleInput` is required on purpose so a missing value fails typecheck instead of silently evaluating permissions on a rewritten command.
+- `updatedInput` is wired only in V1 `SessionTools.resolve` (registry tools, dynamic MCP tools, code-mode child calls). V2 / core has no plugin hook layer; port this contract before wiring plugins there.

@@ -375,7 +375,11 @@ export default (async ({ client, project, directory, $ }) => {
       // cfg is the live merged config; mutate fields here.
     },
     "tool.execute.before": async (input, output) => {
-      // mutate output.args before the tool runs
+      // mutate output.args before the tool runs, or set output.updatedInput to
+      // replace what the tool executes while the model-visible input stays as
+      // the model emitted it (session transcript + permission checks).
+      // updatedInput replaces the args wholesale — spread the rest:
+      //   output.updatedInput = { ...output.args, command: wrap(output.args.command) }
     },
   }
 }) satisfies Plugin
@@ -387,6 +391,21 @@ Hook surface (mutate `output` in place; return `void`):
 - `config(cfg)`: once on init with the merged config
 - `chat.message`, `chat.params`, `chat.headers`
 - `tool.execute.before`, `tool.execute.after`
+  - `tool.execute.before` supports two rewriting modes: mutate `output.args` in
+    place (legacy; the mutation is visible to the model and permission rules),
+    or set `output.updatedInput` (execution-layer only). `updatedInput` replaces
+    the executed args wholesale — a partial object drops every other field the
+    model sent, so write `{ ...output.args, command: wrapped }` rather than
+    `{ command: wrapped }` (otherwise `workdir` / `timeout` /
+    `run_in_background` are lost) — must satisfy the tool's parameter schema,
+    and keeps `args` as what the model sees and what permission patterns
+    match — e.g. wrap a command in a sandbox without teaching the model the
+    wrapper. Background shell notices and `shell_output` also keep the
+    model-emitted command.
+    Built-in and plugin tools reject invalid rewrites with a schema-invalid
+    tool error; MCP tools have no core-side schema (server-side validation
+    applies). Not honored by the MCP resource tools or synthetic agent
+    delegations.
 - `tool.definition`
 - `command.execute.before`
 - `shell.env`
