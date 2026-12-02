@@ -100,6 +100,25 @@
 
 合并 dev（8 commits，无冲突）后在新基线上复跑。
 
+**CI unit 分片两轮全红的根因（2026-12-02）**：首轮判为"runner 慢"是错的，用户要求重查后
+在本地 2 CPU 约束（`taskset -c 0,1`）下复现了同一失败类，并做了 A/B：
+
+- dev tip（`dc663bcf9a`，**不含本 PR 任何改动**）在同样 2 CPU 约束下跑 `--shard=3/3`：
+  1217 pass / 1 fail，失败的是同一个 `run-process` 用例，墙钟与本分支一致（~5 min）
+  → 失败是 dev 当前树 × 受限 CPU 的性质，与本 PR 无关。
+- 机制：`cliIt.concurrent` 在 Linux 上用 `test.concurrent`（bun 默认 `--max-concurrency=20`），
+  实测 `run-process.test.ts` 运行期间**同时存活 ~22 个 `bun src/index.ts run` 子进程**，每个
+  RSS ~285 MB（合计 5.7 GB），挤在 2 核上；单进程裸启动 1.2 s，20 路超订后 30 s 预算
+  （`unknown stream finish` 用例）先死，更慢的 CI runner 上 60 s 预算
+  （`missing terminal finish` 三例，含 2/4/8 s 重试退避）也死。harness 超时后合成
+  `{exitCode:-1, stdout:""}`，所以表现为"stdout 为空 + exit≠0"而非 timeout 报错。
+- 对照：同一文件、同样 2 CPU，`--max-concurrency=4` → 29/29 通过（75 s）。裸启动耗时与
+  单进程 RSS 在 #60 前后无变化（1.2 s / 216 MB），代码没有变慢——变的是 11-28 → 12-02
+  之间 GitHub runner 的负载/配额。fork 已有同款记录（`docs/fixes/ci-fix-cli-smoke-timeouts.md`，
+  Windows 侧"长耗时尚未本机复现"），本次是 Linux 侧首次本地复现。
+- 处置：本 PR 不改 harness（范围控制）；CI 修复方向是给 Linux unit 分片也加
+  `--max-concurrency`（或 `cliIt` 用有界并发），另开 PR。
+
 ## 度量
 
 | 指标           | 数值                   |
