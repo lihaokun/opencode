@@ -748,9 +748,12 @@ export const ShellTool = Tool.define(
           type: "shell",
           title: commandPreview(input.command, 80),
           // Same shape agent delegation uses: cancelBackgroundJobs walks the
-          // session graph through this, so agent_stop and interrupt reach the
-          // process, and a stopped session is never woken by the completion
-          // notification.
+          // session graph through this, so agent_stop and session removal
+          // reach the process and a stopped session is never woken by the
+          // completion notification. Abort (session.abort, the TUI's esc) is
+          // the exception: it cancels with cascade: false, leaves this job
+          // running, and the completion notification below then wakes the
+          // aborted session for another turn.
           metadata: { sessionId: ctx.sessionID },
           run,
         })
