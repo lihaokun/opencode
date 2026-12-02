@@ -1,7 +1,7 @@
 import { render, TimeToFirstDraw, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { registerOpencodeSpinner } from "./component/register-spinner"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
-import { stringifyKeyStroke, type CommandContext } from "@opentui/keymap"
+import { type CommandContext } from "@opentui/keymap"
 import { Deferred, Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -75,6 +75,7 @@ import {
   COMMAND_PALETTE_COMMAND,
   OPENCODE_BASE_MODE,
   OpencodeKeymapProvider,
+  formatKeySequence,
   registerOpencodeKeymap,
   useBindings,
   useOpencodeKeymap,
@@ -995,24 +996,37 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     // <leader>q): that is where a mispress can happen. Explicit entry points
     // — the /exit slash command, dispatching app.exit — call the command
     // run above, which exits immediately.
-    bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]).map((binding) => ({
-      ...binding,
-      cmd: (ctx: CommandContext) => {
-        const decision = confirmExit(exitConfirm(), Date.now(), EXIT_CONFIRM_WINDOW_MS)
-        setExitConfirm(decision.next)
-        if (decision.decision === "exit") {
-          exit()
-          return
-        }
-        toast.show({
-          variant: "info",
-          // Name the key that was actually pressed — the same command is
-          // bound to ctrl+c, ctrl+d and <leader>q.
-          message: `Press ${stringifyKeyStroke(ctx.event)} again to exit`,
-          duration: EXIT_CONFIRM_WINDOW_MS,
-        })
-      },
-    })),
+    //
+    // gather() returns "ctrl+c,ctrl+d,<leader>q" as a single binding whose key
+    // is still the whole comma-separated string (the keymap splits it into
+    // one compiled binding per key at registration). The toast has to name
+    // the key that actually fired, so the split happens here instead and each
+    // key gets its own closure.
+    bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]).flatMap((binding) => {
+      const keys = typeof binding.key === "string" ? binding.key.split(",").map((key) => key.trim()) : [binding.key]
+      return keys.map((key) => ({
+        ...binding,
+        key,
+        cmd: (ctx: CommandContext) => {
+          const decision = confirmExit(exitConfirm(), Date.now(), EXIT_CONFIRM_WINDOW_MS)
+          setExitConfirm(decision.next)
+          if (decision.decision === "exit") {
+            exit()
+            return
+          }
+          toast.show({
+            variant: "info",
+            // Name the key that was actually pressed, not ctx.event: for the
+            // leader binding ctx.event is only the trailing "q", which alone
+            // would not exit. parseKeySequence resolves the <leader> token
+            // through the live keymap, so a user override of the leader key
+            // is followed too.
+            message: `Press ${formatKeySequence(ctx.keymap.parseKeySequence(key), tuiConfig)} again to exit`,
+            duration: EXIT_CONFIRM_WINDOW_MS,
+          })
+        },
+      }))
+    }),
   }))
 
   event.on("tui.command.execute", (evt, { workspace }) => {

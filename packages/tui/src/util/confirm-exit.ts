@@ -10,7 +10,7 @@ export type ExitConfirmState = {
 export const EXIT_CONFIRM_WINDOW_MS = 5000
 const EXIT_CONFIRM_THRESHOLD = 2
 
-export type ExitConfirmDecision = "count" | "exit" | "reset"
+export type ExitConfirmDecision = "count" | "exit"
 
 export function confirmExit(state: ExitConfirmState, now: number, windowMs = EXIT_CONFIRM_WINDOW_MS): {
   decision: ExitConfirmDecision

@@ -8,6 +8,7 @@ import { DialogConfirm } from "../../ui/dialog-confirm"
 import type { DialogContext } from "../../ui/dialog"
 import type { PromptInfo } from "../../component/prompt/history"
 import { stripPromptPartIDs as strip } from "../../prompt/part"
+import { compareMessageToRevert } from "../../util/session"
 
 /** Snapshot diffs are pruned after 7 days (Snapshot.prune), so reverting an
  * older message may not be able to restore file changes. The confirm dialog
@@ -23,7 +24,7 @@ export function revertConfirmMessage(input: { reverted: number; stale: boolean }
   const staleLine = input.stale
     ? " This message is older than 7 days: its snapshot may have been pruned, and file changes may not be restorable."
     : ""
-  return `${base} ${recover}.${staleLine}`
+  return `${base} ${recover}${staleLine}`
 }
 
 export function DialogMessage(props: {
@@ -37,15 +38,20 @@ export function DialogMessage(props: {
   const route = useRoute()
   const clipboard = useClipboard()
 
-  // Server-side deletion set: the revert boundary lands on this message (it
-  // is a user message — the timeline and the message row only offer user
-  // messages), and cleanup removes it and everything after it, assistants
-  // included. The count must match what actually gets deleted.
+  // Counts the messages a revert from here would remove, assistants included
+  // (the server's boundary lands on this user message and cleanup removes it
+  // and everything after it regardless of role). Only messages that are
+  // visible now are counted: when the session already has an active revert,
+  // the already-hidden tail is still in the store and cleanup will remove it
+  // too, but the user has accepted that tail as gone — counting it again
+  // would overstate what this revert changes.
   const revertedCount = createMemo(() => {
     const all = sync.data.message[props.sessionID] ?? []
-    const index = all.findIndex((x) => x.id === props.messageID)
+    const boundary = sync.session?.get(props.sessionID)?.revert
+    const visible = boundary ? all.filter((x) => compareMessageToRevert(x, boundary) < 0) : all
+    const index = visible.findIndex((x) => x.id === props.messageID)
     if (index === -1) return 0
-    return all.length - index
+    return visible.length - index
   })
 
   const revert = async (dialog: DialogContext) => {

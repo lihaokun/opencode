@@ -68,4 +68,11 @@ describe("revertConfirmMessage", () => {
     expect(text).toContain("older than 7 days")
     expect(text).toContain("snapshot may have been pruned")
   })
+
+  test("no doubled period between the recover hint and the stale line", () => {
+    // Review of PR #88 (round 2): the template appended "." after a recover
+    // sentence that already ended in one.
+    expect(revertConfirmMessage({ reverted: 2, stale: true })).not.toContain("..")
+    expect(revertConfirmMessage({ reverted: 2, stale: false })).not.toContain("..")
+  })
 })

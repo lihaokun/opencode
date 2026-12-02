@@ -45,7 +45,7 @@ const userMessage = (overrides: Partial<Message> = {}): Message =>
 const assistantMessage = (overrides: Partial<Message> = {}): Message =>
   ({ ...userMessage(), role: "assistant", ...overrides }) as Message
 
-async function mountDialogMessage(input: { messages: Message[]; openMessageID?: string }) {
+async function mountDialogMessage(input: { messages: Message[]; openMessageID?: string; revert?: object }) {
   const revertCalls: string[] = []
   const tmp = await tmpdir()
   const state = path.join(tmp.path, "state")
@@ -76,6 +76,9 @@ async function mountDialogMessage(input: { messages: Message[]; openMessageID?: 
         message: { ses_1: input.messages },
         part: {},
       },
+      // The dialog reads session.revert to count only visible messages; the
+      // stub answers for the one session the harness mounts.
+      session: { get: () => (input.revert ? { id: "ses_1", revert: input.revert } : undefined) },
     } as unknown as Store
 
     // The real SDK client over a stub fetch: session.revert goes out as POST
@@ -257,6 +260,37 @@ test("interleaved turns count assistants from the selected message on", async ()
   }
 })
 
+test("an active revert hides the already-reverted tail from the count", async () => {
+  // Review of PR #88 (round 2): the store keeps reverted messages, so a revert
+  // from an earlier message must not count the tail the user already accepted
+  // as gone. History: u1, a1, u2, a2, u3, a3 with an active revert at u3;
+  // selecting u2 removes u2 and a2 as far as the user can see — "2 messages",
+  // not 4.
+  const mounted = await mountDialogMessage({
+    messages: [
+      userMessage(),
+      assistantMessage({ id: "msg_1a" }),
+      userMessage({ id: "msg_2", time: { created: Date.now() + 2 } }),
+      assistantMessage({ id: "msg_2a", time: { created: Date.now() + 3 } }),
+      userMessage({ id: "msg_3", time: { created: Date.now() + 4 } }),
+      assistantMessage({ id: "msg_3a", time: { created: Date.now() + 5 } }),
+    ],
+    openMessageID: "msg_2",
+    revert: { messageID: "msg_3", messageTimeCreated: Date.now() + 4 },
+  })
+  const { app } = mounted
+
+  try {
+    await chooseRevert(app)
+    await wait(app, () => app.captureCharFrame().includes("Confirm Revert"))
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("2 messages (starting with this one)")
+    expect(frame).not.toContain("4 messages")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("stale messages add the snapshot warning to the confirm copy", async () => {
   const eightDays = Date.now() - 8 * 24 * 60 * 60 * 1000
   const mounted = await mountDialogMessage({
@@ -269,6 +303,9 @@ test("stale messages add the snapshot warning to the confirm copy", async () => 
     await wait(app, () => app.captureCharFrame().includes("Confirm Revert"))
     const frame = app.captureCharFrame()
     expect(frame).toContain("older than 7 days")
+    // Review of PR #88 (round 2): the stale line was appended after a
+    // trailing period, which rendered "...new message.." — one period only.
+    expect(frame).not.toContain("..")
   } finally {
     app.renderer.destroy()
   }
