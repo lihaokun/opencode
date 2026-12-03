@@ -4668,6 +4668,96 @@ it.instance("cancel records MessageAbortedError on interrupted process", () =>
   }),
 )
 
+// Abort without cascade keeps the tree's background jobs running (#87): the
+// agent job is a stand-in for a delegation (same metadata shape AgentLifecycle
+// writes — job id = child session id, parentSessionId = caller), and the shell
+// job has the shape ShellTool.backgroundRun starts (type "shell",
+// metadata.sessionId = the session that ran it). Neither may be touched: esc
+// interrupts this session's own run only, and stopping a subagent or a shell
+// is agent_stop's / shell_kill's job. After the abort, the completion notice of
+// either job wakes the session again — that is the accepted consequence.
+it.instance("cancel with cascade false leaves subagent and own shell jobs running", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const background = yield* BackgroundJob.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.hang
+    yield* user(chat.id, "hello")
+
+    const childDone = yield* Deferred.make<string>()
+    const child = yield* sessions.create({ parentID: chat.id, title: "subagent" })
+    yield* background.start({
+      id: child.id,
+      type: "agent",
+      title: "look around",
+      metadata: { parentSessionId: chat.id, sessionId: child.id },
+      run: Deferred.await(childDone),
+    })
+    const shellDone = yield* Deferred.make<string>()
+    yield* background.start({
+      id: "shell_own",
+      type: "shell",
+      title: "npm run watch",
+      metadata: { sessionId: chat.id },
+      run: Deferred.await(shellDone),
+    })
+
+    const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* waitForBusy(chat.id)
+    yield* prompt.cancel(chat.id, { cascade: false })
+    const exit = yield* Fiber.await(fiber)
+    expect(Exit.isSuccess(exit)).toBe(true)
+
+    expect((yield* background.get(child.id))?.status).toBe("running")
+    expect((yield* background.get("shell_own"))?.status).toBe("running")
+    yield* Deferred.succeed(childDone, "done")
+    yield* Deferred.succeed(shellDone, "done")
+  }),
+)
+
+it.instance("cancel with default options still cascades to subagent and own shell jobs", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const background = yield* BackgroundJob.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.hang
+    yield* user(chat.id, "hello")
+
+    const childDone = yield* Deferred.make<string>()
+    const child = yield* sessions.create({ parentID: chat.id, title: "subagent" })
+    yield* background.start({
+      id: child.id,
+      type: "agent",
+      title: "look around",
+      metadata: { parentSessionId: chat.id, sessionId: child.id },
+      run: Deferred.await(childDone),
+    })
+    const shellDone = yield* Deferred.make<string>()
+    yield* background.start({
+      id: "shell_own",
+      type: "shell",
+      title: "npm run watch",
+      metadata: { sessionId: chat.id },
+      run: Deferred.await(shellDone),
+    })
+
+    const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* waitForBusy(chat.id)
+    yield* prompt.cancel(chat.id)
+    const exit = yield* Fiber.await(fiber)
+    expect(Exit.isSuccess(exit)).toBe(true)
+
+    expect((yield* background.get(child.id))?.status).toBe("cancelled")
+    expect((yield* background.get("shell_own"))?.status).toBe("cancelled")
+  }),
+)
+
 raceNoLLMServer.instance(
   "finalizes assistant when cancelled before processor creation completes",
   () =>
