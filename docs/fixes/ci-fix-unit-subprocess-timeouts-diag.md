@@ -73,7 +73,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | 本文件                                                                        | 根因/证据/修复/A-B                                                       | 本 PR |
 | `docs/devlog/2026-12-03-issue117-ci-diag.md`                                  | 补根因与修复结果                                                         | 本 PR |
 | issue #117                                                                    | 回复：20 路并发前提不成立 + 真实根因 + 修复                              | 待发  |
-| PR #105 devlog `docs/devlog/2026-11-02-provider-output-token-max-fallback.md` | 其"CI unit 分片两轮全红的根因"段仍是 20 路并发说法，需标注已被 #117 修正 | 本 PR |
+| PR #105 devlog `docs/devlog/2026-11-02-provider-output-token-max-fallback.md` | 其"CI unit 分片两轮全红的根因"段仍是 20 路并发说法，需标注已被 #117 修正 | PR #105（该文件属 #105 的 diff；修正意见由本 PR 提供） |
 
 **后续候选（另开 issue）**：
 
