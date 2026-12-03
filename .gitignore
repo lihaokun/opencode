@@ -19,6 +19,8 @@ ts-dist
 .omo/
 /result
 refs
+# unit CI diagnostics (test.yml "Upload unit diagnostics")
+/ci-diag
 Session.vim
 /opencode.json
 a.out
