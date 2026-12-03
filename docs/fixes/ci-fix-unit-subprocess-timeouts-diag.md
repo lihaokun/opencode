@@ -1,6 +1,6 @@
 # 修正方案 — unit 分片 CLI 子进程测试超时（#117）
 
-- 状态：根因已定位并本机复现；修复已实施（测试基建，不改产品代码）。首轮 CI（head e636d4b4e8）：6 个 unit 分片零冻结；HttpApi exerciser 不走 test preload 仍吃 audit → 第二轮把 `NPM_CONFIG_AUDIT=false` 提到 job 级并修正 npm 缓存路径。第二轮 CI（run 47058836302，head 02dca460be）：**linux 三分片 + windows 3/3 全绿，exerciser 绿，六分片 trace 零冻结**；windows 残留两族与 #117 无关（windows 1/3 `shell-background` 10s——#93 同样的 3 个用例；windows 2/3 ShareNext——ModelsDev 真实网络请求，见文末 P4）
+- 状态：根因已定位并本机复现；修复已实施（测试基建，不改产品代码）。首轮 CI（run 47053727761）：6 个 unit 分片零冻结；HttpApi exerciser 不走 test preload 仍吃 audit → 第二轮把 `NPM_CONFIG_AUDIT=false` 提到 job 级并修正 npm 缓存路径。第二轮 CI（run 47058836302，head 02dca460be）：**linux 三分片 + windows 3/3 全绿，exerciser 绿，六分片 trace 零冻结**；windows 残留两族与 #117 无关（windows 1/3 `shell-background` 10s——#93 同样的 3 个用例；windows 2/3 ShareNext——ModelsDev 真实网络请求，见文末 P4）
 - 日期：2026-12-03
 - 对应 issue：[#117](https://github.com/lihaokun/opencode/issues/117)
 - workflow 路径：`docs/workflow.md` §7 bug-fix flow；修复分类：测试/CI 基建，不改变公共接口或 Agent 契约
@@ -54,7 +54,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | 验证         | 裸 Arborist 冷缓存 A/B：audit 关 64s / 开 203s；audit 关的 profile 无 audit 帧                                                                                                                                                                                                                                                                                           | 已验证               |
 | 验证         | 冷 HOME 的 ACP 子进程：t+45–60s 出现 `node_modules`（独立复现安装时长）                                                                                                                                                                                                                                                                                                  | 已验证               |
 | 验证         | 首轮 CI（run 47053727761）：6 个 unit 分片 diag trace 零冻结（max lag 0.4–4.0s，之前 53–94s），linux 148/143/372s 回到 11-28 绿基线（153/155/362）；linux 1/3 与 windows 1/3 的失败属其他族：exerciser 30s scenario（audit 仍开 → 第二轮修）、`shell-background bg-marker` 10s（#93 的 run 同样失败，Windows 预存）、compaction `<250ms` 时序断言（270ms，Windows 抖动） | 已验证               |
-| 验证         | 第二轮 CI（run [47058836302](https://github.com/lihaokun/opencode/actions/runs/47058836302)，head 02dca460be，job 级 audit 关 + npm 缓存）：linux 1/2/3 + windows 3/3 + e2e 首轮即绿（linux 136/157/368s，与 11-28 基线 153/155/362s 持平），HttpApi exerciser 两个 30s scenario 都不再超时；6 个分片 trace 零冻结（max lag 0.17–3.2s）。windows 2/3 的 ShareNext 失败重跑即绿（见下）；windows 1/3 两次 attempt 各有 3 个 `shell-background` 用例 10s 超时（attempt 1 冷 npm 缓存、attempt 2 热缓存，同一文件同一用例集），属 Windows 预存族：#93 的 run 46844352183 windows 1/3 失败的是**完全相同**的 3 个用例，该文件在 linux 1/3 同 commit 只要 0.08–0.13s，且该分片 trace 零冻结（父进程健康）→ 是子进程首输出在 Windows 慢，不是 #117 | 已验证（linux 全绿；windows 残留两族见下） |
+| 验证         | 第二轮 CI（run [47058836302](https://github.com/lihaokun/opencode/actions/runs/47058836302)，job 级 audit 关 + npm 缓存）：linux 1/2/3 + windows 3/3 + e2e 首轮即绿（linux 136/157/368s，与 11-28 基线 153/155/362s 持平），HttpApi exerciser 两个 30s scenario 都不再超时；6 个分片 trace 零冻结（max lag 0.17–3.2s）。windows 2/3 的 ShareNext 失败重跑即绿（见下）；windows 1/3 两次 attempt 各有 3 个 `shell-background` 用例 10s 超时（attempt 1 冷 npm 缓存、attempt 2 热缓存，同一文件同一用例集），属 Windows 预存族：#93 的 run 46844352183 windows 1/3 失败的是**完全相同**的 3 个用例，该文件在 linux 1/3 同 commit 只要 0.08–0.13s，且该分片 trace 零冻结（父进程健康）→ 是子进程首输出在 Windows 慢，不是 #117 | 已验证（linux 全绿；windows 残留两族见下） |
 
 ## 第七部分：代码更新清单
 
@@ -63,7 +63,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | `packages/opencode/test/preload.ts`         | `NPM_CONFIG_AUDIT=false` + 注释                | 本 PR |
 | `.github/workflows/test.yml`                | `Cache npm` 步骤；删探针步骤                   | 本 PR |
 | `packages/opencode/test/ci-diag-preload.ts` | 保留；lag 用单调时钟；注释更新                 | 本 PR |
-| `packages/opencode/test/lib/cli-process.ts` | 撤销 `--cpu-prof` 钩子（回到 bb65b9e221 版本） | 本 PR |
+| `packages/opencode/test/lib/cli-process.ts` | 撤销 `--cpu-prof` 钩子（文件回到 dev 版本，零 diff） | 本 PR |
 | `.gitignore`                                | `/ci-diag`                                     | 本 PR |
 
 ## 第八部分：文档更新清单
