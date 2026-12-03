@@ -103,7 +103,6 @@ if (dir) {
   // /proc/stat jiffies (user nice system idle iowait irq softirq steal guest guest_nice)
   // and the parent's own /proc/self/stat: utime stime state. Returned as deltas
   // since the previous sample so "busy vs blocked vs stolen" is readable.
-  const CLK = 100
   const readStat = () => {
     if (!linux) return {}
     try {
@@ -149,7 +148,6 @@ if (dir) {
   let sumLag = 0
   let nLag = 0
   const timer = setInterval(() => {
-    const now = Date.now()
     // `performance.now()` is monotonic; Date.now() is not (seen jumping ~40 min
     // on a Hyper-V runner for a single sample). Use the monotonic clock for lag.
     const mono = performance.now()
