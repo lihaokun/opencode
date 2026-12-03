@@ -2,28 +2,23 @@
 // `.github/workflows/test.yml` opts in with `--preload`, so local runs and the
 // turbo `test` script are unchanged.
 //
-// Why: the unit shards failed on CLI-subprocess tests with shapes the
-// per-file concurrency cap cannot explain (#117). A serial ACP test hit the
-// outer 60s bun deadline before its inner 30s Effect deadline fired, and a
-// 60s harness timeout returned after 162s. Both mean the *test process* was
-// stalled, not that one child booted slowly. This preload records what the
-// runner was doing at those moments:
+// Why: the unit shards went red on CLI-subprocess tests with shapes the
+// per-file concurrency cap could not explain (#117). The trace this preload
+// produced showed, in every shard, one event-loop stall of 53-94s with the
+// process at ~105% CPU; the CPU profile written at the end of such a stall
+// identified it as npm's audit (metavuln-calculator semver matching) inside
+// the config loader's fork-detached `npm install @opencode-ai/plugin`, which
+// every fresh config dir triggers. Audit is now off in test/preload.ts; this
+// preload stays as the tripwire so a regression shows up as a profile instead
+// of as rotating 30s timeouts.
 //
 //   - event-loop lag (setInterval drift), sampled every second
-//   - direct child processes of the test process (count, cpu, rss, command)
-//   - grandchildren (the CLI children's own children: git, bash tools, MCP
-//     servers) — the ones that can hold inherited stdio pipes open and stall
-//     the harness's process-group shutdown
-//   - whole-machine cpu% / rss / available memory / load average
+//   - /proc/stat jiffy deltas (idle/iowait/steal) and the parent's own utime/stime/state
+//   - direct children and grandchildren of the test process (pid/ppid/pcpu/rss/comm)
+//   - a CPU profile of the parent, written whenever a >=10s loop gap is observed
 //
-// Output: one JSON line per sample in `$OPENCODE_CI_DIAG_DIR/diag-<pid>.jsonl`
-// (the workflow creates the dir and uploads it). No-op when the env var is
-// unset. Per-test attribution comes from the junit reporter the workflow also
-// enables; this file is the time axis to join against (`t` is epoch ms).
-//
-// No bun:test hooks: in bun 1.4.4 a hook declared with a parameter is treated
-// as done-callback style and times out, and neither `this` nor a ctx exposes
-// the running test, so hooks bought nothing over the junit reporter.
+// Output: `$OPENCODE_CI_DIAG_DIR/diag-<pid>.jsonl` plus `parent-stall-*.cpuprofile`.
+// No-op when the env var is unset.
 
 import inspector from "node:inspector"
 import { readFileSync, writeFileSync } from "node:fs"
@@ -36,7 +31,9 @@ if (dir) {
   await mkdir(dir, { recursive: true })
   const out = path.join(dir, `diag-${process.pid}.jsonl`)
   const write = (line: Record<string, unknown>) =>
-    appendFile(out, JSON.stringify({ t: Date.now(), ...line }) + "\n").catch(() => {})
+    appendFile(out, JSON.stringify({ t: Date.now(), mono: Math.round(performance.now()), ...line }) + "\n").catch(
+      () => {},
+    )
 
   const linux = process.platform === "linux"
   const readMeminfo = () => {
@@ -147,14 +144,17 @@ if (dir) {
 
   // ---- event loop lag ----
   const PERIOD = 1_000
-  let last = Date.now()
+  let last = performance.now()
   let maxLag = 0
   let sumLag = 0
   let nLag = 0
   const timer = setInterval(() => {
     const now = Date.now()
-    const lag = Math.max(0, now - last - PERIOD)
-    last = now
+    // `performance.now()` is monotonic; Date.now() is not (seen jumping ~40 min
+    // on a Hyper-V runner for a single sample). Use the monotonic clock for lag.
+    const mono = performance.now()
+    const lag = Math.round(Math.max(0, mono - last - PERIOD))
+    last = mono
     if (lag > maxLag) maxLag = lag
     sumLag += lag
     nLag++

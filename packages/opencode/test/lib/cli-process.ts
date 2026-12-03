@@ -102,7 +102,6 @@ export type SpawnOpts = { readonly timeoutMs?: number; readonly env?: Record<str
 // dependency contention can exceed 30s even when an isolated invocation is
 // healthy, so keep the child deadline below the outer 120s test deadline.
 export const CLI_PROCESS_TIMEOUT_MS = 60_000
-let diagChildCounter = 0
 
 // Windows CI cold starts of `bun run src/index.ts serve` can exceed 15s before
 // binding a port, so match ACP's startup budget on Windows while leaving room
@@ -436,16 +435,9 @@ export function withCliFixture<A, E>(
       // Acquire the subprocess. Release ends stdin (clean shutdown — ACP exits
       // on stdin EOF) and falls back to SIGTERM if it doesn't exit promptly.
       // Either way we await proc.exited so the test scope doesn't leak.
-      // Diagnostic hook (#117): with OPENCODE_CI_DIAG_DIR set, the ACP child
-      // writes a CPU profile on exit so the per-shard stall can be attributed
-      // to the code the child is running. Off by default; no effect on tests.
-      const diagDir = process.env.OPENCODE_CI_DIAG_DIR
-      const childFlags = diagDir
-        ? ["--cpu-prof", `--cpu-prof-dir=${diagDir}`, `--cpu-prof-name=acp-child-${process.pid}-${diagChildCounter++}`]
-        : []
       const proc = yield* Effect.acquireRelease(
         Effect.sync(() =>
-          Bun.spawn(["bun", ...childFlags, "run", cliEntry, ...argv], {
+          Bun.spawn(["bun", "run", cliEntry, ...argv], {
             cwd: opts?.cwd ?? home,
             env: { ...process.env, ...env, PWD: opts?.cwd ?? home, ...opts?.env },
             stdin: "pipe",

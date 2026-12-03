@@ -63,6 +63,18 @@ jobs:
           git config --global user.email "bot@opencode.ai"
           git config --global user.name "opencode"
 
+      # npm's cacache. The config loader installs @opencode-ai/plugin into every
+      # fresh config dir (one per test process, one per CLI child), and on a
+      # cold cache that fetch is ~55s per dir (#117). Audit is off in the test
+      # preload; a warm cache keeps the remaining IO under the test budgets.
+      - name: Cache npm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/../.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
       - name: Cache Turbo
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -90,33 +102,6 @@ jobs:
             free -m
             grep -m1 "model name" /proc/cpuinfo || true
           fi
-
-      # JS throughput probe: the diag trace shows the bun test process burning
-      # ~1 core for the whole shard on current runners, ~20x the CPU the same
-      # files cost locally (#117). A JIT-less runtime would look exactly like
-      # that, so time a fixed loop with both runtimes before blaming the tests.
-      - name: JS throughput probe
-        run: |
-          cat > "$RUNNER_TEMP/jsprobe.js" <<'JS'
-          const N = 50_000_000
-          let x = 0
-          const t = Date.now()
-          for (let i = 0; i < N; i++) x += (i % 7) * 3
-          console.log(JSON.stringify({ ms: Date.now() - t, x }))
-          JS
-          echo "bun:  $(bun "$RUNNER_TEMP/jsprobe.js")"
-          echo "node: $(node "$RUNNER_TEMP/jsprobe.js")"
-
-          # Same boot the CLI subprocess tests pay for, outside bun test: three
-          # cold-cache boots of the opencode CLI from packages/opencode.
-          for i in 1 2 3; do
-            T="$(mktemp -d)"
-            S="$(date +%s%N)"
-            ( cd packages/opencode && env -i PATH="$PATH" HOME="$T" XDG_CACHE_HOME="$T/.cache" OPENCODE_CONFIG_CONTENT='{}' OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_PURE=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_AUTH_CONTENT='{}' bun run src/index.ts --help >/dev/null 2>&1 )
-            E="$(date +%s%N)"
-            echo "cli-boot-$i: wall=$(( (E - S) / 1000000 ))ms"
-            rm -rf "$T"
-          done
 
       - name: Run unit tests
         timeout-minutes: ${{ matrix.settings.timeout }}
