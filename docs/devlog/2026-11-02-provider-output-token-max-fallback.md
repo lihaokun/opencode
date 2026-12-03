@@ -100,6 +100,8 @@
 
 合并 dev（8 commits，无冲突）后在新基线上复跑。
 
+**[已修正，2026-12-03：下段"20 路并发"的归因不成立——CI 经 package.json script 一直是 `--max-concurrency 4`；真实根因是 npm audit 在配置加载器的 forkDetach `npm install @opencode-ai/plugin` 里占满主线程 53–94s，见 `docs/fixes/ci-fix-unit-subprocess-timeouts-diag.md` 与 issue #117]**
+
 **CI unit 分片两轮全红的根因（2026-12-02）**：首轮判为"runner 慢"是错的，用户要求重查后
 在本地 2 CPU 约束（`taskset -c 0,1`）下复现了同一失败类，并做了 A/B：
 
