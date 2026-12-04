@@ -1,7 +1,7 @@
 # PR #82 第二轮评审修复：升级并发/回滚、plugin SDK 门禁语义、CLI 入口改名
 
 > 对应 lihaokun 2026-12-03 的 CHANGES_REQUESTED 评审（P1 ×12、P2 ×4 组，评审 head `6cf6b8e440`）。评审正文分两段：前半是第一轮（2026-11-28）意见的回执，后半才是本轮新发现。
-> 分支 `fixes/issues-65-68-analysis`，本轮提交 `97c06ec331`..`7572e11eb5`。
+> 分支 `fixes/issues-65-68-analysis`，本轮提交 `97c06ec331`..`967bf157c1`。
 > 修正方案（§7.1 八部分，含决策 D-1～D-10 与逐项 RED/falsify 记录）：`docs/fixes/installation-fix-pr82-review-r2.md`。本文只记过程与度量，不重复方案内容。
 
 ## 做了什么
@@ -12,7 +12,7 @@
 | 1 | P1-1/2/3、P2-2a/b | plugin SDK 门禁谓词从「声明配置文件 ∈ dir」改为「**插件文件 ∈ dir 子树**」（`ConfigPlugin.pluginFileUnder`，config/tui 共用）；`OPENCODE_CONFIG_CONTENT` 的 origins 在循环前预读、只喂门禁（不提前 merge，避免翻转 first-wins 去重的 scope）；`Effect.promise+catch` 死代码改 `tryPromise+catch`；TUI 门禁删掉自动发现扫描 | `87d2595202`、`cf5eeeaaf3` |
 | 2 | P1-6/7/8a/8b/9/10、P2-3、✚a/✚c、D-7/D-8/D-10 | `Flock("upgrade:<binDir>")` 临界区 + `mkdtemp` 私有 staging；`downloadToFile` 三处写盘错误进 typed 通道 + 流式 sha256；Windows park 回滚 + 启动自愈；`Expand-Archive -LiteralPath` + 引号 doubling；删 `FCODE_GITHUB_*` seam；三处文法禁前导零；draft 过滤 + 30s 超时；sums 锚定 64-hex 大小写不敏感；topDir 唯一；不搬 `package.json`；删 `info()/Info` 等死接口；`latest()/method()` 失败在手动命令里报告而非抛栈；本地版本新于 latest 的文案；httpapi handler strip `v` | `92c5039ba9`（设计文档）、`884b470d45` |
 | 3 | P1-4/5/11、P1-12iii/iv、D-2/D-6 | `scriptName("fcode")`（`PROGRAM` 常量）+ 全部用户可见 `opencode <cmd>` 文案；mDNS default 唯一来源化（去 yargs default，`MDNS.DEFAULT_DOMAIN`）；uninstall 行级认领 + 标记块清理 + `Global.Path.home`；macOS 数据目录文档改 `~/.local/share`；help 快照重生成 | `44e42393ce` |
-| 4 | P1-12（T-7 Windows CI）、P2-1、P2-4 | `archive.test.ts` fixture 改用宿主 `path` 构造（第 3 批推上去后 Windows CI 抓到的用例自身平台假设错误）；`FCODE_PURE` 入别名表 + `runtime-flags.ts` 对齐扫描；`else` → early return；devlog「已回写 CLAUDE.md」措辞；fork-autoupdate 设计文档的 `betaNumber` 不变量、`extractTarGz`、流式摘要、httpapi 200 用例四处同步；`serve`/`debug info`/`pr`/`github`/`run` 横幅与提示里残留的 `opencode` 一并改名 | `7572e11eb5` |
+| 4 | P1-12（T-7 Windows CI）、P2-1、P2-4 | `archive.test.ts` fixture 改用宿主 `path` 构造（第 3 批推上去后 Windows CI 抓到的用例自身平台假设错误）；`FCODE_PURE` 入别名表 + `runtime-flags.ts` 对齐扫描；`else` → early return；devlog「已回写 CLAUDE.md」措辞；fork-autoupdate 设计文档的 `betaNumber` 不变量、`extractTarGz`、流式摘要、httpapi 200 用例四处同步；`serve`/`debug info`/`pr`/`github`/`run` 横幅与提示里残留的 `opencode` 一并改名 | `967bf157c1` |
 
 ### 本轮踩到的坑（按时间）
 

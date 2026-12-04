@@ -432,8 +432,8 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `FORK_INSTALL.md` | `:193` macOS 路径；`--install-dir` 行补「卸载不清理自定义 PATH 行」；升级失败说明补「重跑」 | 已改（macOS 路径改 `~/.local/share`；`--install-dir` 行补注；「升级」节补 Windows `fcode.exe.old` 处置；「升级失败」补「重跑 `fcode upgrade`」） |
 | `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 已改（#67 I-gate 定义随第 1 批 `87d2595202`；#65 并发/Windows 回滚不变量补入，随第 3 批提交） |
 | `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 已改（两处改为「本地规则文件 `CLAUDE.md`（经 `.git/info/exclude` 排除、不入库）；仓库内规则文件是 `AGENTS.md`」） |
-| `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 待改 |
-| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 待改（随第 4 批推送后一并 PATCH） |
+| `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 已改（`967bf157c1`） |
+| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 待改（第 4 批已推；PATCH 在 reviewer 回复发出前执行） |
 | 本地 `CLAUDE.md`（不入库） | 填占位节；新增教训（见实施后） | 待改 |
 
 ---
