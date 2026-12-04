@@ -49,14 +49,14 @@
 
 ### 5.2 `packages/opencode/src/env-alias.ts`（新）
 
-#### 5.2.1 `apply()`
+#### 5.2.1 模块 import 时即执行的别名拷贝（原稿写 `apply()`）
 
 - **功能描述**：把已设且目标未设的 `FMCODE_X` 拷贝为 `OPENCODE_X`。
 - **调用关系**：callers: `index.ts`（我们自己的 import 之前声明 import，并在 import 块后、首个 env 敏感模块求值前调用）；callees: `process.env`。注意 ESM 中 import 语句先于模块体求值——`apply()` 不能只在 import 块后调用一次就覆盖"import 求值期间"的读点，因此约束收紧为：**env-alias 的 import 本身不带副作用、apply() 在 index.ts 顶部 import 块之后第一句执行，且任何模块级读 env 的 src 模块（现状：`cli/heap.ts` → core/flag）的 import 必须排在 apply() 的静态 import 之后是无效的**——ESM import 全部先求值，heap.ts 的模块级 Flag 直读发生在 index.ts 任何语句之前。**修正后的方案：env-alias 模块自带副作用（import 即 apply），index.ts 仅需把该 import 放在我们自己 import 的首位。**
 - **实现思路**：
   1. 模块常量 `ALIASES: [string, string][]`（显式清单，按架构 §5.2 收入口径）
   2. 单遍循环：`for (const [fmKey, ocKey] of ALIASES)` → `if (env[fmKey] !== undefined && env[ocKey] === undefined) env[ocKey] = env[fmKey]`
-  3. 导出 `apply()` 供 index.ts 调用；模块本体不 import 任何 src 文件
+  3. **无导出**：`index.ts` 把 `import "./env-alias"` 放在自己的 import 块首位，拷贝在模块求值时执行（2026-12-04 修订：原稿写「导出 `apply()` 供 index.ts 调用」，与 ESM 求值顺序的约束矛盾——import 先于模块体，调用点再早也晚于 import 求值期间的读点；实现与 §5.7 一致，无 `apply`）；模块本体不 import 任何 src 文件
 - **分支覆盖**：源未设（跳）/ 源设目标未设（拷）/ 源设目标设（跳）/ 名单外键（无映射，天然跳）。
 - **退出覆盖**：无返回值、无错误路径。
 - **循环刻画**：`ALIASES.length` 有限，单遍赋值，终止显然。
@@ -90,7 +90,13 @@
 
 ### 5.5 `server/mdns.ts`
 
-`host = domain ?? "opencode.local"` → `"fmcode.local"`；`name = opencode-${port}` → `fmcode-${port}`。trivial。
+`host = domain ?? "opencode.local"` → `"fcode.local"`（常量 `MDNS.DEFAULT_DOMAIN` 导出，`web` 命令打印地址时复用）；`name = opencode-${port}` → `fcode-${port}`。**2026-12-04 评审修订（P1-4）**：只改 `mdns.ts` 的 fallback 不够——`cli/network.ts` 的 `--mdns-domain` yargs `default: "opencode.local"` 会在无 flag/无配置时把字符串硬传进来，使 fallback 永不触发；已去掉 yargs default，`resolveNetworkOptionsNoConfig` 在未设时传 `undefined`，fallback 才生效。`core/v1/config/server.ts` 的 describe 同步。
+
+### 5.5b `src/index.ts` / `src/temporary.ts` — `scriptName` 与补全（2026-12-04 评审补充，P1-5 / D-2）
+
+- **现象**：yargs 补全模板用 `$0` 填 `{{app_path}}`/`{{app_name}}`，`scriptName("opencode")` 让 `fcode completion` 生成 `complete … opencode` 并回调 `opencode --get-yargs-completions`；nix 的 `installShellCompletion --cmd fcode` 装到 `fcode` 名下却绑别的命令。调研清单遗漏了 `scriptName`/completion（与 mDNS default 同类：改了字符串常量，没改字符串的来源）。
+- **改动**：`PROGRAM = "fcode"` 常量；`index.ts` 的 `show()` usage 判断与 `.scriptName` 同源；`temporary.ts` 同改；用户可见 help 文案（`describe`）与错误提示里的 `opencode <cmd>` 一并改（`tui/serve/web/run/attach/pr/mcp/providers` 的 describe、`cli/error.ts`、`provider/error.ts`、`provider/provider.ts`、`mcp/index.ts`、`acp/service.ts`、httpapi `public.ts` 的描述）。help 快照整体重生成（34 个 key + 30 行 usage）。
+- **测试**：`test/cli/completion.test.ts` 子进程断言 bash/zsh 两版脚本含 `fcode --get-yargs-completions` 且不含 `opencode`（对 `scriptName("opencode")` falsify 红）。
 
 ### 5.6 构建与发布
 
@@ -98,7 +104,7 @@
 - `package.json` bin 字段**删除**（2026-12-01 评审修订，D3）：原指向 npm 发布用的 node shim `bin/opencode`（从 npm 拉 `opencode-<platform>` 包再启动），fork 的 package 为 `private: true` 且不发 npm，shim 对 fork 永远跑不通；连同 shim 文件一起删除，`packages/core/package.json` 同一性质的死 bin 字段一并删除。`bun.lock` 只删对应 workspace bin 块（手工编辑，`--frozen-lockfile` 验证通过；整体重锁会引入与本改动无关的 hoisting 漂移）。
 - `nix/opencode.nix` 与 `packages/opencode/Dockerfile`（2026-12-01 评审补充，D5）：产物路径 `dist/<name>/bin/fcode`、`$out/bin/fcode`、`share/fcode/schema.json`、completion `--cmd fcode`、Docker `ENTRYPOINT ["fcode"]`。注意 `nix-eval` 只求值 drvPath 不执行 installPhase，此路径改动未被 CI 验证；nix 包的 attr 名（`packages.<system>.opencode`）与 `opencode-desktop` 不改（内部包名，见调研 §1.3）。
 - `fork-release.yml`：资产名生成处 `opencode-` → `fmcode-`；`OPENCODE_CHANNEL: dev` → `latest`（§1.4 选项 b）；内嵌 INSTALL heredoc 的 `~/.opencode/bin` → `~/.fmcode/bin`；`__DOCS_BRANCH__` 链接不变。
-- `FORK_INSTALL.md`：二进制名、安装路径、迁移步骤（架构 §6：一条 mv，无重命名）、先卸官方包说明、`fmcode --version` 校验命令。
+- `FORK_INSTALL.md`：二进制名、安装路径、迁移步骤（架构 §6；**2026-12-04 修订**：release channel 由 `dev` 改 `latest`，库文件须**重命名** `opencode-dev.db → opencode.db`，不是「一条 mv 无重命名」）、先卸官方包说明、`fcode --version` 校验命令。
 
 ### 5.7 `index.ts` 接线
 

@@ -19,10 +19,13 @@ const options = {
     describe: "enable mDNS service discovery (defaults hostname to 0.0.0.0)",
     default: false,
   },
+  // No yargs default: resolveNetworkOptionsNoConfig falls back to this
+  // option's value when neither flag nor config sets it, which used to pin
+  // the domain to opencode.local and make server/mdns.ts's own fallback
+  // unreachable (review round 2, P1-4).
   "mdns-domain": {
     type: "string" as const,
-    describe: "custom domain name for mDNS service (default: opencode.local)",
-    default: "opencode.local",
+    describe: "custom domain name for mDNS service (default: fcode.local)",
   },
   cors: {
     type: "string" as const,

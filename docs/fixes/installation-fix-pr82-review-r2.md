@@ -375,8 +375,8 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 回归 | T-1f `tui.test`：`.opencode/plugin/x.ts` 存在但 `tui.json` 只声明 npm 插件 → 不装（P2-2b） | 已加: `tui: does not install … for an auto-discovered server plugin file`（守卫：tui.ts 的 `load` 扫描已删除，对旧谓词 falsify 仍绿，因为旧 TUI 门禁的扫描分支在 tui.ts 而非谓词里——这是代码删除守卫） |
 | 新增 | T-1g `tui.test`：`tui.json` 声明 `../elsewhere/p.ts`（dir 外）→ 不装 | 已加: `tui: does not install … for a declared path plugin outside the config dir`（对旧谓词 falsify 红） |
 | 修改 | T-1h `config.test` 原「declared path plugin 装进 configDir」用例：fixture 是 `../plugins/x.ts`（文件在 configDir **外**），编码的是旧谓词 → 改为负例 `does not install into a config dir whose declared path plugin lives outside it`；`tui.test` 原正例 fixture 同形（`../my-plugin.ts`）→ 文件移入 configDir、声明改 `./my-plugin.ts` | 已改（oracle 修订，见下文「oracle 修订说明」） |
-| 回归 | T-2 `help-snapshots`：无 `[default: "opencode.local"]`；`httpapi-mdns.test`：host 默认 `fcode.local`、flag 覆盖 | 待加 |
-| 回归 | T-3 `completion.test`（子进程）：脚本含 `complete … fcode`、`fcode --get-yargs-completions`，不含 `opencode` | 待加 |
+| 回归 | T-2 `help-snapshots`：无 `[default: "opencode.local"]`；`httpapi-mdns.test`：host 默认 `fcode.local`、flag 覆盖 | 已加: `httpapi-mdns` 新增 `a configured mdnsDomain is advertised instead of the default` + 原用例补 host 断言（RED 已验证：旧默认为 `opencode.local`）；help 快照重生成后 30 行 usage 为 `fcode`、0 处 `opencode.local`（falsify：恢复 yargs `default` → 快照用例 RED） |
+| 回归 | T-3 `completion.test`（子进程）：脚本含 `complete … fcode`、`fcode --get-yargs-completions`，不含 `opencode` | 已加: `test/cli/completion.test.ts`（bash + zsh；RED 已验证：HEAD 输出 `#compdef opencode`） |
 | 回归 | T-4 `installation.test`（**`.live`**，真时钟)：预先 `Flock.acquire` 同 key → fork `upgrade` → 300ms 后 binDir 未动、无 staging → release → join 成功、新二进制就位。falsify（stub 掉 `Flock.effect`）→ RED。staging 私有：预放旧命名残留 `.staging-1.18.31-fmv2.1/` → 升级后仍存在且本次 mkdtemp 已清理；falsify（改回固定名）→ RED | 已加 |
 | 回归 | T-5a `installation.test`：binDir 只读 → typed `UpgradeFailedError`、无 Die（unix only；mkdtemp 先于 writer 失败，文案为 `cannot create staging directory`） | 已加 |
 | 回归 | T-5b `installation.test`：handler 的 ReadableStream 在首块后 `controller.error` → `download failed`、staging 已清（partial 不残留）。`end` 未调用未直接 spy——由实现顺序保证（`end` 在流成功之后） | 已加 |
@@ -384,11 +384,11 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 回归 | T-7 `test/util/archive.test.ts`：`expandArchiveCommand('/home/o'brien/…')` 含 `-LiteralPath '/home/o''brien/…'`、不含 `-Path '`；`[x]` 原样 | 已加（抽成纯函数，全平台可测） |
 | 回归 | T-8 `installation.test`：env 设 `FCODE_GITHUB_DOWNLOAD=http://127.0.0.1:9` → 所有请求 URL 仍以 `https://github.com/`/`https://api.github.com/` 开头 | 已加 |
 | 回归 | T-9 `version-compare.test`：六种前导零（基线三段 / fmv / .M / beta.k，各带与不带 v）→ undefined；`0` 本身合法（`fmv0`、`.0`、`beta.0`）。`getReleaseType` 改收 `ForkVersion`（类型层面不再可能传原始串） | 已加 |
-| 回归 | T-10 `uninstall.test`：`# fcode` + `export PATH=~/.local/bin` 块整块删；`.fcode-tools/bin` 行保留；`# fcode-custom` 不被认领 | 待加 |
-| 修改 | T-11 `version-compare.test` 随机 sweep：新 PRNG + sanity（≥20 beta、≥20 stable、betaNumber 含 0 与两位数） | 待改 |
-| 修改 | T-12 `installation.test` fixture 平台映射 + `:232`/`:244` 用 `withBinDir()` | 待改 |
-| 修改 | T-13 `uninstall.test`：profile 放 `<Global.Path.home>/.bashrc` | 待改 |
-| 新增 | T-14 `httpapi-global.test`：200 成功用例恢复 + 带 `v` target 成功 | 待加 |
+| 回归 | T-10 `uninstall.test`：`# fcode` + `export PATH=~/.local/bin` 块整块删；`.fcode-tools/bin` 行保留；`# fcode-custom` 不被认领 | 已加（3 用例；RED 已验证：对 HEAD 版 `uninstall.ts` 跑新用例，`~/.local/bin` 行未被删、`.fcode-tools` 行被删、lookalike 被认领） |
+| 修改 | T-11 `version-compare.test` 随机 sweep：新 PRNG + sanity（≥20 beta、≥20 stable、betaNumber 含 0 与两位数） | 已改（随第 2 批，`884b470d45`：xorshift32 取高 16 位；sanity 断言采样含 ≥20 beta、≥20 stable、betaNumber 含 0 与两位数；同前缀 stable/beta 对由采样派生——随机同前缀对约 1/3000 概率，原 `stableOverBeta` 分支从未执行） |
+| 修改 | T-12 `installation.test` fixture 平台映射 + `:232`/`:244` 用 `withBinDir()` | 已改（随第 2 批，`884b470d45`：`fakeReleaseHandler` 用与 `assetName()` 同一映射（darwin/windows/linux）；`:232`/`:244`（reviewed head 的 `fails when the checksum entry is missing` / `…checksums file cannot be downloaded`）改用 `withBinDir()`，不再写 `dirname(execPath)`） |
+| 修改 | T-13 `uninstall.test`：profile 放 `<Global.Path.home>/.bashrc` | 已改（`withProfile` 写 `<tmp home>/.bashrc` + `OPENCODE_TEST_HOME` + `XDG_CONFIG_HOME=<tmp>/xdg-config`；`getShellConfigFile` 改读 `Global.Path.home`。falsify：换回 `os.homedir()` 的旧实现 → 8 用例全 RED——旧实现不看 `OPENCODE_TEST_HOME`，测试会读写**真实** home 的 profile） |
+| 新增 | T-14 `httpapi-global.test`：200 成功用例恢复 + 带 `v` target 成功 | 已加（随第 2 批，`884b470d45`：`for (const target of ["9.9.9", "v9.9.9"])` → 200；500 用例的 target 改 `8.8.8`，不再依赖被 strip 掉的 `v`） |
 | 新增 | T-15 `env-alias.test`：扫描 `runtime-flags.ts`；`FCODE_PURE` 生效 | 待加 |
 | 新增 | T-16 `test/cli/upgrade-cmd.test.ts` + `upgrade-cmd-probe.ts`（子进程）：`latest()` 抛 → 输出含错误文案、`uncaught` 为 null、不含 `Unexpected error`；beta 运行版本新于 latest → `newer than the latest release`、不调 `upgrade`；同版本 → `already installed`。falsify（HEAD 版 cmd）→ 2 RED | 已加 |
 | 新增 | T-17 `installation.test`：顶层目录数 ≠ 1 → `exactly one directory` 错误列出内容（fixture：tar 内两个顶层目录）；大写 hex sums 被接受 | 已加 |
@@ -405,30 +405,32 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `packages/opencode/src/config/config.ts` | `needsPluginSdk`、`loadInstanceState` 循环 | 谓词改 `ConfigPlugin.pluginFileUnder`；`load(dir)` 挪到门禁前并 `tryPromise`+`catch`；CONFIG_CONTENT 的 origins **只喂给门禁**（局部 `contentOrigins` 列表，不提前 merge 进 `plugin_origins`——提前 merge 会让 content 声明的同身份插件在 first-wins 去重里压过文件声明的、翻转其 scope；最终 merge 位置不变）；注释重写；删 `isPathPluginSpec` 导入 | 已改 |
 | `packages/opencode/src/config/tui.ts` | `:239-248` | `installDirs = dirs.filter(pluginFileUnder)`；删除 `load` 扫描与 `isPathPluginSpec` 导入 | 已改 |
 | `packages/opencode/src/config/plugin.ts` | `pluginFilePath`、`pluginFileUnder` | 新 helper，放在 `ConfigPlugin` 命名空间内（config/tui 共用；无新 src 值导入，不触环） | 已改 |
-| `packages/opencode/src/cli/network.ts`、`packages/core/src/v1/config/server.ts` | `--mdns-domain` | 去 default；describe | 待改 |
-| `packages/opencode/src/index.ts`、`src/temporary.ts`、`cli/cmd/{tui,serve,web}.ts` | `scriptName`/usage 判断/describe | `fcode` | 待改 |
+| `packages/opencode/src/cli/network.ts`、`packages/core/src/v1/config/server.ts` | `--mdns-domain` | 去 default；describe 改 `(default: fcode.local)` | 已改 |
+| `packages/opencode/src/index.ts`、`src/temporary.ts` | `scriptName`/usage 判断 | `PROGRAM = "fcode"` 常量；`show()` 判 `startsWith(PROGRAM + " ")` | 已改 |
+| `packages/opencode/src/cli/cmd/{tui,serve,web,attach,pr,run,mcp,providers}.ts`、`cli/error.ts`、`provider/{error,provider}.ts`、`mcp/index.ts`、`acp/service.ts`、`server/routes/instance/httpapi/public.ts` | describe / 提示文案 | 用户可见的 `opencode <cmd>` → `fcode <cmd>`（仅字符串） | 已改 |
+| `packages/opencode/src/server/mdns.ts`、`cli/cmd/web.ts` | `DEFAULT_DOMAIN` 导出；web 启动横幅 | `publish` 用 `"fcode.local"`（`mdnsDomain ?? DEFAULT_DOMAIN`）；web 打印实际 host | 已改 |
 | `packages/opencode/src/installation/index.ts` | `upgrade`、`downloadToFile`、`getReleaseType`、`latestBeta`、常量、死导出 | Flock（`Effect.exit` 捕获其 Die）+ mkdtemp；写盘三通道 + 流式摘要（返回 `{bytes, sha256}`）；park 回滚/自愈（`restore` 以 `Effect.exit` 报告成败，失败文案附 `.old` 位置）；`getReleaseType(ForkVersion, ForkVersion)`；draft 过滤 + `HttpClient.transform(Effect.timeout 30s)`；删 seam；删 `info()/Info`、`isLocal/isPreview/userAgent/USER_AGENT`、`ChildProcess`/`AppProcess`（layer 依赖只剩 `httpClient`）；删 `rootPkg`；sums 锚定 64-hex + 大小写不敏感 + 容忍 `*`；topDir 唯一 | 已改 |
 | `packages/opencode/src/util/archive.ts` | `expandArchiveCommand`（新，导出供测）、`extractZip` | `-LiteralPath` + `'`→`''`；`pwsh.exe` 优先；非零退出透出 stderr | 已改 |
 | `packages/opencode/src/cli/upgrade.ts` | `:26` | `getReleaseType(current, parsed)` | 已改 |
 | `packages/opencode/src/cli/cmd/upgrade.ts` | `:22`/`:31`/`:46-47` | `method()`/`latest()` 失败 → `prompts.log.error` + outro；`compare<0` → `newer than the latest release` | 已改 |
-| `packages/opencode/src/cli/cmd/uninstall.ts` | `getShellConfigFile`/`cleanShellConfig` | 块语义；`Global.Path.home`；行级匹配 | 待改 |
+| `packages/opencode/src/cli/cmd/uninstall.ts` | `ownsProfile`/`getShellConfigFile`/`cleanShellConfig` | `ownsProfile` 行级（`# fcode` 行 / `export PATH=` 含 `/.fcode/bin`）；`Global.Path.home`；标记块语义：`# fcode` 下一行若是 PATH 命令则删（任意目录，安装器写什么删什么）；独立 PATH 行仅当含 `/.fcode/bin` 才删 | 已改 |
 | `packages/opencode/src/server/routes/instance/httpapi/handlers/global.ts` | `upgrade` `:97` | strip `v`（falsify → 200+v 用例 RED） | 已改（✚a） |
 | `packages/opencode/src/installation/version-compare.ts` | `BASELINE`/`NUM` | 全段无前导零（三处文法对齐） | 已改 |
 | `packages/opencode/src/env-alias.ts` + `test/cli/env-alias.test.ts` | 表 + EXCLUDED | `OPENCODE_PURE`；runtime-flags 扫描 | 待改 |
 | `.github/workflows/fork-release.yml` | `:82` | 基线三段 + `fmv` 段均 `(0|[1-9][0-9]*)`；bash `[[ =~ ]]` 实测 14 个历史 fork tag 全部仍接受、3 种前导零形态拒绝 | 已改 |
 | `packages/opencode/script/build.ts` | `:182` | `as any` → `as Bun.Build.CompileTarget`（仍是断言：`bunTarget` 由字符串拼出，但类型面收窄到合法字面量并集） | 已改 |
-| 测试 | 第六部分 T-1…T-18 | | 待改 |
+| 测试 | 第六部分 T-1…T-18 | | 已改到 T-14/T-20（T-11/T-12/T-14 随第 2 批；T-2/T-3/T-10/T-13 随第 3 批）；T-15 随第 4 批 |
 
 ## 第八部分：文档更新清单
 
 | 文档 | 要改什么 | 状态 |
 |---|---|---|
-| `docs/design/fork-autoupdate/detailed-design.md` | §5.3 步骤 10：Windows 主二进制 rename 失败一回滚 + 启动自愈（D-4）；步骤 11：`cleanup` 改 `attempt`（去 `Effect.ignore`）；步骤 4：staging 改 `mkdtemp` + Flock 临界区（D-3）；§5.4 `downloadToFile` 三通道；§5.5 `extractTarGz` → 实际 `tar -xzf` + `Archive.extractZip`（-LiteralPath）；§5.6 测试：`httpapi-global` 200 用例恢复说明；I_2 边界补 Windows；「流式 sha256」改为整包 + 理由 | 待改 |
-| `docs/design/fork-autoupdate/architecture.md` | 流程步骤 1-6（Flock、mkdtemp、回滚）；决策「不为替换窗口做回滚」修订为「Windows 主二进制一回滚；POSIX rg/package.json 窗口保持」；`:32` 失败语义 | 待改 |
-| `docs/design/fcode-rename/detailed-design.md` | §5.5 mdns：补 `network.ts` default 来源；新增 §5.x `scriptName`/completion；§5.2.1 `apply()` → import 即执行；`:101` 「一条 mv 无重命名」→ 重命名 | 待改 |
-| `docs/design/fcode-rename/architecture.md` | `:158` macOS 数据目录改 `~/.local/share`；新增 `scriptName`/completion 到改名清单（调研遗漏记录） | 待改 |
-| `FORK_INSTALL.md` | `:193` macOS 路径；`--install-dir` 行补「卸载不清理自定义 PATH 行」；升级失败说明补「重跑」 | 待改 |
-| `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 待改 |
+| `docs/design/fork-autoupdate/detailed-design.md` | §5.3 步骤 10：Windows 主二进制 rename 失败一回滚 + 启动自愈（D-4）；步骤 11：`cleanup` 改 `attempt`（去 `Effect.ignore`）；步骤 4：staging 改 `mkdtemp` + Flock 临界区（D-3）；§5.4 `downloadToFile` 三通道；§5.5 `extractTarGz` → 实际 `tar -xzf` + `Archive.extractZip`（-LiteralPath）；§5.6 测试：`httpapi-global` 200 用例恢复说明；I_2 边界补 Windows；「流式 sha256」改为整包 + 理由 | 已改（`92c5039ba9`，随第 2 批；流式摘要按 D-7 修订为「流上计算」，非「整包」） |
+| `docs/design/fork-autoupdate/architecture.md` | 流程步骤 1-6（Flock、mkdtemp、回滚）；决策「不为替换窗口做回滚」修订为「Windows 主二进制一回滚；POSIX rg/package.json 窗口保持」；`:32` 失败语义 | 已改（`92c5039ba9`） |
+| `docs/design/fcode-rename/detailed-design.md` | §5.5 mdns：补 `network.ts` default 来源；新增 §5.x `scriptName`/completion；§5.2.1 `apply()` → import 即执行；`:101` 「一条 mv 无重命名」→ 重命名 | 已改（§5.5 扩写；新增 §5.5b scriptName/completion，记录 yargs 18 模板取 `$0`、help 快照 key 随之重生成；§5.2.1 改「模块 import 时即执行的别名拷贝」；§5.6 `mv` → `rename`） |
+| `docs/design/fcode-rename/architecture.md` | `:158` macOS 数据目录改 `~/.local/share`；新增 `scriptName`/completion 到改名清单（调研遗漏记录） | 已改（`:158` 改「全平台 `~/.local/share`（xdg-basedir@5.1.0 无平台分叉）」；§5.5 追加修订段记录 mDNS default 来源与 scriptName/completion 两项调研遗漏） |
+| `FORK_INSTALL.md` | `:193` macOS 路径；`--install-dir` 行补「卸载不清理自定义 PATH 行」；升级失败说明补「重跑」 | 已改（macOS 路径改 `~/.local/share`；`--install-dir` 行补注；「升级」节补 Windows `fcode.exe.old` 处置；「升级失败」补「重跑 `fcode upgrade`」） |
+| `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 已改（#67 I-gate 定义随第 1 批 `87d2595202`；#65 并发/Windows 回滚不变量补入，随第 3 批提交） |
 | `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 待改 |
 | `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 待改 |
 | PR #82 描述 | `Closes #66`；E2E seams 段改写；`67 keys` → 实际数 | 待改 |

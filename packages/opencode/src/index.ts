@@ -33,9 +33,14 @@ import { Heap } from "./cli/heap"
 
 const args = hideBin(process.argv)
 
+// The program name yargs prints in usage lines and binds its completion
+// script to. It must match the shipped binary: `fcode completion` emits
+// `complete … fcode` only when scriptName is fcode (review round 2, P1-5).
+const PROGRAM = "fcode"
+
 function show(out: string) {
   const text = out.trimStart()
-  if (!text.startsWith("opencode ")) {
+  if (!text.startsWith(PROGRAM + " ")) {
     process.stderr.write(UI.logo() + EOL + EOL)
     process.stderr.write(text + EOL)
     return
@@ -45,7 +50,7 @@ function show(out: string) {
 
 const cli = yargs(args)
   .parserConfiguration({ "populate--": true })
-  .scriptName("opencode")
+  .scriptName(PROGRAM)
   .wrap(100)
   .help("help", "show help")
   .alias("help", "h")

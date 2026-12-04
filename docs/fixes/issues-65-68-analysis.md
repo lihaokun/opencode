@@ -37,6 +37,7 @@
 - spec 已完整：双渠道不交叉（beta 只跟 beta，正式只跟正式）、自写比较器（semver 顺序在 `fmv2.2-beta.1` vs `fmv2.2`、`fmv9` vs `fmv10` 上都会错）、进程内替换 + `sha256sums.txt` 校验 + 原子 rename、基线变化只提示、绝不降级。
 - 依赖 #66 的原因：升级要替换 `dirname(process.execPath)` 下的二进制和 `rg`，安装目录改名后这套逻辑的目标路径跟着变——先做 #65 等于做两遍。
 - 设计阶段要新解决的：GitHub API 匿名限额（每次 TUI 启动查一次，60/hr/IP，需要 state 里做 TTL 缓存）；beta 渠道取 `GET /releases` 过滤 pre-release + 命名模式（`/releases/latest` 天然排除 pre-release，正式渠道免费得到正确语义）。
+- **升级并发与 Windows 回滚不变量（2026-12-04 第二轮评审修订，`docs/fixes/installation-fix-pr82-review-r2.md` D-3/D-4）**：同一 `binDir` 的「下载 → 替换」段在 `Flock("upgrade:<binDir>")` 临界区内串行，每次升级在私有 `mkdtemp` staging 目录内解包，锁等待超过 60s 以 `UpgradeFailedError` 失败（不是 Die）；Windows 上 park 旧 `fcode.exe` 后新文件 rename 失败要把 `.old` 改回，改回也失败则错误文案给出 `.old` 位置，下一次升级在 live 缺失而 `.old` 存在时先恢复再 park。POSIX 的 `rg`/`package.json` 多文件替换窗口保持不回滚（`.old` 回滚只覆盖主二进制；`package.json` 自本轮起不再进 `binDir`，D-8）。
 
 ---
 

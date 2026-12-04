@@ -187,9 +187,21 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
   prompts.log.success("Thank you for using fcode!")
 }
 
+// A profile "belongs to fcode" when it carries fcode's marker line or a PATH
+// entry into fcode's own bin directory. Line-level: `# fcode-custom` is not
+// our marker (review round 2, P1-11).
+const MARKER = "# fcode"
+const ownsProfile = (content: string) =>
+  content.split("\n").some((line) => {
+    const trimmed = line.trim()
+    return trimmed === MARKER || (trimmed.startsWith("export PATH=") && trimmed.includes("/.fcode/bin")) || trimmed.includes("/.fcode/bin:")
+  })
+
 export async function getShellConfigFile(): Promise<string | null> {
   const shell = path.basename(process.env.SHELL || "bash")
-  const home = os.homedir()
+  // Global.Path.home honours OPENCODE_TEST_HOME, so tests can isolate the
+  // real profile lookup (os.homedir() ignored it — review round 2, P1-12iii).
+  const home = Global.Path.home
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, ".config")
 
   const configFiles: Record<string, string[]> = {
@@ -220,10 +232,9 @@ export async function getShellConfigFile(): Promise<string | null> {
       .catch(() => false)
     if (!exists) continue
 
-    const content = await Filesystem.readText(file).catch(() => "")
     // Only fcode's own markers: the official opencode keeps its own install
     // directory and PATH lines, and removing those is not fcode's to do.
-    if (content.includes("# fcode") || content.includes(".fcode/bin")) {
+    if (ownsProfile(await Filesystem.readText(file).catch(() => ""))) {
       return file
     }
   }
@@ -231,31 +242,37 @@ export async function getShellConfigFile(): Promise<string | null> {
   return null
 }
 
+// Removes what fm-install.py wrote: a two-line block — the marker, then the
+// PATH command it added (`export PATH=<dir>:$PATH`, or `fish_add_path …`).
+// The command is removed because it follows the marker, whatever directory
+// it names: `fm-install.py --install-dir ~/.local/bin` writes that path under
+// `# fcode`, and a `.fcode/bin`-only match used to delete the marker and
+// orphan the line. Standalone PATH lines into fcode's own bin directory are
+// removed too; `.fcode-tools/bin` and the official opencode's lines are not
+// fcode's (review round 2, P1-11).
+const isPathCommand = (trimmed: string) => trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")
+
 export async function cleanShellConfig(file: string) {
   const content = await Filesystem.readText(file)
   const lines = content.split("\n")
 
   const filtered: string[] = []
-  let skip = false
+  let afterMarker = false
 
   for (const line of lines) {
     const trimmed = line.trim()
 
-    if (trimmed === "# fcode") {
-      skip = true
+    if (trimmed === MARKER) {
+      afterMarker = true
       continue
     }
 
-    if (skip) {
-      skip = false
-      if (trimmed.includes(".fcode/bin") || trimmed.includes("fish_add_path")) {
-        continue
-      }
+    if (afterMarker) {
+      afterMarker = false
+      if (isPathCommand(trimmed)) continue
     }
 
-    if ((trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")) && trimmed.includes(".fcode")) {
-      continue
-    }
+    if (isPathCommand(trimmed) && trimmed.includes("/.fcode/bin")) continue
 
     filtered.push(line)
   }

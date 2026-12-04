@@ -133,6 +133,8 @@ ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
 
 `opencode-<port>` → `fmcode-<port>`；`opencode.local` → `fmcode.local`（mDNS 广播主机名，非文件）。trivial 替换。
 
+**2026-12-04 评审修订（P1-4，PR #82 第二轮）**：trivial 替换只改了字符串常量，没改字符串的**来源**——`cli/network.ts` 的 `--mdns-domain` yargs `default` 仍硬传 `opencode.local`，使 `mdns.ts` 的 fallback 永不触发。已去掉该 default（`DEFAULT_DOMAIN` 由 `mdns.ts` 导出，`web` 横幅复用）。同类遗漏还有 `scriptName`/completion（`index.ts`/`temporary.ts` 的 `.scriptName("opencode")` 让补全脚本回调 `opencode`），一并改名（`PROGRAM = "fcode"`）；两者都是调研清单的遗漏，记入本节。
+
 ### 5.6 不改清单（显式）
 
 - 数据库命名函数 `database.ts:path()` 零改动（调研 §1.4；渠道后缀语义由选项 b 的构建变量承担）。
@@ -155,7 +157,7 @@ mv ~/.local/share/opencode/opencode-dev.db-wal ~/.local/share/fcode/opencode.db-
 mv ~/.local/share/opencode/opencode-dev.db-shm ~/.local/share/fcode/opencode.db-shm 2>/dev/null
 ```
 
-（2026-12-01 评审修订：原稿写 `mv opencode-dev.db* ~/.local/share/fmcode/`，保留了 `-dev` 文件名，但选项 b 把 release channel 改成 `latest` 后运行时读的是 `opencode.db`，照原稿做会得到空历史。库名"不改"的决策指文件名里的 `opencode` 前缀，不含 channel 段。）`-wal`/`-shm` 必须与主库同名同行移动。数据目录按 XDG（macOS 为 `~/Library/Application Support`）。
+（2026-12-01 评审修订：原稿写 `mv opencode-dev.db* ~/.local/share/fmcode/`，保留了 `-dev` 文件名，但选项 b 把 release channel 改成 `latest` 后运行时读的是 `opencode.db`，照原稿做会得到空历史。库名"不改"的决策指文件名里的 `opencode` 前缀，不含 channel 段。）`-wal`/`-shm` 必须与主库同名同行移动。数据目录按 XDG（`xdg-basedir@5.1.0` 全平台回退 `~/.local/share`，**macOS 亦然**——2026-12-04 评审修正，原文误写 `~/Library/Application Support`，与本文件 H1 矛盾）。
 - 快照与 tool-output 不移（临时性质，issue 已定）。
 - 配置：步骤 1 后 `~/.config/fmcode/` 自动创建且为空——官方配置不自动继承（配置内容的继承/二选一属步骤 2）。想在步骤 1 阶段复用官方配置：手动复制 `~/.config/opencode/opencode.json` 到 `~/.config/fmcode/`。
 

@@ -72,7 +72,7 @@ python3 fm-install.py --mode build --source .      # 构建当前本地仓库
 
 | 选项                   | 用途 / 默认值                                                                           |
 | ---------------------- | --------------------------------------------------------------------------------------- |
-| `--install-dir <目录>` | 安装 `fcode` 和 `rg`，默认 `~/.fcode/bin`                                         |
+| `--install-dir <目录>` | 安装 `fcode` 和 `rg`，默认 `~/.fcode/bin`。用自定义目录（如 `~/.local/bin`）时：`fcode uninstall` 按 `# fcode` 标记块清理 PATH 行；升级不会往该目录放 `package.json` |
 | `--config-dir <目录>`  | 要修改的全局配置目录，默认 `$XDG_CONFIG_HOME/fcode`，未设置时为 `~/.config/fcode` |
 | `--no-modify-path`     | 不修改 shell 配置或 Windows 用户 PATH，改由自己添加安装目录                             |
 | `--help`               | 查看全部参数、依赖要求与示例                                                            |
@@ -107,7 +107,7 @@ Linux 包要求 glibc，x64 发布包要求 AVX2。目前没有 musl、Windows A
 - **找不到 Python**：先安装 Python 3.9+；Windows 使用 `python`，macOS / Linux 通常使用 `python3`。
 - **Bun 版本不符**：按所选源码的 `packageManager` 安装精确版本；下载发布版无需 Bun。
 - **配置解析失败**：修复提示的 JSON/JSONC 文件后再运行，脚本不会覆盖无法解析的配置。
-- **Windows 替换文件失败**：退出正在运行的 fcode 后重试。
+- **Windows 替换文件失败**：退出正在运行的 fcode 后重试。`fcode upgrade` 自身替换失败时会把旧的 `fcode.exe` 从 `.old` 改回；若连改回也失败，错误里会给出 `.old` 的位置，手工改名回去即可，再重跑一次升级。
 - **安装完成但命令仍旧**：重开终端，检查 PATH 中的安装目录顺序。PATH 修改失败时，按脚本提示手动添加。
 
 不要并行运行多个安装器。下载、校验或构建失败不会替换既有安装；替换阶段的普通文件错误会尝试回滚，强杀或断电不保证多文件原子性。
@@ -190,7 +190,7 @@ Windows 上升级时正在运行的 `fcode.exe` 会被改名为 `fcode.exe.old` 
 改名前的 fork release（≤ `v1.18.31-fmv3-beta.22`）二进制叫 `opencode`、装在 `~/.opencode/bin`、资产名 `opencode-*`。fcode 与它目录隔离、互不覆盖，迁移步骤：
 
 1. **不要**在旧二进制上运行 `opencode upgrade`——旧版的更新器走上游渠道，会装回官方版。直接用本页顶部的安装器安装 `fcode`（安装器只认 `fcode-*` 资产；要装改名前的旧 tag 请用那个 tag 页面里钉死的旧安装器）。
-2. 想带走会话历史，先退出所有进程，再移动数据库——注意 **release 的 channel 已从 `dev` 改为 `latest`，文件名要跟着改**（旧 release 的库是 `opencode-dev.db`，新 release 读 `opencode.db`）。数据目录是 XDG 的 `<data>/opencode` → `<data>/fcode`（Linux 默认 `~/.local/share/`，macOS 默认 `~/Library/Application Support/`），下面以 Linux 为例：
+2. 想带走会话历史，先退出所有进程，再移动数据库——注意 **release 的 channel 已从 `dev` 改为 `latest`，文件名要跟着改**（旧 release 的库是 `opencode-dev.db`，新 release 读 `opencode.db`）。数据目录是 XDG 的 `<data>/opencode` → `<data>/fcode`；`xdg-basedir` 在所有平台（**含 macOS**）都回退到 `~/.local/share/`，不走 `~/Library/Application Support`（2026-12-04 评审修正），下面以 Linux 为例：
    ```bash
    mkdir -p ~/.local/share/fcode
    mv ~/.local/share/opencode/opencode-dev.db ~/.local/share/fcode/opencode.db
