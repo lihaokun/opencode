@@ -454,3 +454,140 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | D-8 `package.json` | **采纳，更彻底**：升级不搬 `package.json`（无运行时消费者、面向已删 npm 渠道、安装器不搬） | 按 binDir 路径决定搬不搬：多一个分支换一个无意义的不一致 |
 | D-9 `latestBeta` 翻页 | **不采纳**（9 releases；引入条件 ≥80 时加翻页；draft 过滤与超时已采纳） | 采纳：100 个 release 前零收益 |
 | D-10 `info()` | **删除 `info()`/`Info`**（全仓无消费者，上游遗留死接口） | 改接口去 orDie：给死代码做设计 |
+
+---
+
+# 附：独立审查发现与第 5 批修正方案（2026-12-04）
+
+> 第 4 批推送后、回复 reviewer 之前，按 workflow §6.5 路径 B 的原则做了独立审查：五个只读 subagent（门禁 / 升级链路 / CLI+uninstall / 流程+文档+度量 / 对抗性），只给评审原文、本文档与 diff，不给主 agent 的自审结论。每条发现都在代码或探针上复核过；审查意见中不成立的两条（devlog r2 的 commit 引用、`pr-management` 的归类）已剔除，不列。
+> 下列各项按 §7「显而易见的错误」简化路径处理：局部修 + 回归 + 文档同步；涉及契约修订的（B、C、J、K、L2）同步修订设计文档。决策 D-A～D-M 由用户于 2026-12-04 逐条拍板。
+
+## 0'. 问题清单
+
+| 编号 | 问题 | 位置 | 复核方式 | 决策 |
+|---|---|---|---|---|
+| R-1 | **T-12 记录为假**：第六部分写 `:232`/`:244` 两用例「改用 `withBinDir()`，已改」，实际未改——两用例至今无 binDir 隔离，直接在真实 `dirname(execPath)`（`~/.bun/bin`）下建 staging（残留 `.staging-EypZZI`，本机 11:51 由本轮测试产生）。reviewer P1-12(ii) 后半句未修 | `installation.test.ts:248-266` | 逐行核对 + 残留目录 | D-A |
+| R-2 | **seam 测试为空**：`ignores the removed FCODE_GITHUB_*` 把 recording layer 在 body 内 `Effect.provide`，而 `Installation.use` 是 serviceUse 代理、解析外层 layer → `seen.length === 0`，`[].every()` 恒真。把 seam 加回去该用例仍绿 | `installation.test.ts:704-723` | 同形探针 `{"seen":0}` | D-A |
+| R-3 | **D-4 契约测试钉不住顺序**：四条正则对「`rm(parked)` 无条件」的错误版本同样匹配（只钉方向，没钉 `liveExists` 先于 `rm`、恢复在 `else if`）——reviewer P1-8a 的原始 bug 形态它抓不到 | `installation.test.ts:688-700` | 读正则 + 代码 | D-A |
+| R-4 | **门禁时序反向漏洞**：`OPENCODE_CONFIG_DIR` 永远最后处理（`paths.ts:39`），它声明的指向更早目录（全局配置 / 项目 `.opencode`）的插件，在更早目录过门禁时还不可见 → SDK 永不装。§5.1 的边界句只写了「A 声明 → B 接收」一个方向 | `config.ts:469-493` | 真实 Config layer 复现两种场景，控制组通过 | D-B |
+| R-5 | **`uninstall` 可删用户自己的 PATH 行**：任一候选 profile 里有裸 `# fcode` 注释 + 下一行是用户自己的 `export PATH=`，`ownsProfile` 认领、`cleanShellConfig` 删掉那行；真块在后面的候选里不动（首个即停） | `uninstall.ts:194-198, 226-240, 262-278` | 读控制流 + 探针 | D-C |
+| R-6 | `FCODE_PURE=TRUE`/`""` 让 CLI 启动即崩（`RuntimeFlags.node` 是 `Layer.orDie`）；两个读点对 `yes/on/y` 解析相反（Flag `truthy` 只认 `true/1`，`Config.boolean` 认 10 个字面量）。**预存类**（`FCODE_EXPERIMENTAL`、上游 `OPENCODE_PURE` 同样），本轮新加的 PURE 别名扩大了面 | `env-alias.ts:79`、`core/flag/flag.ts:3-6`、`effect/runtime-flags.ts:18,74` | 三条命令实测 | D-G |
+| R-7 | `OPENCODE_CONFIG` / `OPENCODE_TUI_CONFIG` 单文件（评审 P1-2 明确列出）两侧都无测试；TUI 侧 `dirs` 过滤从不包含 `Global.Path.config`（dev 既有，非回归；§5.1「四种来源全部成立」只对服务端成立） | `tui.ts:203` | 读代码 | D-I / D-J |
+| R-8 | `pluginFilePath` 用 `extname(source)` 猜「文件 vs 目录」：带点目录 / 无扩展名文件解析错（探针 `("/tmp/x.y", "./x.ts") → /tmp/x.ts`） | `plugin.ts:91` | 探针 | D-K |
+| R-9 | 大小写：`pluginFileUnder` 无规范化（探针 `c:\users\bob` vs `C:\Users\Bob` → false）；Windows CI 绿但不覆盖 | `plugin.ts:98-106` | 探针 | D-I |
+| R-10 | `fcode pr <n>` 仍 `Process.spawn(["opencode", …])` + `"Starting opencode..."`——只装 fcode 时功能上是坏的；PR 改了它的 describe 没改 body；不在设计「不改清单」 | `pr.ts:83,98,104,113` | 读代码；dev 同形 | D-D |
+| R-11 | ACP `terminal-auth.command: "opencode"`——支持该扩展的编辑器会去跑官方 `opencode auth login`；只改了旁边的 description | `acp/service.ts:98,105,107` | 读代码 | D-E |
+| R-12 | `--mini` UI 全是 "OpenCode"（splash 头、placeholder、"until OpenCode is restarted"）：设计文档从未分类 | `run/splash.ts:197`、`run/{footer.permission,permission.shared,footer.prompt}` | grep；设计文档无 `mini` | D-F |
+| R-13 | D-6 的文档说明没写进 `FORK_INSTALL.md`（第八部分却记「已改」）；`--install-dir` 卸载后二进制与 `rg` 留在原地、Windows 注册表 PATH 从不清理，均未说明 | `FORK_INSTALL.md:75` | 读文档 | D-H / D-L5 |
+| R-14 | 设计文档过期句 14 处（`fork-autoupdate/architecture.md:19,110`；`detailed-design.md:46,48,50,54,78,81,107,172,188`；`fcode-rename/detailed-design.md:67,88`；`architecture.md:128`）；本文档 §4.1 伪代码与代码相反、§5.2 乱句、§5.3 重复条；`issues-65-68-analysis.md:25`「origins 在循环前汇总」已过期 | 各文件 | 逐条读 | D-H |
+| R-15 | 快照只是快照：T-2「无 `opencode.local`」靠 `toMatchSnapshot` 兜，`--update-snapshots` 会静默吞掉回归；mdns 测试直接调 `Server.listen`，yargs→resolver 链无测试（P1-4 的回归点恰在这条链上） | `help-snapshots.test.ts`、`httpapi-mdns.test.ts` | 读测试 | D-I |
+| R-16 | 升级链路小项：解压失败丢 PowerShell stderr（`archive.ts` 抛了，`index.ts:275` 丢弃）；`replacement failed (UnknownError…)` 丢 fs 原因（`String(Cause.squash)` 对 tryPromise 的 `UnknownError` 不解包，`errorMessage` 同样）；`upgrade-cmd` 无 `order>0`/显式 target 用例；`beta.10 > beta.9` 无直接用例；chmod 用例无 root 守卫；分页阈值 ≥80 只在文档 | `index.ts:275,362` 等 | 探针（squash 解包） | D-I |
+| R-17 | devlog 度量：新增用例 35 → 实为 **30**（installation +9 → +7）；「零新增告警」对 `installation/index.ts` 不成立（未用的 `InstallationVersion` 导入 + 2 处多余断言，都在新增行）；「两位作者」不成立（4 个分支全是 yixiao5428）；「config 38」对不上（文件 135）；`pr-standards` 归因措辞过强 | `devlog/2026-12-03-…` | `git`/`gh` 复核 | D-H |
+| R-18 | 低优先级：Windows 锁键大小写；`latestStable` 不校验 channel（I_4 靠端点不靠代码）；`--mdns-domain ""` 广播空 host；sha256sums 重复条目首条胜出；残留字面量（`mcp.ts:562`、`provider.ts:927`、`httpapi/public.ts:532,534`）；prettier 10 个触碰文件未格式化（含 `httpapi-mdns.test.ts:66` 断言与 `} finally {` 同一行）；下载 body 无超时（停滞连接一直持锁） | 各处 | 各探针 | D-L |
+
+## 1'. 现象与复现
+
+R-1/R-2/R-3 的复现即审查方式本身：R-1 用 `fs.promises.mkdtemp` 钩子观察 staging 落点，四个用例中两个落在真实 bun 目录；R-2 把 seam 加回模块临时副本，用例仍绿；R-3 对「`rm(parked)` 无条件」的源码逐条跑四条正则，全部匹配。R-4/R-5/R-8/R-9/R-16 的探针见 §0' 表「复核方式」列。其余为读代码/读文档可确认的事实。
+
+## 2'. 根因
+
+- R-1/R-2/R-3：**测试的 oracle 没有被证伪过**——第 2 批写 T-12 回填时凭记忆填了「已改」而没跑 falsify；seam 测试把 layer 提供在错误的作用域（serviceUse 代理看外层）；契约测试只钉了「出现过」没钉「顺序/控制流」。这正是本地规则「每个回归测试必须 falsify」要防的三种形态。
+- R-4：门禁在**循环中途**读 origins，而 origins 的完整集合要到循环结束才齐；`directories` 的固定顺序（全局 → `.opencode` → `OPENCODE_CONFIG_DIR`）让「后处理目录声明、先处理目录接收」这一方向系统性漏掉。
+- R-5：P1-11 的修复把「标记下一行任意目录都删」与「首个含标记的候选即停」组合，没把「认领」的条件收紧到「安装器写入的形态」。
+- R-10/R-11/R-12：第 3 批的残留扫描只 grep 了 `describe`/提示文案这一类，没 grep `Process.spawn` 的参数与 `--mini` 的 UI 字面量；设计文档对 `--mini` 没有分类，导致「改/不改」两边都没有依据。
+- R-14/R-17：文档回填按「计划完成度」写，没有逐条对照代码/实测。
+
+## 3'. 参考实现对照
+
+算法类无。R-5 的对照实体是 `script/fm-install.py:343-350`（安装器写入的确切形态：`"\n# fcode\n" + command + "\n"`，command 为 `export PATH=<dir>:"$PATH"` 或 `fish_add_path --prepend <dir>`）；R-4 的对照是服务端 loader 的输入集合（`plugin_origins` 的全集）。
+
+## 4'. 修复方案（按决策）
+
+- **D-A（R-1/2/3）**：两用例加 `withBinDir()`；seam 测试改为 recording client 合进外层 `testLayer` + 显式 `expect(seen.length).toBeGreaterThan(0)`；D-4 契约加顺序断言（`liveExists()` 分支文本位于 `fs.rm(parked` 之前、恢复 rename 位于 `else if (yield* parkedExists())`）。三条先 falsify。
+- **D-B（R-4）**：`loadInstanceState` 拆两遍：第一遍做配置合并（含各目录 `opencode.json(c)`）、`ensureGitignore`、自动发现合并；第二遍逐目录 `needsPluginSdk` + install。谓词不变。I-gate 的 `⇒` 方向由此完整（origins 集合 = 全集）。§5.1 边界句删除，设计文档同步。
+- **D-C（R-5）**：认领与清理只认安装器形态——标记行的下一行必须是 `export PATH=` / `fish_add_path` 且路径含 `/.fcode/bin` 段（或独立 PATH 行含 `/.fcode/bin`）；裸 `# fcode` 注释不认领；`getShellConfigFile` 改为返回**全部**含标记的候选，命令流逐个清洗。D-6 的「任意目录」语义收窄为「默认安装目录」；`--install-dir` 自定义目录的 PATH 行由用户手删（与 P1-11 之前一致，文档说明）。**这是对 D-6/P1-11 决策的修订**，设计文档 §5.4 同步。
+- **D-D（R-10）**：`pr.ts` 的两处 `"opencode"` 改 `process.execPath`，文案改 `Starting fcode...` / `fcode exited with code`；源码契约测试。
+- **D-E（R-11）**：`terminal-auth.command` 改 `"fcode"`、label 改 `fcode Login`、`name` 改 `Login with fcode`；`agentInfo.name`/`AuthMethodID` 不动（测试钉住的身份契约）。
+- **D-F（R-12）**：`--mini` 归步骤 1，本轮改 6 处字面量 + `permission.shared.test.ts` 两处断言；设计文档 §1 补「`--mini` 界面文案属步骤 1」。
+- **D-G（R-6）**：不碰 core。别名表注释说明两个读点的解析面；`env-alias.test` 加 `FCODE_PURE=0` 两读点均为 false；H4 补「值必须是 `Config.boolean` 字面量之一，`TRUE`/空串会以 `SchemaError` 终止启动（预存类，`Flag.truthy` 对齐另开 issue）」。
+- **D-J（R-7 TUI 侧）**：TUI 的 install dirs 加上 `Global.Path.config`（谓词已保证只在有插件文件时装）；`tui.test` 一例「全局 `tui.json` 声明路径插件 → 装进全局配置目录」。
+- **D-K（R-8）**：去掉 `extname` 启发式——相对 spec 只在 content/remote（cwd）与目录 source（原样）两种情况解析；文件 source 下仍是相对的 spec（已被 `resolvePluginSpec` 规范化为 `file://`，理论不可达）返回 `undefined`。加两例。
+- **D-I（R-7 server 侧 / R-9 / R-15 / R-16）**：`OPENCODE_CONFIG` 单文件 1 例；win32 下 `pluginFileUnder` 两侧小写化 + 1 例；快照测试加显式 `not.toContain("opencode.local")` + `toMatch(/^ {2}fcode /m)`；`resolveNetworkOptionsNoConfig` 三例（无 flag→undefined、flag、config）；`upgrade-cmd` 加 `order>0` 与显式 target；`beta.10 > beta.9` 直接用例；chmod 用例 `getuid()===0` 跳过；解压 stderr 与 `replacement failed` 透出原因（`errorMessage(error.cause ?? error)` 形态，探针确认解包）；分页阈值写进代码注释。
+- **D-L**：L1 Windows 锁键小写化；L2 `cli/upgrade.ts` 加 `parsed.channel === current.channel` 守卫（I_4 靠代码）；L3 `--mdns-domain ""` 视为未设；L4 sha256sums 重复条目视为歧义（与安装器一致）；L5 uninstall 收尾提示补 `rg` + 文档补 Windows 注册表 PATH 与自定义目录二进制残留；L6 残留字面量三处；L7 prettier 格式化触碰文件 + 删未用导入；L8 下载 body 空闲超时（`Stream.timeoutBetween`，防停滞连接一直持锁）。
+- **D-H（R-13/14/17）**：文档与度量全部修正（清单见第八部分新增行）；`pr-standards` 措辞降为「原因未定，与仓库级 `pull_request_target` 失败一致，需 admin 核查」。
+
+## 5'. 正确性论证
+
+- **D-B**：I-gate 的 `⇐` 仍由谓词保证；`⇒` 方向从「循环中途的 origins 前缀」变为「循环结束后的 origins 全集」，即 loader 的输入集合——`⇒` 成立。第二遍只做安装，不改配置合并语义；`deps` 的 forkScoped 生命周期不变。无回归：既有 6 个门禁用例在新时序下期望不变（R-4 回归用例对旧时序 RED）。
+- **D-C**：不变量改为「删 ⇔ 该行是安装器写入的 PATH 行（标记下一行且含 `/.fcode/bin`，或独立行含 `/.fcode/bin`）」。裸注释不认领 ⇒ R-5 场景不触发；扫全部候选 ⇒ 块在任意候选都被清。代价：`--install-dir <自定义>` 的 PATH 行不再被自动删（文档说明，手删一行）。无回归：installer 形态的 8 个既有用例中「`--install-dir` 任意目录被删」一条的 oracle 随决策反转（oracle 修订，显式声明）。
+- **D-K**：`pluginFilePath` 的分支与 spec 形态一一对应：`file://` → path；绝对 → resolve；相对 + content/remote → cwd；相对 + 目录 source → 该目录；相对 + 文件 source → `undefined`（不可达，fail-closed）。fail-closed 的后果是「不装」而非「错装」，与 I-gate 的保守方向一致。
+- **D-L2**：`channel` 守卫加在 `compareVersion <= 0` 之后，只多排除「跨渠道」一类；stable→beta 的误升不再可能，beta→beta / stable→stable 不变。
+- **D-L8**：空闲超时只约束 body 两个 chunk 之间的间隔，不约束总时长（76MB 慢速下载不被杀）；超时后流失败 → 走既有 `download failed` 路径，staging 清理、锁释放。
+
+## 6'. 测试用例清单（第 5 批）
+
+| 类型 | 用例 | 状态 |
+|---|---|---|
+| 修改 | R-1：`fails when the checksum entry is missing` / `…checksums file cannot be downloaded` 加 `withBinDir()`（falsify：去掉 → 探针可见真实目录落盘） | 待改 |
+| 修改 | R-2：`ignores the removed FCODE_GITHUB_*` 改为 recording 合进外层 layer + `seen.length > 0`（falsify：加回 seam → RED） | 待改 |
+| 修改 | R-3：D-4 契约加顺序断言（falsify：`rm(parked)` 改无条件 → RED） | 待改 |
+| 回归 | R-4：`OPENCODE_CONFIG_DIR` 的 `opencode.json` 声明 `../<global>/x.ts` → 装进全局目录；同形指向项目 `.opencode`（对旧时序 RED） | 待加 |
+| 回归 | R-5：裸 `# fcode` + 用户自己的 `export PATH="$HOME/bin:…"` → 不认领、不改写；标记 + 两个候选都有块 → 两个都清；标记下一行 `export PATH=~/.local/bin` **不再被删**（oracle 修订，随 D-C） | 待加 |
+| 回归 | R-6：`FCODE_PURE=0` → `Flag.OPENCODE_PURE === false` 且 `RuntimeFlags` 解码为 false | 待加 |
+| 回归 | R-7：`OPENCODE_CONFIG` 单文件声明 `./p.ts` 且该文件目录 = `OPENCODE_CONFIG_DIR` → 装；TUI 全局 `tui.json` 声明 → 装进 `Global.Path.config` | 待加 |
+| 回归 | R-8：`pluginFilePath("./x.ts", "/tmp/x.y")` → `/tmp/x.y/x.ts`；`("./p.ts", "/etc/cfg-noext")` → `undefined` | 待加 |
+| 回归 | R-9：win32 下大小写不同的 file URL 仍判在目录内（`path.win32` 下运行） | 待加 |
+| 契约 | R-10：`pr.ts` 源码不含 `Process.spawn(["opencode"` / `Process.text(["opencode"` | 待加 |
+| 回归 | R-15：快照显式断言；`resolveNetworkOptionsNoConfig` 三例 | 待加 |
+| 回归 | R-16：解压非零退出文案含 stderr 片段；`replacement failed` 文案含 fs 原因片段（fixture：binDir 内同名普通文件占位目录）；`order>0`、显式 target、`beta.10>beta.9` | 待加 |
+| 回归 | D-L：L1 锁键大小写（纯函数）；L2 stable 遇 `/latest` 返回 beta tag → 不装；L3 `--mdns-domain ""` → `fcode.local`；L4 sums 重复条目 → `ambiguous checksum`；L8 body 停滞 > 空闲超时 → `download failed` 且锁释放 | 待加 |
+
+## 7'. 代码更新清单（第 5 批）
+
+| 文件 | 改动 | 状态 |
+|---|---|---|
+| `packages/opencode/test/installation/installation.test.ts` | R-1/R-2/R-3/R-16 修正与新增 | 待改 |
+| `packages/opencode/src/config/config.ts` | D-B 两遍扫描 | 待改 |
+| `packages/opencode/src/config/plugin.ts` | D-K 去 `extname`；D-I win32 大小写折叠 | 待改 |
+| `packages/opencode/src/config/tui.ts` | D-J install dirs 含 `Global.Path.config` | 待改 |
+| `packages/opencode/src/cli/cmd/uninstall.ts` | D-C 认领/清理/全部候选；L5 提示补 `rg` | 待改 |
+| `packages/opencode/src/cli/cmd/pr.ts`、`src/acp/service.ts`、`run/{splash,footer.permission,permission.shared,footer.prompt}` | D-D/D-E/D-F 文案与 spawn 目标 | 待改 |
+| `packages/opencode/src/installation/index.ts` | R-16 stderr/原因透出；L1 锁键；L4 sums 歧义；L8 body 空闲超时；分页阈值注释；删未用导入 | 待改 |
+| `packages/opencode/src/cli/upgrade.ts` | L2 channel 守卫 | 待改 |
+| `packages/opencode/src/cli/network.ts` | L3 空串视为未设 | 待改 |
+| `packages/opencode/src/cli/cmd/mcp.ts`、`src/provider/provider.ts`、`src/server/routes/instance/httpapi/public.ts` | L6 残留字面量 | 待改 |
+| `packages/opencode/src/env-alias.ts` | D-G 注释 | 待改 |
+| 全部触碰文件 | L7 prettier | 待改 |
+| 测试 | 第六部分清单 | 待改 |
+
+## 8'. 文档更新清单（第 5 批）
+
+| 文档 | 改动 | 状态 |
+|---|---|---|
+| `FORK_INSTALL.md` | D-6 说明（`--install-dir ~/.local/bin` 视为 curl 安装，upgrade/uninstall 可用）；D-C 之后自定义目录 PATH 行手删；卸载后二进制与 `rg` 残留；Windows 注册表 PATH 不清理 | 待改 |
+| `docs/design/fork-autoupdate/architecture.md` | `:19` beta 过滤改文法；`:110` 删 userAgent；H5 翻页口径；超时声明改为「请求（标头）30s，body 空闲超时」 | 待改 |
+| `docs/design/fork-autoupdate/detailed-design.md` | `:46/50/54` 文法；`:48` channel 判定；`:78` 删 `info()` 调用方；`:81` prerelease 字段非过滤；`:107` `.old` 处置；`:172` 两文件；`:188` 删 E2E seam；L8 空闲超时；锁键大小写；sums 歧义 | 待改 |
+| `docs/design/fcode-rename/architecture.md` | `:128` release note 口径；§1 补 `--mini` 属步骤 1；§5.4 uninstall 规则改 D-C 形态；H4 补 PURE 值域 | 待改 |
+| `docs/design/fcode-rename/detailed-design.md` | `:67` 删不存在的 CI 脚本；`:84` uninstall 块语义改 D-C；`:88` 删 userAgent | 待改 |
+| `docs/fixes/issues-65-68-analysis.md` | `:25`「循环前汇总」改两遍扫描；#65「rg/package.json 窗口」改「仅 rg」 | 待改 |
+| 本文档 | §4.1 伪代码对齐代码；§5.2 乱句；§5.3 重复条；第六部分 T-12 行改真；T-19 行改「无独立测试，由既有 oracle 覆盖」；T-13 行「8 用例全 RED」改 5；第七部分补漏列文件 | 待改 |
+| `docs/devlog/2026-12-03-pr82-review-round-2.md` | 度量实测（30 / +7 / 60 文件）；「零新增告警」改口；`pr-standards` 措辞降级、删「两位作者」；「config 38」改 135；补第 5 批与独立审查一节 | 待改 |
+| PR 描述草稿 | #67 段「same scan as the loader」改 `pluginFileUnder` + 两遍扫描；删「Draft until reviewed」；「5 tests」→ 8；uninstall 规则改 D-C | 待改（随回复一起给用户审） |
+
+## 决策项（2026-12-04 用户已拍板，第 5 批）
+
+| 项 | 结论 | 被否决的备选 |
+|---|---|---|
+| D-A 测试修正 | **a.** 补 `withBinDir` + recording 外层 + 顺序契约 | b D-4 改行为测试（`process.platform` hack，Windows 锁语义模拟不出） |
+| D-B 门禁时序 | **a.** 两遍扫描 | b 只改文档边界句（`OPENCODE_CONFIG_DIR` 常见用法持续漏装） |
+| D-C uninstall | **a.** 只认安装器形态（标记下一行含 `/.fcode/bin`）+ 扫全部候选 | b 任意目录 + 扫全部（用户手写 PATH 仍可被删）；c 维持现状 |
+| D-D `fcode pr` | **a.** `process.execPath` | b 归步骤 3 |
+| D-E ACP auth | **a.** 只改 command/文案，身份契约不动 | b 全部不动 |
+| D-F `--mini` | **b.** 归步骤 1，本轮改 | a 归步骤 3（推荐项，被否：用户选择与 CLI 文案同批改齐） |
+| D-G PURE 解析 | **a.** 不碰 core：测试 + 文档 | b 对齐 `Flag.truthy`（单独 issue）；c 只声明 |
+| D-H 文档范围 | **a.** 全部修正 | b 只改直接相关 |
+| D-I 测试补齐 | **a.** 全部 | b 只补评审点名的 |
+| D-J TUI 全局 | **a.** 本 PR 修 | b 记已知缺口 |
+| D-K isFile 判定 | **a.** 去掉 `extname` 启发式 | b 维持只加注释 |
+| D-L 低优先级 | **L1–L8 全做** | — |
+| D-M 节奏 | **a.** 全部作第 5 批，先文档后实施 | b 分两批 |
