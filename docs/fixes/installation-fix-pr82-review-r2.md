@@ -247,7 +247,7 @@ function pluginUnder(dir: string, origins: Origin[]): boolean
   return origins.some((o) => { const f = pluginFilePath(o.spec, o.source); return f !== undefined && (path.resolve(f) + path.sep).startsWith(root) })
 ```
 - `needsPluginSdk(dir, origins)` = `pluginUnder(dir, origins)`；**删除 `ConfigPlugin.load(dir)` 的门禁调用**（自动发现的 `.opencode/plugin(s)/*` 文件本来就在 dir 子树内，由循环末尾 `mergePluginOrigins(dir, list)`（`config.ts:502-503`）纳入 origins——只要把这一步挪到门禁**之前**，一次扫描就够，顺带修 P2-2a）。
-- `OPENCODE_CONFIG_CONTENT` 的 origins 在循环前预读：`loadConfig(content, { dir, source })` 已返回 `data.plugin`，只需在循环前对它做 `mergePluginOrigins("OPENCODE_CONFIG_CONTENT", next.plugin, "local")`——**不挪 `merge(source, next)` 本身**（避免改变 `mergeConfigConcatArrays` 的层叠顺序），只提前合并插件 origins。循环后原位置改为只 merge 非 plugin 字段（或保留 merge 但 `mergePluginOrigins` 对已存在项幂等——`deduplicatePluginOrigins` 按 identity 去重，先入者胜，所以重复调用安全；采用后者，改动最小）。
+- `OPENCODE_CONFIG_CONTENT` 的 origins 在循环前预读，但**只交给门禁**（局部 `contentOrigins`），不提前 `mergePluginOrigins`：提前 merge 会让 content 声明的同身份插件在 first-wins 去重里压过文件声明的、翻转其记录 scope（`plugin/tui/runtime.ts:259` 用 scope 选写入目录）。循环后原位置的 `merge(source, next, "local")` 不变。
 - 尾部斜杠：`pluginUnder` 用 `path.resolve` 两侧规范化，`directories` 不动。
 - TUI 侧（`tui.ts:239-248`）：`installDirs = data.dirs.filter((dir) => pluginUnder(dir, data.pluginOrigins))`，**删除 `ConfigPlugin.load(dir)` 扫描**（TUI 从不自动发现 `plugin(s)` 目录，P2-2b）。
 - P1-3：随删除消失；`config.ts:502` 循环末尾的 `load(dir)` 改 `Effect.tryPromise(...).pipe(Effect.catch(() => Effect.succeed([])))`（它现在在门禁之前，拒绝不该炸整个 state load）。
@@ -402,7 +402,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 
 | 文件 | 函数 / 位置 | 改动 | 状态 |
 |---|---|---|---|
-| `packages/opencode/src/config/config.ts` | `needsPluginSdk`、`loadInstanceState` 循环 | 谓词改 `ConfigPlugin.pluginFileUnder`；`load(dir)` 挪到门禁前并 `tryPromise`+`catch`；CONFIG_CONTENT origins 循环前预合并（原位置 merge 保留）；注释重写；删 `isPathPluginSpec` 导入 | 已改 |
+| `packages/opencode/src/config/config.ts` | `needsPluginSdk`、`loadInstanceState` 循环 | 谓词改 `ConfigPlugin.pluginFileUnder`；`load(dir)` 挪到门禁前并 `tryPromise`+`catch`；CONFIG_CONTENT 的 origins **只喂给门禁**（局部 `contentOrigins` 列表，不提前 merge 进 `plugin_origins`——提前 merge 会让 content 声明的同身份插件在 first-wins 去重里压过文件声明的、翻转其 scope；最终 merge 位置不变）；注释重写；删 `isPathPluginSpec` 导入 | 已改 |
 | `packages/opencode/src/config/tui.ts` | `:239-248` | `installDirs = dirs.filter(pluginFileUnder)`；删除 `load` 扫描与 `isPathPluginSpec` 导入 | 已改 |
 | `packages/opencode/src/config/plugin.ts` | `pluginFilePath`、`pluginFileUnder` | 新 helper，放在 `ConfigPlugin` 命名空间内（config/tui 共用；无新 src 值导入，不触环） | 已改 |
 | `packages/opencode/src/cli/network.ts`、`packages/core/src/v1/config/server.ts` | `--mdns-domain` | 去 default；describe | 待改 |

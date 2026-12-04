@@ -447,16 +447,21 @@ const layer = Layer.effect(
           yield* Effect.logDebug("loading config from OPENCODE_CONFIG_DIR", { path: Flag.OPENCODE_CONFIG_DIR })
         }
 
-        // OPENCODE_CONFIG_CONTENT is merged last (it wins), but the SDK gate
-        // inside the loop below needs its plugin origins now; merging the
-        // origins early is idempotent (dedupe keeps the first occurrence), so
-        // the merge at the end of this function stays as it is.
+        // OPENCODE_CONFIG_CONTENT is merged last (below), but the SDK gate inside
+        // the loop needs its plugin origins now. They are kept in a local list
+        // and only shown to the gate — NOT merged into plugin_origins here,
+        // which would make a content-declared plugin win the first-occurrence
+        // dedupe against a file-declared one with the same identity and flip
+        // its recorded scope.
+        const contentOrigins: ConfigPlugin.Origin[] = []
         if (process.env.OPENCODE_CONFIG_CONTENT) {
           const next = yield* loadConfig(process.env.OPENCODE_CONFIG_CONTENT, {
             dir: ctx.directory,
             source: "OPENCODE_CONFIG_CONTENT",
           })
-          yield* mergePluginOrigins("OPENCODE_CONFIG_CONTENT", next.plugin, "local")
+          for (const spec of next.plugin ?? []) {
+            contentOrigins.push({ spec, source: "OPENCODE_CONFIG_CONTENT", scope: "local" })
+          }
         }
 
         const deps: Fiber.Fiber<void>[] = []
@@ -485,7 +490,7 @@ const layer = Layer.effect(
 
           // Install the SDK only when a plugin file that will be loaded lives
           // inside this directory (issue #67). Everything below still loads.
-          if (yield* needsPluginSdk(dir, result.plugin_origins)) {
+          if (yield* needsPluginSdk(dir, [...contentOrigins, ...(result.plugin_origins ?? [])])) {
             const dep = yield* npmSvc
               .install(dir, {
                 add: [
