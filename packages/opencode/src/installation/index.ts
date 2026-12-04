@@ -1,57 +1,61 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
-import { Effect, Layer, Schema, Context, Stream } from "effect"
+import { Cause, Exit, Effect, Layer, Schema, Context, Stream } from "effect"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { withTransientReadRetry } from "@/util/effect-http-client"
 import { errorMessage } from "@/util/error"
-import { ChildProcess } from "effect/unstable/process"
-import { AppProcess } from "@opencode-ai/core/process"
 import path from "path"
+import fs from "fs/promises"
 import { makeRuntime } from "@opencode-ai/core/effect/runtime"
-import semver from "semver"
-import { InstallationChannel, InstallationVersion } from "@opencode-ai/core/installation/version"
-import { NpmConfig } from "@opencode-ai/core/npm-config"
+import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { InstallationEvent } from "@opencode-ai/schema/installation-event"
+import { Archive } from "@/util/archive"
+import { Process } from "@/util/process"
+import { Flock } from "@opencode-ai/core/util/flock"
+import { compareVersion, parseVersion, type ForkVersion } from "./version-compare"
 
-export type Method = "curl" | "npm" | "yarn" | "pnpm" | "bun" | "brew" | "scoop" | "choco" | "unknown"
+// The fork ships exclusively via GitHub release downloads (fcode-1-visible-rename):
+// "curl" marks an install under ~/.fcode/bin or ~/.local/bin. Every package
+// manager path was removed — an unknown method (local dev build, npm install
+// of the upstream package, etc.) cannot self-upgrade.
+export type Method = "curl" | "unknown"
+
+// Fixed hosts. There is deliberately no environment override: the asset and
+// its sha256sums.txt come from the same host, so a redirected host defeats
+// the checksum entirely (review round 2, P1-9 / D-5). Unit tests inject an
+// HttpClient layer instead.
+const GITHUB_API = "https://api.github.com"
+const GITHUB_DOWNLOAD = "https://github.com"
+// A stalled connection must not hang the start-up update check forever.
+const HTTP_TIMEOUT = "30 seconds"
+// Cross-process upgrade lock; a holder that dies is evicted by Flock's heartbeat.
+const LOCK_TIMEOUT_MS = 60_000
 
 export type ReleaseType = "patch" | "minor" | "major"
 
 export const Event = InstallationEvent
 
-export function getReleaseType(current: string, latest: string): ReleaseType {
-  const currMajor = semver.major(current)
-  const currMinor = semver.minor(current)
-  const newMajor = semver.major(latest)
-  const newMinor = semver.minor(latest)
-
-  if (newMajor > currMajor) return "major"
-  if (newMinor > currMinor) return "minor"
+// Baseline (upstream semver) distance only; the fork generation/ordinal are
+// compared by compareVersion. Takes parsed versions so the grammar is checked
+// once, by parseVersion — semver.major on the raw string threw on a leading
+// zero the parser still accepted (review round 2, P1-10).
+export function getReleaseType(current: ForkVersion, latest: ForkVersion): ReleaseType {
+  if (latest.baseline.major > current.baseline.major) return "major"
+  if (latest.baseline.minor > current.baseline.minor) return "minor"
   return "patch"
 }
 
-export const Info = Schema.Struct({
-  version: Schema.String,
-  latest: Schema.String,
-}).annotate({ identifier: "InstallationInfo" })
-export type Info = Schema.Schema.Type<typeof Info>
-
-export function userAgent(client = "cli") {
-  return `opencode/${InstallationChannel}/${InstallationVersion}/${client}`
-}
-
-export const USER_AGENT = userAgent()
-
-export function isPreview() {
-  return InstallationChannel !== "latest"
-}
-
-export function isLocal() {
-  return InstallationChannel === "local"
-}
-
+// Response schemas for the fork's release API. /releases/latest excludes
+// pre-releases and drafts, which is exactly the stable channel's semantics.
+const GitHubRelease = Schema.Struct({ tag_name: Schema.String })
+// `draft` is decoded so a mis-published draft never counts as the newest beta.
+const GitHubReleaseList = Schema.Struct({
+  tag_name: Schema.String,
+  prerelease: Schema.Boolean,
+  draft: Schema.Boolean,
+})
 export class UpgradeFailedError extends Schema.TaggedErrorClass<UpgradeFailedError>()("UpgradeFailedError", {
   stderr: Schema.String,
 }) {
@@ -60,22 +64,9 @@ export class UpgradeFailedError extends Schema.TaggedErrorClass<UpgradeFailedErr
   }
 }
 
-// Response schemas for external version APIs
-const GitHubRelease = Schema.Struct({ tag_name: Schema.String })
-const NpmPackage = Schema.Struct({ version: Schema.String })
-const BrewFormula = Schema.Struct({ versions: Schema.Struct({ stable: Schema.String }) })
-const BrewInfoV2 = Schema.Struct({
-  formulae: Schema.Array(Schema.Struct({ versions: Schema.Struct({ stable: Schema.String }) })),
-})
-const ChocoPackage = Schema.Struct({
-  d: Schema.Struct({ results: Schema.Array(Schema.Struct({ Version: Schema.String })) }),
-})
-const ScoopManifest = NpmPackage
-
 export interface Interface {
-  readonly info: () => Effect.Effect<Info>
   readonly method: () => Effect.Effect<Method>
-  readonly latest: (method?: Method) => Effect.Effect<string>
+  readonly latest: (channel: "stable" | "beta") => Effect.Effect<string, UpgradeFailedError>
   readonly upgrade: (method: Method, target: string) => Effect.Effect<void, UpgradeFailedError>
 }
 
@@ -83,241 +74,303 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/In
 
 export const use = serviceUse(Service)
 
-const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Service> = Layer.effect(
+const fail = (message: string) => new UpgradeFailedError({ stderr: message })
+
+// A rejected promise inside Effect.promise is a DEFECT, not a failure: neither
+// Effect.ignore nor Effect.mapError sees it. So every fs step below goes
+// through one of two doors — `attempt` when a failure must vanish, and
+// Effect.tryPromise (rejection → error channel) when it must become an
+// UpgradeFailedError. Effect.promise is used only where the rejection is
+// already caught inside the callback.
+const attempt = (run: () => Promise<unknown>) => Effect.promise(run).pipe(Effect.exit, Effect.asVoid)
+
+const assetName = () => {
+  const platform = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux"
+  const extension = process.platform === "win32" ? ".zip" : ".tar.gz"
+  return `fcode-${platform}-${process.arch}${extension}`
+}
+
+const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
   Service,
   Effect.gen(function* () {
     const http = yield* HttpClient.HttpClient
-    const httpOk = HttpClient.filterStatusOk(withTransientReadRetry(http))
-    const appProcess = yield* AppProcess.Service
-
-    const text = Effect.fnUntraced(
-      function* (cmd: string[], opts?: { cwd?: string; env?: Record<string, string> }) {
-        const result = yield* appProcess.run(
-          ChildProcess.make(cmd[0], cmd.slice(1), {
-            cwd: opts?.cwd,
-            env: opts?.env,
-            extendEnv: true,
-          }),
-        )
-        return result.stdout.toString("utf8")
-      },
-      Effect.catch(() => Effect.succeed("")),
+    const httpOk = HttpClient.filterStatusOk(withTransientReadRetry(http)).pipe(
+      HttpClient.transform((effect) => Effect.timeout(effect, HTTP_TIMEOUT)),
     )
 
-    const run = Effect.fnUntraced(
-      function* (cmd: string[], opts?: { cwd?: string; env?: Record<string, string> }) {
-        const result = yield* appProcess.run(
-          ChildProcess.make(cmd[0], cmd.slice(1), {
-            cwd: opts?.cwd,
-            env: opts?.env,
-            extendEnv: true,
+    // Streams the body to disk and hashes it on the way — release assets are
+    // tens of MB and must not be buffered in memory, and hashing the stream
+    // spares a second whole-file read. Every write is awaited: FileSink.write
+    // returns a Promise while a write is pending, and discarding it both drops
+    // the rejection and the backpressure (review round 2, P1-7). The writer is
+    // only ended after the stream succeeded, so a broken stream reports its
+    // own cause and never leaves a finalized partial file behind.
+    const downloadToFile = Effect.fn("Installation.downloadToFile")(function* (url: string, dest: string) {
+      const response = yield* httpOk
+        .execute(HttpClientRequest.get(url))
+        .pipe(Effect.mapError((error) => fail(`download failed: ${errorMessage(error)}`)))
+      const writer = yield* Effect.try({
+        try: () => Bun.file(dest).writer(),
+        catch: (error) => fail(`cannot open ${dest} for writing: ${errorMessage(error)}`),
+      })
+      const hasher = new Bun.CryptoHasher("sha256")
+      let written = 0
+      const pumped = response.stream.pipe(
+        Stream.mapEffect((chunk: Uint8Array) =>
+          Effect.tryPromise({
+            try: async () => {
+              written += await writer.write(chunk)
+              hasher.update(chunk)
+            },
+            catch: (error) => fail(`cannot write ${dest}: ${errorMessage(error)}`),
           }),
-        )
-        return {
-          code: result.exitCode,
-          stdout: result.stdout.toString("utf8"),
-          stderr: result.stderr.toString("utf8"),
-        }
-      },
-      Effect.catch((err) => Effect.succeed({ code: 1, stdout: "", stderr: errorMessage(err) })),
-    )
-
-    const getBrewFormula = Effect.fnUntraced(function* () {
-      const tapFormula = yield* text(["brew", "list", "--formula", "anomalyco/tap/opencode"])
-      if (tapFormula.includes("opencode")) return "anomalyco/tap/opencode"
-      const coreFormula = yield* text(["brew", "list", "--formula", "opencode"])
-      if (coreFormula.includes("opencode")) return "opencode"
-      return "opencode"
+        ),
+        Stream.runDrain,
+      )
+      const drained = yield* Effect.exit(pumped)
+      if (Exit.isFailure(drained)) {
+        yield* attempt(() => fs.rm(dest, { force: true }))
+        return yield* fail(`download failed: ${errorMessage(Cause.squash(drained.cause))}`)
+      }
+      yield* Effect.tryPromise(async () => {
+        await writer.end()
+      }).pipe(Effect.mapError(() => fail(`cannot close ${dest}`)))
+      if (written === 0) {
+        yield* attempt(() => fs.rm(dest, { force: true }))
+        return yield* fail("download was empty")
+      }
+      return { bytes: written, sha256: hasher.digest("hex") }
     })
 
-    const upgradeFailure = (method: Method, result?: { code: number; stdout: string; stderr: string }) => {
-      if (method === "choco") return "not running from an elevated command shell"
-      if (result) return `Upgrade failed for ${method} (exit code ${result.code}).`
-      return `Upgrade failed for ${method}.`
-    }
-
-    const upgradeScriptShell = Effect.fnUntraced(function* () {
-      const bashVersion = yield* text(["bash", "--version"])
-      if (bashVersion) return "bash"
-      return "sh"
+    const latestStable = Effect.fn("Installation.latestStable")(function* () {
+      const response = yield* httpOk.execute(
+        HttpClientRequest.get(`${GITHUB_API}/repos/lihaokun/opencode/releases/latest`).pipe(
+          HttpClientRequest.acceptJson,
+        ),
+      )
+      const data = yield* HttpClientResponse.schemaBodyJson(GitHubRelease)(response)
+      return data.tag_name.replace(/^v/, "")
     })
 
-    const upgradeCurl = Effect.fnUntraced(
-      function* (target: string) {
-        const response = yield* httpOk.execute(HttpClientRequest.get("https://opencode.ai/install"))
-        const body = yield* response.text
-        const bodyBytes = new TextEncoder().encode(body)
-        const shell = yield* upgradeScriptShell()
-        const result = yield* appProcess.run(
-          ChildProcess.make(shell, [], {
-            stdin: Stream.make(bodyBytes),
-            env: { VERSION: target },
-            extendEnv: true,
-          }),
+    const latestBeta = Effect.fn("Installation.latestBeta")(function* () {
+      const response = yield* httpOk.execute(
+        HttpClientRequest.get(`${GITHUB_API}/repos/lihaokun/opencode/releases?per_page=100`).pipe(
+          HttpClientRequest.acceptJson,
+        ),
+      )
+      const data = yield* HttpClientResponse.schemaBodyJson(Schema.Array(GitHubReleaseList))(response)
+      // The tag grammar (-beta.<k>) is the gate; the prerelease flag is only an
+      // auxiliary signal — the workflow adds --prerelease on later creates, so
+      // historical entries may lack it. Drafts are excluded regardless of tag.
+      // One page of 100 is enough for this repository's release cadence; add
+      // pagination once the release count approaches that (D-9).
+      const betas = data
+        .filter((release) => !release.draft)
+        .map((release) => ({ tag: release.tag_name, parsed: parseVersion(release.tag_name) }))
+        .filter(
+          (item): item is { tag: string; parsed: NonNullable<ReturnType<typeof parseVersion>> } =>
+            item.parsed?.channel === "beta",
         )
-        return {
-          code: result.exitCode,
-          stdout: result.stdout.toString("utf8"),
-          stderr: result.stderr.toString("utf8"),
-        }
-      },
-      Effect.mapError(() => new UpgradeFailedError({ stderr: upgradeFailure("curl") })),
-    )
+      if (betas.length === 0) {
+        return yield* fail("no beta release found")
+      }
+      const max = betas.reduce((acc, item) => (compareVersion(item.parsed, acc.parsed) === 1 ? item : acc))
+      return max.tag.replace(/^v/, "")
+    })
 
     const result: Interface = {
-      info: Effect.fn("Installation.info")(function* () {
-        return {
-          version: InstallationVersion,
-          latest: yield* result.latest(),
-        }
-      }),
       method: Effect.fn("Installation.method")(function* () {
-        if (process.execPath.includes(path.join(".opencode", "bin"))) return "curl" as Method
+        if (process.execPath.includes(path.join(".fcode", "bin"))) return "curl" as Method
         if (process.execPath.includes(path.join(".local", "bin"))) return "curl" as Method
-        const exec = process.execPath.toLowerCase()
-
-        const checks: Array<{ name: Method; command: () => Effect.Effect<string> }> = [
-          { name: "npm", command: () => text(["npm", "list", "-g", "--depth=0"]) },
-          { name: "yarn", command: () => text(["yarn", "global", "list"]) },
-          { name: "pnpm", command: () => text(["pnpm", "list", "-g", "--depth=0"]) },
-          { name: "bun", command: () => text(["bun", "pm", "ls", "-g"]) },
-          { name: "brew", command: () => text(["brew", "list", "--formula", "opencode"]) },
-          { name: "scoop", command: () => text(["scoop", "list", "opencode"]) },
-          { name: "choco", command: () => text(["choco", "list", "--limit-output", "opencode"]) },
-        ]
-
-        checks.sort((a, b) => {
-          const aMatches = exec.includes(a.name)
-          const bMatches = exec.includes(b.name)
-          if (aMatches && !bMatches) return -1
-          if (!aMatches && bMatches) return 1
-          return 0
-        })
-
-        for (const check of checks) {
-          const output = yield* check.command()
-          const installedName =
-            check.name === "brew" || check.name === "choco" || check.name === "scoop" ? "opencode" : "opencode-ai"
-          if (output.includes(installedName)) {
-            return check.name
-          }
-        }
-
         return "unknown" as Method
       }),
-      latest: Effect.fn("Installation.latest")(function* (installMethod?: Method) {
-        const detectedMethod = installMethod || (yield* result.method())
-
-        if (detectedMethod === "brew") {
-          const formula = yield* getBrewFormula()
-          if (formula.includes("/")) {
-            const infoJson = yield* text(["brew", "info", "--json=v2", formula])
-            const info = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(BrewInfoV2))(infoJson)
-            return info.formulae[0].versions.stable
-          }
-          const response = yield* httpOk.execute(
-            HttpClientRequest.get("https://formulae.brew.sh/api/formula/opencode.json").pipe(
-              HttpClientRequest.acceptJson,
-            ),
-          )
-          const data = yield* HttpClientResponse.schemaBodyJson(BrewFormula)(response)
-          return data.versions.stable
-        }
-
-        if (detectedMethod === "npm" || detectedMethod === "bun" || detectedMethod === "pnpm") {
-          const response = yield* httpOk.execute(
-            HttpClientRequest.get(
-              `${yield* NpmConfig.registry(process.cwd())}/opencode-ai/${InstallationChannel}`,
-            ).pipe(HttpClientRequest.acceptJson),
-          )
-          const data = yield* HttpClientResponse.schemaBodyJson(NpmPackage)(response)
-          return data.version
-        }
-
-        if (detectedMethod === "choco") {
-          const response = yield* httpOk.execute(
-            HttpClientRequest.get(
-              "https://community.chocolatey.org/api/v2/Packages?$filter=Id%20eq%20%27opencode%27%20and%20IsLatestVersion&$select=Version",
-            ).pipe(HttpClientRequest.setHeaders({ Accept: "application/json;odata=verbose" })),
-          )
-          const data = yield* HttpClientResponse.schemaBodyJson(ChocoPackage)(response)
-          return data.d.results[0].Version
-        }
-
-        if (detectedMethod === "scoop") {
-          const response = yield* httpOk.execute(
-            HttpClientRequest.get(
-              "https://raw.githubusercontent.com/ScoopInstaller/Main/master/bucket/opencode.json",
-            ).pipe(HttpClientRequest.setHeaders({ Accept: "application/json" })),
-          )
-          const data = yield* HttpClientResponse.schemaBodyJson(ScoopManifest)(response)
-          return data.version
-        }
-
-        const response = yield* httpOk.execute(
-          HttpClientRequest.get("https://api.github.com/repos/anomalyco/opencode/releases/latest").pipe(
-            HttpClientRequest.acceptJson,
+      latest: Effect.fn("Installation.latest")(function* (channel: "stable" | "beta") {
+        return yield* (channel === "stable" ? latestStable() : latestBeta()).pipe(
+          Effect.catch((error) =>
+            error instanceof UpgradeFailedError
+              ? Effect.fail(error)
+              : Effect.fail(fail(`cannot read releases: ${errorMessage(error)}`)),
           ),
         )
-        const data = yield* HttpClientResponse.schemaBodyJson(GitHubRelease)(response)
-        return data.tag_name.replace(/^v/, "")
-      }, Effect.orDie),
-      upgrade: Effect.fn("Installation.upgrade")(function* (m: Method, target: string) {
-        let upgradeResult: { code: number; stdout: string; stderr: string } | undefined
-        switch (m) {
-          case "curl":
-            upgradeResult = yield* upgradeCurl(target)
-            break
-          case "npm":
-            upgradeResult = yield* run(["npm", "install", "-g", `opencode-ai@${target}`])
-            break
-          case "pnpm":
-            upgradeResult = yield* run(["pnpm", "install", "-g", `opencode-ai@${target}`])
-            break
-          case "bun":
-            upgradeResult = yield* run(["bun", "install", "-g", `opencode-ai@${target}`])
-            break
-          case "brew": {
-            const formula = yield* getBrewFormula()
-            const env = { HOMEBREW_NO_AUTO_UPDATE: "1" }
-            if (formula.includes("/")) {
-              const tap = yield* run(["brew", "tap", "anomalyco/tap"], { env })
-              if (tap.code !== 0) {
-                upgradeResult = tap
-                break
+      }),
+      upgrade: Effect.fn("Installation.upgrade")(function* (method: Method, target: string) {
+        if (method !== "curl") {
+          return yield* fail(
+            "local builds cannot self-upgrade; install a release from https://github.com/lihaokun/opencode/releases",
+          )
+        }
+        // Callers may pass the tag with its leading v (the HTTP handler does
+        // not strip it); URLs and the staging dir use the bare version.
+        target = target.replace(/^v/, "")
+        const version = parseVersion(target)
+        if (!version) {
+          return yield* fail(`unknown version format: ${target}`)
+        }
+        const binDir = path.dirname(process.execPath)
+        const asset = assetName()
+
+        // Two fcode processes can target the same release at once — every TUI
+        // window runs the start-up check, and a manual `fcode upgrade` can
+        // overlap it. The lock serializes the whole download→replace section
+        // per binDir; the private staging directory keeps a killed run's
+        // leftovers from being reused (review round 2, P1-6).
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            // Flock's own timeout surfaces as a Die (a rejected promise inside
+            // Effect.promise), so the exit is inspected rather than mapError'd
+            // — the same distinction the rest of this module documents.
+            const locked = yield* Effect.exit(
+              Flock.effect(`upgrade:${path.resolve(binDir)}`, { timeoutMs: LOCK_TIMEOUT_MS }),
+            )
+            if (Exit.isFailure(locked)) {
+              return yield* fail(
+                `cannot acquire the upgrade lock (${errorMessage(Cause.squash(locked.cause))}); another upgrade may be in progress`,
+              )
+            }
+            const stagingDir = yield* Effect.tryPromise(() => fs.mkdtemp(path.join(binDir, ".staging-"))).pipe(
+              Effect.mapError(() => fail(`cannot create staging directory in ${binDir}`)),
+            )
+            // Non-critical: leftovers must never fail an upgrade, so every
+            // failure exit is ignored rather than turned into a defect.
+            const cleanup = attempt(() => fs.rm(stagingDir, { recursive: true, force: true }))
+
+            yield* Effect.gen(function* () {
+                const downloaded = path.join(stagingDir, asset)
+                const { sha256 } = yield* downloadToFile(
+                  `${GITHUB_DOWNLOAD}/lihaokun/opencode/releases/download/v${target}/${asset}`,
+                  downloaded,
+                )
+
+            // Checksum before anything else touches the live binary (I_3).
+            const sums = yield* httpOk
+              .execute(
+                HttpClientRequest.get(`${GITHUB_DOWNLOAD}/lihaokun/opencode/releases/download/v${target}/sha256sums.txt`),
+              )
+              .pipe(
+                Effect.flatMap((response) => response.text),
+                Effect.mapError((error) => fail(`cannot download sha256sums.txt: ${errorMessage(error)}`)),
+              )
+            // <64-hex>␣␣<name>, with coreutils' binary-mode `*` marker tolerated
+            // and the digest compared case-insensitively (review round 2, P2-3).
+            const escaped = asset.replaceAll(".", "\\.")
+            const pattern = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?${escaped}$`)
+            const line = sums.split("\n").find((entry) => pattern.test(entry.trim()))
+            const expected = line?.trim().match(pattern)?.[1]
+            if (!expected) {
+              return yield* fail(`checksum entry for ${asset} not found in sha256sums.txt`)
+            }
+            if (sha256 !== expected.toLowerCase()) {
+              return yield* fail(`checksum mismatch for ${asset}: expected ${expected}, got ${sha256}`)
+            }
+
+            // Extract into staging (same directory tree as binDir => rename never
+            // crosses a filesystem, so EXDEV cannot happen).
+            const extract = Effect.tryPromise(async () => {
+              if (process.platform === "win32") {
+                await Archive.extractZip(downloaded, stagingDir)
+                return { code: 0, stderr: "" }
               }
-              const repo = yield* text(["brew", "--repo", "anomalyco/tap"])
-              const dir = repo.trim()
-              if (dir) {
-                const pull = yield* run(["git", "pull", "--ff-only"], { cwd: dir, env })
-                if (pull.code !== 0) {
-                  upgradeResult = pull
-                  break
+              return Process.run(["tar", "-xzf", downloaded, "-C", stagingDir], { nothrow: true })
+            }).pipe(
+              Effect.mapError(() => fail("extraction failed")),
+              Effect.flatMap((result) =>
+                result.code !== 0 ? Effect.fail(fail(`extraction failed: tar exited ${result.code}`)) : Effect.void,
+              ),
+            )
+            yield* extract
+
+            // The asset extracts to exactly one <name>/ directory with bin/ inside.
+            // Anything else is a packaging regression: report it rather than
+            // guess which directory to install from (review round 2, P2-3).
+            const entries = yield* Effect.tryPromise(() => fs.readdir(stagingDir, { withFileTypes: true })).pipe(
+              Effect.mapError(() => fail("staging directory unreadable")),
+            )
+            const dirs = entries.filter((entry) => entry.isDirectory())
+            if (dirs.length !== 1) {
+              return yield* fail(
+                `extracted release must contain exactly one directory, found ${dirs.length}: ${JSON.stringify(entries.map((entry) => entry.name))}`,
+              )
+            }
+            const binDirStaged = path.join(stagingDir, dirs[0]!.name, "bin")
+            const stagedBin = yield* Effect.promise(() => fs.readdir(binDirStaged).catch(() => [] as string[]))
+            const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
+            const rgExecutable = process.platform === "win32" ? "rg.exe" : "rg"
+            if (!stagedBin.includes(executable) || !stagedBin.includes(rgExecutable)) {
+              const tree = yield* Effect.promise(() =>
+                fs
+                  .readdir(stagingDir, { recursive: true })
+                  .catch(() => fs.readdir(stagingDir).catch(() => [] as string[])),
+              )
+              return yield* fail(
+                `extracted release is missing the ${executable} binary or ${rgExecutable} (staging: ${JSON.stringify(tree)})`,
+              )
+            }
+
+            // Replace: fcode first (the binary users run), then everything else
+            // in bin/ (no whitelist — new bundled executables come along). The
+            // archive's package.json is npm platform metadata with no runtime
+            // reader; it stays out of binDir (review round 2, D-8).
+            const moves: Array<[string, string]> = [
+              [path.join(binDirStaged, executable), path.join(binDir, executable)],
+              ...stagedBin
+                .filter((name) => name !== executable)
+                .map((name) => [path.join(binDirStaged, name), path.join(binDir, name)] as [string, string]),
+            ]
+
+            // Windows cannot overwrite the running exe: park it as .old and drop
+            // the new file in. If that drop fails, park is undone so the user is
+            // not left without an executable; if even the undo fails, the next
+            // upgrade restores .old first (review round 2, P1-8a / D-4). .old is
+            // removed only while the live exe exists — a leftover is then a
+            // stale copy, never the only binary.
+            const parked = path.join(binDir, `${executable}.old`)
+            const parkedExists = () => Effect.tryPromise(() => fs.access(parked)).pipe(Effect.exit, Effect.map(Exit.isSuccess))
+            const liveExists = () =>
+              Effect.tryPromise(() => fs.access(path.join(binDir, executable))).pipe(Effect.exit, Effect.map(Exit.isSuccess))
+            let restore: Effect.Effect<boolean> = Effect.succeed(true)
+            if (process.platform === "win32") {
+              const live = path.join(binDir, executable)
+              if (yield* liveExists()) {
+                yield* attempt(() => fs.rm(parked, { force: true }))
+              } else if (yield* parkedExists()) {
+                // A previous upgrade parked the exe and could not put the new one
+                // in place: bring the old one back before trying again.
+                yield* attempt(() => fs.rename(parked, live))
+              }
+              yield* Effect.tryPromise(() => fs.rename(live, parked)).pipe(
+                Effect.mapError(() => fail("cannot park the running executable (is another fcode running?)")),
+              )
+              restore = Effect.tryPromise(() => fs.rename(parked, live)).pipe(
+                Effect.exit,
+                Effect.map(Exit.isSuccess),
+              )
+            }
+            for (const [from, to] of moves) {
+              const replaced = yield* Effect.tryPromise(() => fs.rename(from, to)).pipe(Effect.exit)
+              if (Exit.isFailure(replaced)) {
+                const error = Cause.squash(replaced.cause)
+                // Only the main binary was parked; put it back before reporting.
+                // The restore's own failure is appended, not substituted: the
+                // rename error is the primary cause, the kept .old is the remedy.
+                let remedy = ""
+                if (to === path.join(binDir, executable) && process.platform === "win32") {
+                  const undone = yield* restore
+                  if (!undone) {
+                    remedy = `; the previous executable was kept as ${parked} (rename it back to ${executable})`
+                  }
+                }
+                return yield* fail(`replacement failed (${String(error)}); rerun the upgrade${remedy}`)
+              }
+                // Defensive: the real assets carry 0755 on the binaries, but a packaging
+                // regression that dropped the bit would otherwise brick the install.
+                if (to === path.join(binDir, executable) || to === path.join(binDir, rgExecutable)) {
+                  yield* attempt(() => fs.chmod(to, 0o755))
                 }
               }
-            }
-            upgradeResult = yield* run(["brew", "upgrade", formula], { env })
-            break
-          }
-          case "choco":
-            upgradeResult = yield* run(["choco", "upgrade", "opencode", `--version=${target}`, "-y"])
-            break
-          case "scoop":
-            upgradeResult = yield* run(["scoop", "install", `opencode@${target}`])
-            break
-          default:
-            return yield* new UpgradeFailedError({ stderr: `Unknown installation method: ${m}` })
-        }
-        if (!upgradeResult || upgradeResult.code !== 0) {
-          return yield* new UpgradeFailedError({ stderr: upgradeFailure(m, upgradeResult) })
-        }
-        yield* Effect.logInfo("upgraded", {
-          method: m,
-          target,
-          stdout: upgradeResult.stdout,
-          stderr: upgradeResult.stderr,
-        })
-        yield* text([process.execPath, "--version"])
+              return undefined
+            }).pipe(Effect.ensuring(cleanup))
+          }),
+        )
       }),
     }
 
@@ -325,7 +378,7 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProcess.Serv
   }),
 )
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [httpClient, AppProcess.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [httpClient] })
 
 const { runPromise } = makeRuntime(Service, AppNodeBuilder.build(node))
 

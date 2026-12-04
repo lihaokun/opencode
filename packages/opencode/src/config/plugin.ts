@@ -1,6 +1,6 @@
 import { Glob } from "@opencode-ai/core/util/glob"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
-import { pathToFileURL } from "url"
+import { fileURLToPath, pathToFileURL } from "url"
 import { isPathPluginSpec, parsePluginSpecifier, resolvePathPluginTarget } from "@/plugin/shared"
 import path from "path"
 
@@ -57,6 +57,52 @@ export async function resolvePluginSpec(
 
   if (Array.isArray(plugin)) return [resolved, plugin[1]]
   return resolved
+}
+
+// Where a declared plugin lives on disk, for the SDK install gate. The
+// `@opencode-ai/plugin` import inside a plugin file resolves from THAT file's
+// directory upward, so the gate has to ask "is the plugin file inside this
+// config directory" — not "is the declaring config file inside it" (review
+// round 2, P1-1/P1-2: the global config is merged under its directory, a
+// project-root opencode.json may point into ./.opencode/, and
+// OPENCODE_CONFIG_CONTENT is merged with a literal source).
+//   - file:// URL: already normalized by resolvePluginSpec for file-backed configs.
+//   - bare/relative spec that was never normalized (OPENCODE_CONFIG_CONTENT,
+//     remote config): the loader falls back to cwd, so the gate does too. A
+//     relative spec merged under a directory source (the global config) or a
+//     file source resolves against that directory / the file's directory.
+//   - npm spec: undefined (needs no local SDK).
+export function pluginFilePath(spec: string, source: string): string | undefined {
+  if (!isPathPluginSpec(spec)) return undefined
+  if (spec.startsWith("file://")) {
+    try {
+      return fileURLToPath(spec)
+    } catch {
+      return undefined
+    }
+  }
+  if (path.isAbsolute(spec) || /^[A-Za-z]:[\\/]/.test(spec)) return path.resolve(spec)
+  // Never normalized: OPENCODE_CONFIG_CONTENT and remote configs skip
+  // resolveLoadedPlugins, and the global config is merged under its directory.
+  // Mirror the loader's fallback: relative to cwd for the content/remote
+  // sources, relative to the declaring file's directory otherwise (a
+  // directory source is used as is).
+  if (source === "OPENCODE_CONFIG_CONTENT" || /^https?:\/\//.test(source)) return path.resolve(process.cwd(), spec)
+  const base = path.extname(source) ? path.dirname(source) : source
+  return path.resolve(base, spec)
+}
+
+// True when at least one of `origins` is a plugin file inside `dir`'s subtree.
+// Both sides go through path.resolve so a trailing slash on OPENCODE_CONFIG_DIR
+// (passed through raw by ConfigPaths.directories) compares equal.
+export function pluginFileUnder(dir: string, origins: readonly Origin[]): boolean {
+  const root = path.resolve(dir)
+  return origins.some((origin) => {
+    const file = pluginFilePath(pluginSpecifier(origin.spec), origin.source)
+    if (file === undefined) return false
+    const resolved = path.resolve(file)
+    return resolved === root || resolved.startsWith(root + path.sep)
+  })
 }
 
 // Dedupe on the load identity (package name for npm specs, exact file URL for local specs), but keep the

@@ -4,13 +4,13 @@ import { withTimeout } from "../../src/util/timeout"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances } from "../fixture/fixture"
 
-type Event = { kind: "publish"; port: number; name: string } | { kind: "unpublishAll" } | { kind: "destroy" }
+type Event = { kind: "publish"; port: number; name: string; host?: string } | { kind: "unpublishAll" } | { kind: "destroy" }
 const events: Event[] = []
 
 void mock.module("bonjour-service", () => ({
   Bonjour: class {
-    publish(opts: { port: number; name: string }) {
-      events.push({ kind: "publish", port: opts.port, name: opts.name })
+    publish(opts: { port: number; name: string; host?: string }) {
+      events.push({ kind: "publish", port: opts.port, name: opts.name, host: opts.host })
       return { on: () => {} }
     }
     unpublishAll() {
@@ -58,13 +58,30 @@ describe("HttpApi Server.listen mDNS", () => {
     try {
       const published = events.filter((e) => e.kind === "publish")
       expect(published.length).toBe(1)
-      expect(published[0]!.port).toBe(listener.port)
-      expect(published[0]!.name).toBe(`opencode-${listener.port}`)
-    } finally {
+      // The list is narrowed by the filter; index without `!`.
+      const [event] = published
+      expect(event?.port).toBe(listener.port)
+      expect(event?.name).toBe(`fcode-${listener.port}`)
+      // Review round 2 (P1-4): the advertised host defaults to fcode.local.
+      expect(event?.host).toBe("fcode.local")    } finally {
       await withTimeout(listener.stop(true), 10_000, "timed out stopping mdns listener")
     }
     expect(events.some((e) => e.kind === "unpublishAll")).toBe(true)
     expect(events.some((e) => e.kind === "destroy")).toBe(true)
+  })
+
+  test("a configured mdnsDomain is advertised instead of the default", async () => {
+    Flag.OPENCODE_SERVER_PASSWORD = "mdns-secret"
+    Flag.OPENCODE_SERVER_USERNAME = "opencode"
+    const listener = await Server.listen({ hostname: "0.0.0.0", port: 0, mdns: true, mdnsDomain: "studio.lan" })
+    try {
+      const published = events.filter((e) => e.kind === "publish")
+      expect(published.length).toBe(1)
+      const [event] = published
+      expect(event?.host).toBe("studio.lan")
+    } finally {
+      await withTimeout(listener.stop(true), 10_000, "timed out stopping mdns listener")
+    }
   })
 
   test("scope finalizer unpublishes even if stop() is not called for force-close", async () => {

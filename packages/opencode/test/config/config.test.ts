@@ -111,6 +111,18 @@ const configLayer = (
 const layer = configLayer()
 
 const it = testEffect(layer)
+
+// Same layer as `it` but with Npm.Service recording install() calls, so tests
+// can assert whether (and how) the plugin SDK install was attempted.
+const npmRecordingIt = testEffect(
+  LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, Env.node, CrossSpawnSpawner.node]), [
+    [Auth.node, AuthTest.empty],
+    [Account.node, AccountTest.empty],
+    [Npm.node, NpmTest.recording],
+    [httpClient, Layer.succeed(HttpClient.HttpClient, unexpectedHttp)],
+  ]),
+)
+
 const configIt = (options?: Parameters<typeof configLayer>[0]) => testEffect(configLayer(options))
 
 const schemaConfig = (config: object) => ({ $schema: "https://opencode.ai/config.json", ...config })
@@ -1151,6 +1163,296 @@ it.effect("installs dependencies in writable OPENCODE_CONFIG_DIR", () =>
     )
 
     expect(yield* FSUtil.use.readFileString(path.join(configDir, ".gitignore"))).toContain("package-lock.json")
+  }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+)
+
+npmRecordingIt.effect("skips the plugin SDK install when no local plugin files exist", () =>
+  Effect.gen(function* () {
+    yield* NpmTest.reset
+    const dir = yield* tmpdirScoped()
+    const configDir = path.join(dir, "configdir")
+    // A plugin subdirectory without any .ts/.js files must not trigger the install.
+    yield* FSUtil.use.ensureDir(path.join(configDir, "plugin"))
+
+    yield* withProcessEnv(
+      "OPENCODE_CONFIG_DIR",
+      configDir,
+      Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+        provideInstanceEffect(dir),
+      ),
+    )
+
+    expect(yield* NpmTest.calls).toEqual([])
+  }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+)
+
+npmRecordingIt.effect(
+  "installs the plugin SDK pinned to the SDK's own version for local plugins",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(path.join(configDir, "plugin", "hello.ts"), "export default {}\n")
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+          provideInstanceEffect(dir),
+        ),
+      )
+
+      const calls = yield* NpmTest.calls
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.dir).toBe(configDir)
+      // In tests the binary is "local" (no OPENCODE_VERSION define), so the
+      // version is left unpinned; a release build pins PluginSdkVersion here.
+      expect(calls[0]?.version).toBeUndefined()
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// Review P2-5: the gate reuses ConfigPlugin.load, the exact scan the loader
+// runs (symlink: true), so the two can never disagree about what counts as a
+// plugin file. Verified against the old Glob scan: for this pattern the two
+// already agree on file/dir symlinks, so this case is a guard, not a RED.
+npmRecordingIt.effect(
+  "installs the plugin SDK for a symlinked plugin file",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      const elsewhere = path.join(dir, "elsewhere")
+      yield* FSUtil.use.ensureDir(path.join(configDir, "plugin"))
+      yield* FSUtil.use.ensureDir(elsewhere)
+      yield* FSUtil.use.writeWithDirs(path.join(elsewhere, "hello.ts"), "export default {}\n")
+      yield* Effect.promise(() =>
+        fs.symlink(path.join(elsewhere, "hello.ts"), path.join(configDir, "plugin", "hello.ts")),
+      )
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+          provideInstanceEffect(dir),
+        ),
+      )
+
+      const calls = yield* NpmTest.calls
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.dir).toBe(configDir)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// Review P2-5, revised in round 2 (D-1): a path plugin declared by a config
+// file imports the SDK from the PLUGIN FILE's directory upward, so the install
+// must land in the directory the file lives in. Declaring it from elsewhere
+// (configDir/opencode.json → ../plugins/my-plugin.ts) installs nothing into
+// configDir — the old predicate keyed on the declaring file and did.
+npmRecordingIt.effect(
+  "does not install into a config dir whose declared path plugin lives outside it",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(path.join(dir, "plugins", "my-plugin.ts"), "export default {}\n")
+      yield* FSUtil.use.writeWithDirs(
+        path.join(configDir, "opencode.json"),
+        JSON.stringify({ plugin: ["../plugins/my-plugin.ts"] }),
+      )
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        gateLoad(dir),
+      )
+
+      expect(yield* NpmTest.calls).toEqual([])
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// And an npm-spec plugin declared in the config is NOT a reason to install
+// into the config directory (npm plugins bring their own dependency tree).
+npmRecordingIt.effect(
+  "does not install the plugin SDK for an npm-spec plugin declared in the config",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(
+        path.join(configDir, "opencode.json"),
+        JSON.stringify({ plugin: ["some-npm-plugin"] }),
+      )
+
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
+          provideInstanceEffect(dir),
+        ),
+      )
+
+      expect(yield* NpmTest.calls).toEqual([])
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// Review round 2 (P1-1/P1-2): the gate must key on where the plugin FILE
+// lives, not on where the config file that declares it lives — the SDK is
+// resolved from the plugin file's own directory upward. Four sources were
+// silently skipped by the dirname(source) === dir predicate.
+const gateLoad = (dir: string) =>
+  Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(provideInstanceEffect(dir))
+
+npmRecordingIt.effect(
+  "installs the plugin SDK for a path plugin declared in the GLOBAL config",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      // The global config files are merged under their DIRECTORY as source
+      // (`merge(Global.Path.config, global)`), so dirname(source) never
+      // equals the config dir — the old predicate could not match this.
+      const global = yield* tmpdirScoped()
+      yield* FSUtil.use.writeWithDirs(path.join(global, "my-plugin.ts"), "export default {}\n")
+      yield* FSUtil.use.writeWithDirs(
+        path.join(global, "opencode.json"),
+        JSON.stringify({ plugin: ["./my-plugin.ts"] }),
+      )
+      const dir = yield* tmpdirScoped()
+      yield* withGlobalConfigDir(
+        global,
+        gateLoad(dir),
+      )
+      const calls = yield* NpmTest.calls
+      expect(calls.some((call) => call.dir === global)).toBe(true)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+npmRecordingIt.effect(
+  "installs the plugin SDK into .opencode for a path plugin declared by the PROJECT ROOT config",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      // <root>/opencode.json declares ./.opencode/x.ts: the declaring file's
+      // dirname is <root>, which is not a config directory at all; the plugin
+      // file lives under <root>/.opencode, which is where the SDK must go.
+      const root = yield* tmpdirScoped()
+      const project = path.join(root, "project")
+      const dot = path.join(project, ".opencode")
+      yield* FSUtil.use.ensureDir(dot)
+      yield* FSUtil.use.writeWithDirs(path.join(dot, "x.ts"), "export default {}\n")
+      yield* FSUtil.use.writeWithDirs(
+        path.join(project, "opencode.json"),
+        JSON.stringify({ plugin: ["./.opencode/x.ts"] }),
+      )
+      yield* withInstanceDir(project, gateLoad(project))
+      const calls = yield* NpmTest.calls
+      expect(calls.some((call) => call.dir === dot)).toBe(true)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+npmRecordingIt.effect(
+  "installs the plugin SDK for a path plugin declared only via OPENCODE_CONFIG_CONTENT",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      // CONFIG_CONTENT is merged AFTER the install loop and its source is a
+      // literal; a relative spec in it is not normalized (loader falls back to
+      // cwd). Use an absolute spec so the test does not depend on cwd.
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      const plugin = path.join(configDir, "from-content.ts")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(plugin, "export default {}\n")
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        withProcessEnv(
+          "OPENCODE_CONFIG_CONTENT",
+          JSON.stringify({ plugin: [plugin] }),
+          gateLoad(dir),
+        ),
+      )
+      const calls = yield* NpmTest.calls
+      expect(calls.some((call) => call.dir === configDir)).toBe(true)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+npmRecordingIt.effect(
+  "installs the plugin SDK when OPENCODE_CONFIG_DIR carries a trailing slash",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.writeWithDirs(path.join(configDir, "p.ts"), "export default {}\n")
+      yield* FSUtil.use.writeWithDirs(
+        path.join(configDir, "opencode.json"),
+        JSON.stringify({ plugin: ["./p.ts"] }),
+      )
+      yield* withProcessEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir + path.sep,
+        gateLoad(dir),
+      )
+      const calls = yield* NpmTest.calls
+      // Recorded dir is the raw env value (with the slash) — compare resolved.
+      expect(calls.some((call) => path.resolve(call.dir) === path.resolve(configDir))).toBe(true)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+npmRecordingIt.effect(
+  "does not install the plugin SDK into a directory outside the plugin file's tree",
+  () =>
+    Effect.gen(function* () {
+      yield* NpmTest.reset
+      // Config in A declares a plugin file that lives in B (neither under the
+      // other): the SDK belongs where the file is, not where it is declared.
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      const elsewhere = path.join(dir, "elsewhere")
+      yield* FSUtil.use.ensureDir(configDir)
+      yield* FSUtil.use.ensureDir(elsewhere)
+      yield* FSUtil.use.writeWithDirs(path.join(elsewhere, "p.ts"), "export default {}\n")
+      yield* FSUtil.use.writeWithDirs(
+        path.join(configDir, "opencode.json"),
+        JSON.stringify({ plugin: ["../elsewhere/p.ts"] }),
+      )
+      yield* withProcessEnv("OPENCODE_CONFIG_DIR", configDir, gateLoad(dir))
+      const calls = yield* NpmTest.calls
+      expect(calls.some((call) => path.resolve(call.dir) === path.resolve(configDir))).toBe(false)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+  30000,
+)
+
+// P1-3: a failing ConfigPlugin.load must not kill state loading. The old
+// handler wrapped Effect.promise in Effect.catch, which never sees a rejected
+// promise (a defect), so this exit was unreachable.
+npmRecordingIt.effect("survives a failing plugin directory scan", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const configDir = path.join(dir, "configdir")
+    yield* FSUtil.use.ensureDir(configDir)
+    const spy = spyOn(ConfigPlugin, "load").mockImplementation(() => Promise.reject(new Error("scan exploded")))
+    try {
+      yield* withProcessEnv("OPENCODE_CONFIG_DIR", configDir, gateLoad(dir))
+    } finally {
+      spy.mockRestore()
+    }
   }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
 )
 

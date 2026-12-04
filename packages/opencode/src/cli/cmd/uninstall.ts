@@ -7,7 +7,6 @@ import fs from "fs/promises"
 import path from "path"
 import os from "os"
 import { Filesystem } from "@/util/filesystem"
-import { Process } from "@/util/process"
 
 interface UninstallArgs {
   keepConfig: boolean
@@ -24,7 +23,7 @@ interface RemovalTargets {
 
 export const UninstallCommand = {
   command: "uninstall",
-  describe: "uninstall opencode and remove all related files",
+  describe: "uninstall fcode and remove all related files",
   builder: (yargs: Argv) =>
     yargs
       .option("keep-config", {
@@ -55,7 +54,7 @@ export const UninstallCommand = {
     UI.empty()
     UI.println(UI.logo("  "))
     UI.empty()
-    prompts.intro("Uninstall OpenCode")
+    prompts.intro("Uninstall fcode")
 
     const method = await Installation.method()
     prompts.log.info(`Installation method: ${method}`)
@@ -126,19 +125,6 @@ async function showRemovalSummary(targets: RemovalTargets, method: Installation.
   if (targets.shellConfig) {
     prompts.log.info(`  ✓ Shell PATH in ${shortenPath(targets.shellConfig)}`)
   }
-
-  if (method !== "curl" && method !== "unknown") {
-    const cmds: Record<string, string> = {
-      npm: "npm uninstall -g opencode-ai",
-      pnpm: "pnpm uninstall -g opencode-ai",
-      bun: "bun remove -g opencode-ai",
-      yarn: "yarn global remove opencode-ai",
-      brew: "brew uninstall opencode",
-      choco: "choco uninstall opencode",
-      scoop: "scoop uninstall opencode",
-    }
-    prompts.log.info(`  ✓ Package: ${cmds[method] || method}`)
-  }
 }
 
 async function executeUninstall(method: Installation.Method, targets: RemovalTargets) {
@@ -178,44 +164,13 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
     }
   }
 
-  if (method !== "curl" && method !== "unknown") {
-    const cmds: Record<string, string[]> = {
-      npm: ["npm", "uninstall", "-g", "opencode-ai"],
-      pnpm: ["pnpm", "uninstall", "-g", "opencode-ai"],
-      bun: ["bun", "remove", "-g", "opencode-ai"],
-      yarn: ["yarn", "global", "remove", "opencode-ai"],
-      brew: ["brew", "uninstall", "opencode"],
-      choco: ["choco", "uninstall", "opencode"],
-      scoop: ["scoop", "uninstall", "opencode"],
-    }
-
-    const cmd = cmds[method]
-    if (cmd) {
-      spinner.start(`Running ${cmd.join(" ")}...`)
-      const result = await Process.run(method === "choco" ? ["choco", "uninstall", "opencode", "-y", "-r"] : cmd, {
-        nothrow: true,
-      })
-      if (result.code !== 0) {
-        spinner.stop(`Package manager uninstall failed: exit code ${result.code}`, 1)
-        const text = `${result.stdout.toString("utf8")}\n${result.stderr.toString("utf8")}`
-        if (method === "choco" && text.includes("not running from an elevated command shell")) {
-          prompts.log.warn(`You may need to run '${cmd.join(" ")}' from an elevated command shell`)
-        } else {
-          prompts.log.warn(`You may need to run manually: ${cmd.join(" ")}`)
-        }
-      } else {
-        spinner.stop("Package removed")
-      }
-    }
-  }
-
   if (method === "curl" && targets.binary) {
     UI.empty()
     prompts.log.message("To finish removing the binary, run:")
     prompts.log.info(`  rm "${targets.binary}"`)
 
     const binDir = path.dirname(targets.binary)
-    if (binDir.includes(".opencode")) {
+    if (binDir.includes(".fcode")) {
       prompts.log.info(`  rmdir "${binDir}" 2>/dev/null`)
     }
   }
@@ -229,12 +184,24 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
   }
 
   UI.empty()
-  prompts.log.success("Thank you for using OpenCode!")
+  prompts.log.success("Thank you for using fcode!")
 }
 
-async function getShellConfigFile(): Promise<string | null> {
+// A profile "belongs to fcode" when it carries fcode's marker line or a PATH
+// entry into fcode's own bin directory. Line-level: `# fcode-custom` is not
+// our marker (review round 2, P1-11).
+const MARKER = "# fcode"
+const ownsProfile = (content: string) =>
+  content.split("\n").some((line) => {
+    const trimmed = line.trim()
+    return trimmed === MARKER || (trimmed.startsWith("export PATH=") && trimmed.includes("/.fcode/bin")) || trimmed.includes("/.fcode/bin:")
+  })
+
+export async function getShellConfigFile(): Promise<string | null> {
   const shell = path.basename(process.env.SHELL || "bash")
-  const home = os.homedir()
+  // Global.Path.home honours OPENCODE_TEST_HOME, so tests can isolate the
+  // real profile lookup (os.homedir() ignored it — review round 2, P1-12iii).
+  const home = Global.Path.home
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, ".config")
 
   const configFiles: Record<string, string[]> = {
@@ -265,8 +232,9 @@ async function getShellConfigFile(): Promise<string | null> {
       .catch(() => false)
     if (!exists) continue
 
-    const content = await Filesystem.readText(file).catch(() => "")
-    if (content.includes("# opencode") || content.includes(".opencode/bin")) {
+    // Only fcode's own markers: the official opencode keeps its own install
+    // directory and PATH lines, and removing those is not fcode's to do.
+    if (ownsProfile(await Filesystem.readText(file).catch(() => ""))) {
       return file
     }
   }
@@ -274,34 +242,37 @@ async function getShellConfigFile(): Promise<string | null> {
   return null
 }
 
-async function cleanShellConfig(file: string) {
+// Removes what fm-install.py wrote: a two-line block — the marker, then the
+// PATH command it added (`export PATH=<dir>:$PATH`, or `fish_add_path …`).
+// The command is removed because it follows the marker, whatever directory
+// it names: `fm-install.py --install-dir ~/.local/bin` writes that path under
+// `# fcode`, and a `.fcode/bin`-only match used to delete the marker and
+// orphan the line. Standalone PATH lines into fcode's own bin directory are
+// removed too; `.fcode-tools/bin` and the official opencode's lines are not
+// fcode's (review round 2, P1-11).
+const isPathCommand = (trimmed: string) => trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")
+
+export async function cleanShellConfig(file: string) {
   const content = await Filesystem.readText(file)
   const lines = content.split("\n")
 
   const filtered: string[] = []
-  let skip = false
+  let afterMarker = false
 
   for (const line of lines) {
     const trimmed = line.trim()
 
-    if (trimmed === "# opencode") {
-      skip = true
+    if (trimmed === MARKER) {
+      afterMarker = true
       continue
     }
 
-    if (skip) {
-      skip = false
-      if (trimmed.includes(".opencode/bin") || trimmed.includes("fish_add_path")) {
-        continue
-      }
+    if (afterMarker) {
+      afterMarker = false
+      if (isPathCommand(trimmed)) continue
     }
 
-    if (
-      (trimmed.startsWith("export PATH=") && trimmed.includes(".opencode/bin")) ||
-      (trimmed.startsWith("fish_add_path") && trimmed.includes(".opencode"))
-    ) {
-      continue
-    }
+    if (isPathCommand(trimmed) && trimmed.includes("/.fcode/bin")) continue
 
     filtered.push(line)
   }

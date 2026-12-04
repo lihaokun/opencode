@@ -11,7 +11,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { Auth } from "../auth"
 import { Env } from "../env"
 import { applyEdits, modify } from "jsonc-parser"
-import { InstallationLocal, InstallationVersion } from "@opencode-ai/core/installation/version"
+import { InstallationLocal, PluginSdkVersion } from "@opencode-ai/core/installation/version"
 import { existsSync } from "fs"
 import { Account } from "@/account/account"
 import { isRecord } from "@/util/record"
@@ -326,6 +326,19 @@ const layer = Layer.effect(
       }
     })
 
+    // The @opencode-ai/plugin SDK is installed into a config directory when —
+    // and only when — a plugin FILE that will be loaded lives inside it: the
+    // plugin's `import "@opencode-ai/plugin"` resolves from the plugin file's
+    // own directory upward, so "file inside dir" is exactly "SDK resolvable
+    // from dir" (issue #67; review round 2, P1-1/P1-2). The plugin_origins
+    // passed here already include the files auto-discovered under
+    // `.opencode/plugin(s)` (merged just above the gate) and every config
+    // source merged so far — global config, project config, OPENCODE_CONFIG,
+    // OPENCODE_CONFIG_CONTENT — regardless of where the declaring file lives.
+    const needsPluginSdk = Effect.fn("Config.needsPluginSdk")(function* (dir: string, plugins: Info["plugin_origins"]) {
+      return ConfigPlugin.pluginFileUnder(dir, plugins ?? [])
+    })
+
     const loadInstanceState = Effect.fn("Config.loadInstanceState")(
       function* (ctx: InstanceContext) {
         const auth = yield* authSvc.all().pipe(Effect.orDie)
@@ -434,6 +447,23 @@ const layer = Layer.effect(
           yield* Effect.logDebug("loading config from OPENCODE_CONFIG_DIR", { path: Flag.OPENCODE_CONFIG_DIR })
         }
 
+        // OPENCODE_CONFIG_CONTENT is merged last (below), but the SDK gate inside
+        // the loop needs its plugin origins now. They are kept in a local list
+        // and only shown to the gate — NOT merged into plugin_origins here,
+        // which would make a content-declared plugin win the first-occurrence
+        // dedupe against a file-declared one with the same identity and flip
+        // its recorded scope.
+        const contentOrigins: ConfigPlugin.Origin[] = []
+        if (process.env.OPENCODE_CONFIG_CONTENT) {
+          const next = yield* loadConfig(process.env.OPENCODE_CONFIG_CONTENT, {
+            dir: ctx.directory,
+            source: "OPENCODE_CONFIG_CONTENT",
+          })
+          for (const spec of next.plugin ?? []) {
+            contentOrigins.push({ spec, source: "OPENCODE_CONFIG_CONTENT", scope: "local" })
+          }
+        }
+
         const deps: Fiber.Fiber<void>[] = []
 
         for (const dir of directories) {
@@ -450,43 +480,50 @@ const layer = Layer.effect(
 
           yield* ensureGitignore(dir).pipe(Effect.orDie)
 
-          const dep = yield* npmSvc
-            .install(dir, {
-              add: [
-                {
-                  name: "@opencode-ai/plugin",
-                  version: InstallationLocal ? undefined : InstallationVersion,
-                },
-              ],
-            })
-            .pipe(
-              Effect.exit,
-              Effect.tap((exit) =>
-                Exit.isFailure(exit)
-                  ? Effect.logWarning("background dependency install failed", { dir, error: String(exit.cause) })
-                  : Effect.void,
-              ),
-              Effect.asVoid,
-              Effect.forkDetach,
-            )
-          deps.push(dep)
+          // Auto-discovered plugins under `.opencode/plugin(s)` are local files
+          // inside this directory by construction — merge them BEFORE the gate
+          // so one scan serves both the gate and the loader.
+          const list = yield* Effect.tryPromise(() => ConfigPlugin.load(dir)).pipe(
+            Effect.catch(() => Effect.succeed([] as string[])),
+          )
+          yield* mergePluginOrigins(dir, list)
+
+          // Install the SDK only when a plugin file that will be loaded lives
+          // inside this directory (issue #67). Everything below still loads.
+          if (yield* needsPluginSdk(dir, [...contentOrigins, ...(result.plugin_origins ?? [])])) {
+            const dep = yield* npmSvc
+              .install(dir, {
+                add: [
+                  {
+                    name: "@opencode-ai/plugin",
+                    version: InstallationLocal ? undefined : PluginSdkVersion,
+                  },
+                ],
+              })
+              .pipe(
+                Effect.exit,
+                Effect.tap((exit) =>
+                  Exit.isFailure(exit)
+                    ? Effect.logWarning("background dependency install failed", { dir, error: String(exit.cause) })
+                    : Effect.void,
+                ),
+                Effect.asVoid,
+                Effect.forkDetach,
+              )
+            deps.push(dep)
+          }
 
           result.command = mergeDeep(result.command ?? {}, yield* Effect.promise(() => ConfigCommand.load(dir)))
           result.agent = mergeDeep(result.agent ?? {}, yield* Effect.promise(() => ConfigAgent.load(dir)))
           result.agent = mergeDeep(result.agent ?? {}, yield* Effect.promise(() => ConfigAgent.loadMode(dir)))
-          // Auto-discovered plugins under `.opencode/plugin(s)` are already local files, so ConfigPlugin.load
-          // returns normalized Specs and we only need to attach origin metadata here.
-          const list = yield* Effect.promise(() => ConfigPlugin.load(dir))
-          yield* mergePluginOrigins(dir, list)
         }
 
         if (process.env.OPENCODE_CONFIG_CONTENT) {
-          const source = "OPENCODE_CONFIG_CONTENT"
           const next = yield* loadConfig(process.env.OPENCODE_CONFIG_CONTENT, {
             dir: ctx.directory,
-            source,
+            source: "OPENCODE_CONFIG_CONTENT",
           })
-          yield* merge(source, next, "local")
+          yield* merge("OPENCODE_CONFIG_CONTENT", next, "local")
           yield* Effect.logDebug("loaded custom config from OPENCODE_CONFIG_CONTENT")
         }
 
