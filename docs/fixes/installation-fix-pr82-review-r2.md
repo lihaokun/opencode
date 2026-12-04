@@ -1,6 +1,6 @@
 # 修正方案 — PR #82 第二轮评审发现（升级链路 / plugin 门禁 / CLI 入口）
 
-- 日期：2026-12-03（2026-12-04 修订：D-7/D-8/D-10 由「不采纳」改为采纳，D-10 改为删除；见 §2.4 表与文末汇总）
+- 日期：2026-12-03；2026-12-04 修订：D-7/D-8/D-10 由「不采纳」改为采纳（D-10 改为删除），D-1～D-10 全部拍板（见文末表）
 - 对应 PR：[#82](https://github.com/lihaokun/opencode/pull/82)，评审 head `6cf6b8e440`
 - 评审：lihaokun 2026-12-03 `CHANGES_REQUESTED`（P1 ×12、P2 ×4 组）；第一轮（2026-11-28）的修复记录见 `docs/devlog/2026-12-01-pr82-review-round.md`
 - 基线：`6cf6b8e440`（本地分支 `fixes/issues-65-68-analysis`）
@@ -226,7 +226,7 @@ yield* Effect.scoped(Effect.gen(function* () { yield* Flock.effect(lockKey); …
 
 ## 第四部分：修复方案
 
-> 决策项用 **[D-n]** 标出；实施前需用户拍板。
+> 决策项用 **[D-n]** 标出；**2026-12-04 用户已逐条拍板**（结论与被否决备选见文末「决策项」表）。各节的「推荐 / 备选」保留为论证记录。
 
 ### 4.1 门禁（P1-1/2/3、P2-2a/b）
 
@@ -433,17 +433,19 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 
 ---
 
-## 决策项汇总（需用户拍板）
+## 决策项（2026-12-04 用户已拍板）
 
-| 项 | 推荐 | 备选 |
+逐条分析（场景、根因、备选代价）见会话记录；本文档记录结论与被否决的备选，备选只在引入条件触发时重启。
+
+| 项 | 结论 | 被否决的备选（及否决理由） |
 |---|---|---|
-| D-1 门禁谓词 | 按插件文件 ∈ dir 子树 | b 最小修补 / c 删门禁 |
-| D-2 scriptName | 改 `fcode`（help 快照全量重生成） | 保持，放弃补全 |
-| D-3 并发 | mkdtemp + Flock | 仅 mkdtemp |
-| D-4 park 回滚 | 失败回滚 + 启动自愈 | 仅启动自愈 |
-| D-5 env seam | 整体删除 | `InstallationLocal` 门控 |
-| D-6 `method()` 的 `.local/bin` | 保持上游语义 | 收窄到 `.fcode/bin` |
-| D-7 流式 sha256（P2-3） | **采纳**（2026-12-04 修订）：实测资产 76 MB；随 P1-7 重写一并做，删二次整包读取 | 不采纳（40MB 可接受） |
-| D-8 `package.json` 进 `~/.local/bin`（P2-3） | **采纳，更彻底**（2026-12-04 修订）：升级不搬 `package.json`（无运行时消费者、面向已删 npm 渠道、安装器不搬） | 按 binDir 路径决定搬不搬 |
-| D-9 `latestBeta` 翻页（P2-3） | **不采纳**（9 releases；引入条件：≥80 时加翻页。draft 过滤与超时已单独采纳） | 采纳 |
-| D-10 `info()` orDie（P2-3） | **删除 `info()`/`Info`**（2026-12-04 修订：核出全仓无消费者，上游遗留死接口） | 改接口去 orDie |
+| D-1 门禁谓词 | **a. 按插件文件 ∈ dir 子树**（几何判据，与 ESM 解析一致；一次 `load`；CONFIG_CONTENT origins 循环前预读；TUI 不扫 `plugin(s)`） | b 最小修补：修不了「项目根声明 ./.opencode/x.ts」与 CONFIG 单文件，且保留错误语义根；c 删门禁：放弃 #67 已验收收益 |
+| D-2 scriptName | **改 `fcode`**（`index.ts:38/48`、`temporary.ts`、三处 describe；help 快照全量重生成；新增 `completion.test`） | 保持 `opencode`：等于放弃补全且 help 永远显示旧名，与 #66 矛盾 |
+| D-3 并发 | **mkdtemp + Flock**（key `upgrade:<binDir>`，`timeoutMs: 60s`）；旧命名 `.staging-<ver>` 残留**不顺手清理**（不是本次创建的，不知谁在用） | 仅 mkdtemp：消除半写入 rename，但多窗口自动升级仍做两遍完整替换、Windows `.old` 交错 |
+| D-4 park 回滚 | **(1) 失败后 `rename(.old → live)` 回滚 + (2) 启动时 live 缺失先恢复 `.old` 再 park**；`rm(.old)` 仅在 live 存在时执行；POSIX rg/package.json 窗口保持不回滚 | 仅 (2)：重跑能修，但失败后到重跑前 `fcode.exe` 不存在，用户再敲一次 fcode 会以为程序坏了 |
+| D-5 env seam | **整体删除** `FCODE_GITHUB_API/DOWNLOAD`（零消费者；PR 描述的 E2E 说法不实）；真实二进制 E2E 的引入条件 = 构建期 define | `InstallationLocal` 门控：本地构建（`bun run src/index.ts`、源码构建用户）仍在攻击面 |
+| D-6 `method()` 的 `.local/bin` | **a. 保持上游语义不动**；P1-11 靠 `cleanShellConfig` 块语义修、D-8 不搬 `package.json` 后共享目录污染消失；`--install-dir` 文档补一句 | b 收窄：把文档化的 `--install-dir ~/.local/bin` 打成 `unknown`（upgrade/uninstall/自动升级全部失效，文案错误）；c 收窄+安装器标记：成本最高，解决上游 20 个月未觉得需要的问题 |
+| D-7 流式 sha256 | **采纳**：实测资产 76 MB；随 P1-7 重写一并做，删二次整包读取 | 不采纳：原依据的 40MB 数字错误 |
+| D-8 `package.json` | **采纳，更彻底**：升级不搬 `package.json`（无运行时消费者、面向已删 npm 渠道、安装器不搬） | 按 binDir 路径决定搬不搬：多一个分支换一个无意义的不一致 |
+| D-9 `latestBeta` 翻页 | **不采纳**（9 releases；引入条件 ≥80 时加翻页；draft 过滤与超时已采纳） | 采纳：100 个 release 前零收益 |
+| D-10 `info()` | **删除 `info()`/`Info`**（全仓无消费者，上游遗留死接口） | 改接口去 orDie：给死代码做设计 |
