@@ -433,7 +433,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 已改（#67 I-gate 定义随第 1 批 `87d2595202`；#65 并发/Windows 回滚不变量补入，随第 3 批提交） |
 | `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 已改（两处改为「本地规则文件 `CLAUDE.md`（经 `.git/info/exclude` 排除、不入库）；仓库内规则文件是 `AGENTS.md`」） |
 | `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 已改（`967bf157c1`） |
-| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 待改（第 4 批已推；PATCH 在 reviewer 回复发出前执行） |
+| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 待改（PR 描述 PATCH 与 reviewer 回复都在用户审过草稿后发出；草稿见会话） |
 | 本地 `CLAUDE.md`（不入库） | 填占位节；新增教训（见实施后） | 教训已回写 7 条（gh 默认 repo/日志端点、fork `pull_request_target` startup_failure 归因、TestClock `.live`/Flock 挂起/Die、字符串来源、门禁谓词与 first-wins 去重、PRNG 高位/lint 逐规则/宿主 path、Effect v4 API 形状）；占位节（项目名/结构/命令/风格）用户未裁决，**未填** |
 
 ---
