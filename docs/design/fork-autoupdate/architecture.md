@@ -23,13 +23,14 @@ TUI 启动（cli/upgrade.ts，后台 fork）
       否 → 发 UpdateAvailable，返回
       是 → upgrade(method, latest)：
         1. 资产名 fmcode-<os>-<arch>.<ext>（ext：win=zip，其余=tar.gz）
-        2. 下载 release 资产 + sha256sums.txt（同 release）
-        3. sha256 校验资产 → 不符则中止（原二进制不动）
-        4. 解压到 <binDir>/.staging-<ver>/
-        5. staging 内全部文件 rename 到 <binDir>/（资产内容实测为 bin/fmcode + bin/rg + package.json——整体替换，不做白名单挑选；顺序先 fmcode 后其余）；Windows：运行中 exe 先 rename 为 .old
+        2. 下载 release 资产（流上增量算 sha256）+ sha256sums.txt（同 release）
+        3. sha256 校验 → 不符则中止（原二进制不动）
+        3b. 临界区加锁 Flock("upgrade:<binDir>")（等待上限 60s）；staging = mkdtemp(<binDir>/.staging-)   ← 2026-12-04 修订 P1-6
+        4. 解压到该 staging 目录
+        5. staging/bin 内全部文件 rename 到 <binDir>/（资产内容实测为 bin/fmcode + bin/rg——整体替换，不做白名单挑选；package.json 不搬，D-8）；Windows：运行中 exe 先 rename 为 .old；新 exe 放入失败 → 一回滚 .old（D-4）
         6. 清理 staging（Effect.ensuring 兜底所有退出）；发 Updated 事件
         Windows 的 .old 由下一次升级开头清理（运行中的 exe 删不掉）
-        任何一步失败 → 清理 staging，保留原二进制，静默（与现状 catch(() => {}) 一致）
+        任何一步失败 → 清理 staging，保留原二进制（Windows 主二进制由回滚保证；POSIX rg 窗口如实保留），静默（与现状 catch(() => {}) 一致）
 ```
 
 ## 3. 核心数据结构
@@ -114,8 +115,8 @@ upgrade(method, target) -> Effect<void, UpgradeFailedError>：
 2. **beta 渠道取比较器最大而非列表第一条**：GitHub 按 created_at 排序，rebuild/re-tag 会让时间序与语义序背离。
 3. **stable 渠道用 `/releases/latest`**：GitHub 端点语义天然排除 pre-release/draft，零过滤代码。
 4. **不做 TTL 缓存**（用户裁决）：单机用户远碰不到 60/hr/IP 匿名限额，TUI 每启动一次检查一次即可；省掉 state 文件与失效逻辑。若未来限额成为问题，引入条件 = 用户量级 × 检查频率逼近限额，再补缓存。
-5. **staging + 整体 rename**：资产解压出多个文件（fmcode、rg、package.json），非原子批量——先全部就位于 `<binDir>/.staging-<ver>/` 再逐个 rename，失败窗口收敛到单次 rename 之间；顺序先 fmcode 后其余。**不做文件白名单**：资产里有什么就替换什么（新增捆绑文件随升级自动到位），避免"白名单漏新文件"这类漂移。
-6. **Windows 先改名再放新**：运行中 exe 不可覆盖 → rename 为 `fmcode.exe.old` 后放入新文件，**下次升级**开始时清理 `.old`（不是"下次启动"——没有启动清扫代码；也不是本次末尾——运行中的进程映像就是它，删不掉）；`.old` 清理失败不阻断。
+5. **staging + 整体 rename**：资产解压出多个文件（fmcode、rg），非原子批量——先全部就位于 `<binDir>/.staging-XXXXXX/`（mkdtemp）再逐个 rename，失败窗口收敛到单次 rename 之间；顺序先 fmcode 后其余。整个临界区持有 `Flock("upgrade:<binDir>")`（2026-12-04 修订 P1-6：多进程并发升级曾共用固定目录名）。**不做文件白名单**：资产里有什么就替换什么（新增捆绑文件随升级自动到位），避免"白名单漏新文件"这类漂移。
+6. **Windows 先改名再放新，失败一回滚**：运行中 exe 不可覆盖 → rename 为 `fmcode.exe.old` 后放入新文件；放入失败 → 改名回去（2026-12-04 修订 D-4：原决策「不为替换窗口做回滚」只论证了 POSIX 的可自愈窗口，Windows 上「主二进制消失 + 重跑删掉唯一备份」不可自愈）。**下次升级**开始时：若 live 存在则清理 `.old`（持有者已退出；失败不阻断）；若 live 不存在而 `.old` 存在则先恢复（启动自愈）。
 7. **sha256 校验失败/下载失败 → 原二进制不动**：替换流程的任何前置失败都不触碰现役文件（fail-safe 优先于可用性）。
 8. **自动禁降级、手动允许降级**（用户裁决）：自动路径只在 compareVersion(latest, current) == 1 时行动（I_1）；手动 `upgrade <target>` 是显式指令，允许任意可解析版本含降级与跨渠道——不代用户做主。两入口在细化分叉。
 
@@ -127,7 +128,7 @@ upgrade(method, target) -> Effect<void, UpgradeFailedError>：
 - **G2 绝不降级** → §4.1 比较器（自动路径严格大于才行动）+ §2 流程顺序
 - **G3 基线 major/minor 变化只提示** → §4.3 沿用 getReleaseType
 - **G4 升级过程任何失败保留原二进制** → §4.2 校验先行 + staging + rename 原子性
-- **G5 替换后捆绑文件（fmcode/rg/package.json）版本一致** → 同 release 资产整体替换（staging 同源解压、无白名单）
+- **G5 替换后捆绑文件（fmcode/rg）版本一致** → 同 release 资产整体替换（staging 同源解压、无白名单；package.json 自 2026-12-04 起不搬入）
 - **G6 匿名限额不被耗尽** → 每次启动至多 1-2 个请求（stable 1 个；beta 1 个列表），远低于 60/hr/IP；无缓存（用户裁决）
 
 ### 关键假设
@@ -141,8 +142,8 @@ upgrade(method, target) -> Effect<void, UpgradeFailedError>：
 ### 模块级 invariant
 
 - I_1: 自动升级路径只在 compareVersion(latest, current) == 1 时执行替换——维护方：cli/upgrade.ts 单点；preservation：upgrade() 本身不比较（手动语义），自动调用方负责守卫
-- I_2: 替换序列中现役二进制要么是旧版要么是新版，不存在中间损坏态——维护方：staging + rename；preservation：rename 同目录原子（POSIX）/ 先改名后放新（Windows）
-- I_3: sha256 不符 ⇒ 替换零步执行——维护方：校验先于解压/移动的流程顺序
+- I_2: 替换序列中现役二进制要么是旧版要么是新版，不存在中间损坏态——维护方：staging + rename + Flock 串行化；preservation：rename 同目录原子（POSIX）/ 先改名后放新、失败一回滚（Windows）
+- I_3: sha256 不符 ⇒ 替换零步执行——维护方：校验先于解压/移动的流程顺序（摘要在下载流上增量计算，输入即落盘字节——§5.4 每次写被 await）
 - I_4: 渠道永不交叉——维护方：渠道由当前版本唯一决定，无配置覆盖
 - I_5: 自动路径绝不降级——维护方：cli/upgrade.ts 调用方守卫（I_1 同源）；手动路径不受此限（决策 8）
 
