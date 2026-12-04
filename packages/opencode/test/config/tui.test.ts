@@ -905,6 +905,10 @@ const tuiGateLayer = () =>
     Layer.provide(Layer.succeed(CurrentWorkingDirectory, process.cwd())),
   )
 
+// Round 2 (D-1): the plugin file lives INSIDE the config dir — that is what
+// makes the SDK resolvable from it. (The first version put the file in the
+// parent dir and declared `../my-plugin.ts`, which only passed under the old
+// declaring-file predicate.)
 const tuiGate = (declared: string) =>
   Effect.gen(function* () {
     yield* NpmTest.reset
@@ -913,7 +917,7 @@ const tuiGate = (declared: string) =>
     const configDir = path.join(dir, ".opencode")
     yield* fs.ensureDir(configDir)
     yield* fs.writeJson(path.join(configDir, "tui.json"), { plugin: [declared] })
-    yield* Effect.promise(() => Bun.write(path.join(dir, "my-plugin.ts"), "export default {}\n"))
+    yield* Effect.promise(() => Bun.write(path.join(configDir, "my-plugin.ts"), "export default {}\n"))
 
     const dirs = yield* withCleanState(
       withEnv(
@@ -933,7 +937,7 @@ const tuiGate = (declared: string) =>
 
 it.effect("tui: installs the plugin SDK for a config-declared path plugin", () =>
   Effect.gen(function* () {
-    expect(yield* tuiGate("../my-plugin.ts")).toBe(true)
+    expect(yield* tuiGate("./my-plugin.ts")).toBe(true)
   }),
 )
 
@@ -941,4 +945,62 @@ it.effect("tui: does not install the plugin SDK for an npm-spec plugin only", ()
   Effect.gen(function* () {
     expect(yield* tuiGate("some-npm-plugin")).toBe(false)
   }),
+)
+
+// Review round 2 (P2-2b): the TUI never auto-discovers `.opencode/plugin(s)`
+// files — only tui.json-declared plugins load — so a server plugin file alone
+// must not trigger the TUI's SDK install. The tui.json here declares an npm
+// plugin (so `dirs` is non-empty and the gate loop runs).
+it.effect("tui: does not install the plugin SDK for an auto-discovered server plugin file", () =>
+  Effect.gen(function* () {
+    yield* NpmTest.reset
+    const fs = yield* FSUtil.Service
+    const dir = yield* tmpdirScoped()
+    const configDir = path.join(dir, ".opencode")
+    yield* fs.ensureDir(path.join(configDir, "plugin"))
+    yield* fs.writeJson(path.join(configDir, "tui.json"), { plugin: ["some-npm-plugin"] })
+    yield* fs.writeWithDirs(path.join(configDir, "plugin", "server-only.ts"), "export default {}\n")
+
+    const dirs = yield* withCleanState(
+      withEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
+          Effect.andThen(NpmTest.calls),
+          Effect.map((calls) => calls.map((call) => call.dir)),
+          Effect.provide(tuiGateLayer()),
+        ),
+      ),
+    )
+    expect(dirs.includes(configDir)).toBe(false)
+  }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+)
+
+it.effect("tui: does not install the plugin SDK for a declared path plugin outside the config dir", () =>
+  Effect.gen(function* () {
+    // Same fixture shape as the positive case, but the plugin file sits in a
+    // sibling tree the config dir does not contain.
+    yield* NpmTest.reset
+    const fs = yield* FSUtil.Service
+    const dir = yield* tmpdirScoped()
+    const configDir = path.join(dir, ".opencode")
+    const elsewhere = path.join(dir, "elsewhere")
+    yield* fs.ensureDir(configDir)
+    yield* fs.ensureDir(elsewhere)
+    yield* fs.writeJson(path.join(configDir, "tui.json"), { plugin: ["../elsewhere/p.ts"] })
+    yield* fs.writeWithDirs(path.join(elsewhere, "p.ts"), "export default {}\n")
+
+    const dirs = yield* withCleanState(
+      withEnv(
+        "OPENCODE_CONFIG_DIR",
+        configDir,
+        TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
+          Effect.andThen(NpmTest.calls),
+          Effect.map((calls) => calls.map((call) => call.dir)),
+          Effect.provide(tuiGateLayer()),
+        ),
+      ),
+    )
+    expect(dirs.includes(configDir)).toBe(false)
+  }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
 )

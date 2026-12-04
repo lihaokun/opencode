@@ -367,13 +367,14 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 
 | 类型 | 用例 | 状态 |
 |---|---|---|
-| 回归 | T-1a `config.test`：全局配置目录（`Global.Path.config` 指向 tmp）声明 `./p.ts` → 装；npm-spec 不装 | 待加 |
-| 回归 | T-1b `config.test`：项目根 `opencode.json` 声明 `./.opencode/p.ts`，cwd 在项目内 → 装到 `.opencode` | 待加 |
-| 回归 | T-1c `config.test`：`OPENCODE_CONFIG_CONTENT` 声明 `<tmp>/.opencode/p.ts`（绝对）→ 装 | 待加 |
-| 回归 | T-1d `config.test`：`OPENCODE_CONFIG_DIR` 带尾斜杠 + `opencode.json` 声明 `./p.ts` → 装 | 待加 |
-| 回归 | T-1e `config.test`：`ConfigPlugin.load` 拒绝（mock 抛）→ state 仍加载、不装 | 待加（P1-3） |
-| 回归 | T-1f `tui.test`：`.opencode/plugin/x.ts` 存在但 `tui.json` 只声明 npm 插件 → 不装（P2-2b） | 待加 |
-| 新增 | T-1g `tui.test`：`tui.json` 声明 `../p.tsx`（dir 外）→ 不装（原有语义保持） | 待加 |
+| 回归 | T-1a `config.test`：全局配置目录（`Global.Path.config` 指向 tmp）声明 `./p.ts` → 装；npm-spec 不装 | 已加: `installs the plugin SDK for a path plugin declared in the GLOBAL config`（RED 已验证；npm 负例沿用原有用例） |
+| 回归 | T-1b `config.test`：项目根 `opencode.json` 声明 `./.opencode/p.ts`，cwd 在项目内 → 装到 `.opencode` | 已加: `…declared by the PROJECT ROOT config`（RED 已验证） |
+| 回归 | T-1c `config.test`：`OPENCODE_CONFIG_CONTENT` 声明绝对路径插件 → 装 | 已加: `…declared only via OPENCODE_CONFIG_CONTENT`（RED 已验证） |
+| 回归 | T-1d `config.test`：`OPENCODE_CONFIG_DIR` 带尾斜杠 + `opencode.json` 声明 `./p.ts` → 装 | 已加: `…carries a trailing slash`（RED 已验证） |
+| 回归 | T-1e `config.test`：`ConfigPlugin.load` 拒绝（`spyOn` 抛）→ state 仍加载、不装 | 已加: `survives a failing plugin directory scan`（RED 已验证：原实现以 Die 逃出） |
+| 回归 | T-1f `tui.test`：`.opencode/plugin/x.ts` 存在但 `tui.json` 只声明 npm 插件 → 不装（P2-2b） | 已加: `tui: does not install … for an auto-discovered server plugin file`（守卫：tui.ts 的 `load` 扫描已删除，对旧谓词 falsify 仍绿，因为旧 TUI 门禁的扫描分支在 tui.ts 而非谓词里——这是代码删除守卫） |
+| 新增 | T-1g `tui.test`：`tui.json` 声明 `../elsewhere/p.ts`（dir 外）→ 不装 | 已加: `tui: does not install … for a declared path plugin outside the config dir`（对旧谓词 falsify 红） |
+| 修改 | T-1h `config.test` 原「declared path plugin 装进 configDir」用例：fixture 是 `../plugins/x.ts`（文件在 configDir **外**），编码的是旧谓词 → 改为负例 `does not install into a config dir whose declared path plugin lives outside it`；`tui.test` 原正例 fixture 同形（`../my-plugin.ts`）→ 文件移入 configDir、声明改 `./my-plugin.ts` | 已改（oracle 修订，见下文「oracle 修订说明」） |
 | 回归 | T-2 `help-snapshots`：无 `[default: "opencode.local"]`；`httpapi-mdns.test`：host 默认 `fcode.local`、flag 覆盖 | 待加 |
 | 回归 | T-3 `completion.test`（子进程）：脚本含 `complete … fcode`、`fcode --get-yargs-completions`，不含 `opencode` | 待加 |
 | 回归 | T-4 `installation.test`：并发——第二次 `upgrade` 在锁被持有时等待（持锁 fixture：预先 `Flock.acquire` 同 key），释放后成功；staging 目录名以 `.staging-` 开头且含随机后缀 | 待加 |
@@ -395,13 +396,15 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 新增 | T-19 `installation.test`：下载后不再二次读取资产——`Bun.file(downloaded).arrayBuffer` 未被调用（spy/`mock.module`），且摘要仍校验通过 | 待加（D-7） |
 | 新增 | T-20 `installation.test`：升级后 `binDir` 无 `package.json`（happy path 原断言 `JSON.parse(package.json)` 反转） | 待加（D-8） |
 
+**oracle 修订说明（T-1h，须 reviewer 知情）**：两个第一轮写的正例 fixture 都把插件文件放在 configDir **外**、靠声明路径引用，然后断言「装进 configDir」——这只在旧谓词（按声明文件位置）下成立，而旧谓词正是本轮要修的根因。按 D-1 的新语义，这两个 fixture 的正确期望是「不装」，所以一个改为负例（config）、一个把文件移入 configDir 保持正例（tui）。这是 oracle 随契约修订，不是为过测试改用例（workflow §5.4 / 「分阶段实施门禁与 fixture 冲突」条）。
+
 ## 第七部分：代码更新清单
 
 | 文件 | 函数 / 位置 | 改动 | 状态 |
 |---|---|---|---|
-| `packages/opencode/src/config/config.ts` | `needsPluginSdk`、`loadInstanceState` 循环 | 谓词改 `pluginUnder`；`load(dir)` 挪到门禁前并 `tryPromise`；CONFIG_CONTENT origins 预读；注释更正 | 待改 |
-| `packages/opencode/src/config/tui.ts` | `:239-248` | `pluginUnder` 替换 load 扫描 | 待改 |
-| `packages/opencode/src/plugin/shared.ts` 或新 `config/plugin-target.ts` | `pluginFilePath` | 新 helper（config/tui 共用；放 `config/plugin.ts` 旁避免环） | 待改 |
+| `packages/opencode/src/config/config.ts` | `needsPluginSdk`、`loadInstanceState` 循环 | 谓词改 `ConfigPlugin.pluginFileUnder`；`load(dir)` 挪到门禁前并 `tryPromise`+`catch`；CONFIG_CONTENT origins 循环前预合并（原位置 merge 保留）；注释重写；删 `isPathPluginSpec` 导入 | 已改 |
+| `packages/opencode/src/config/tui.ts` | `:239-248` | `installDirs = dirs.filter(pluginFileUnder)`；删除 `load` 扫描与 `isPathPluginSpec` 导入 | 已改 |
+| `packages/opencode/src/config/plugin.ts` | `pluginFilePath`、`pluginFileUnder` | 新 helper，放在 `ConfigPlugin` 命名空间内（config/tui 共用；无新 src 值导入，不触环） | 已改 |
 | `packages/opencode/src/cli/network.ts`、`packages/core/src/v1/config/server.ts` | `--mdns-domain` | 去 default；describe | 待改 |
 | `packages/opencode/src/index.ts`、`src/temporary.ts`、`cli/cmd/{tui,serve,web}.ts` | `scriptName`/usage 判断/describe | `fcode` | 待改 |
 | `packages/opencode/src/installation/index.ts` | `upgrade`、`downloadToFile`、`getReleaseType`、`latestBeta`、常量、死导出 | Flock + mkdtemp；写盘三通道 + 流式摘要（返回 sha256）；park 回滚/自愈；ForkVersion 入参；draft 过滤 + 超时；删 seam；删 `info()/Info`、`isLocal/isPreview/userAgent`、`AppProcess` 依赖；删 `rootPkg` 搬运；sums 解析锚定；topDir 唯一性 | 待改 |

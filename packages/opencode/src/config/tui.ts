@@ -21,7 +21,6 @@ import { makeRuntime } from "@opencode-ai/core/effect/runtime"
 import { Filesystem } from "@/util/filesystem"
 import { ConfigVariable } from "@/config/variable"
 import { Npm } from "@opencode-ai/core/npm"
-import { isPathPluginSpec } from "@/plugin/shared"
 import { FormatError, FormatUnknownError } from "@/cli/error"
 import { TuiConfig } from "@opencode-ai/tui/config"
 
@@ -232,20 +231,12 @@ const layer = Layer.effect(
     const directory = yield* CurrentWorkingDirectory
     const npm = yield* Npm.Service
     const data = yield* loadState({ directory })
-    // Only `.opencode` dirs (or OPENCODE_CONFIG_DIR) with local plugin files —
-    // or with a path plugin declared by a config file in that directory —
-    // consume the @opencode-ai/plugin SDK; skip the install otherwise (#67).
-    // Same scan as the loader (ConfigPlugin.load) so the two never disagree.
-    const installDirs: string[] = []
-    for (const dir of data.dirs) {
-      const files = yield* Effect.promise(() => ConfigPlugin.load(dir)).pipe(
-        Effect.catch(() => Effect.succeed([] as string[])),
-      )
-      const declared = data.pluginOrigins.some(
-        (origin) => path.dirname(origin.source) === dir && isPathPluginSpec(ConfigPlugin.pluginSpecifier(origin.spec)),
-      )
-      if (files.length > 0 || declared) installDirs.push(dir)
-    }
+    // The TUI loads only the plugins its tui.json files declare (never the
+    // files auto-discovered under `.opencode/plugin(s)` — those are the
+    // server's), so the SDK goes to exactly the directories a declared plugin
+    // FILE lives in (#67; review round 2, P2-2b). Same predicate as the
+    // server-side gate, ConfigPlugin.pluginFileUnder.
+    const installDirs = data.dirs.filter((dir) => ConfigPlugin.pluginFileUnder(dir, data.pluginOrigins))
     const deps = yield* Effect.forEach(
       installDirs,
       (dir) =>

@@ -22,6 +22,7 @@
 - 方案 4（借用的目录不碰）依赖 #66 的"借用目录"概念，**这条跟 #66 一起落**。
 - 已知的次生风险：方案 1 落地后安装会**成功**，如果同一台机器还跑官方版，两边会在同一个 `package.json` 里来回钉版本。在 #66 落地前这个窗口期存在，但只是启动时多一次 npm install 的抖动，不破坏东西。
 - **CI 护栏（2026-12-01 评审修订，D1）**：原计划的 `script/check-plugin-drift.ts`（编译仓库 `packages/plugin` 与 npm 同版本内容比对，fail-closed）已移除。原因：dev 上 #97 给 `packages/plugin/src/index.ts` 加了 `experimental.session.stop` 的类型声明而版本号保持 `1.18.31`，`.d.ts` 已与 npm 漂移；fork 不发 npm 不能 bump，#97 承重不能 revert——该检查在 dev 上必然失败且无解，会拦死后续所有触及 `packages/plugin` 的 PR（如 #93）。方案 1 的不变量从"源码 ≡ npm 同版本"收窄为"**运行时** `.js` 不漂移"（`.d.ts` 漂移只影响编辑器类型提示，本地插件拿到的类型可能落后于宿主），且不再有 CI 强制，靠评审把关。根治走方案 3（SDK 随二进制分发或运行时重定向 import），由 #116 跟踪。
+- **门禁判据（2026-12-04 第二轮评审修订，`docs/fixes/installation-fix-pr82-review-r2.md` D-1）**：「有插件文件才装」的"有"以**插件文件**为准，不以声明它的配置文件为准——插件里的 `import "@opencode-ai/plugin"` 从插件文件所在目录向上解析，所以不变量是 **I-gate：对每个配置目录 dir，装 ⇔ 存在一个将被加载的插件文件落在 dir 子树内**（`ConfigPlugin.pluginFileUnder`，config 与 tui 两侧共用）。第一轮实现按 `dirname(origin.source) === dir` 判断，漏掉了全局配置（以目录为 source 合并）、项目根 `opencode.json` 声明 `./.opencode/x.ts`、`OPENCODE_CONFIG` 单文件、`OPENCODE_CONFIG_CONTENT`（安装循环之后才合并）四种来源；现在 origins 在循环前汇总（含自动发现文件、CONFIG_CONTENT），每个目录只扫一次。
 
 ### #66 改名 oc-fm — 未做，最大的一个，是 #65 的前置
 
