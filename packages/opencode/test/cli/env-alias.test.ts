@@ -2,7 +2,9 @@
 import { describe, expect, it } from "bun:test"
 import path from "path"
 
-const run = (env: Record<string, string>, code: string) => {
+// `undefined` values delete the variable from the child's environment, so a
+// test can prove the alias copies rather than inherits a pre-set OPENCODE_X.
+const run = (env: Record<string, string | undefined>, code: string) => {
   const proc = Bun.spawnSync({
     cmd: ["bun", "-e", code],
     env: { ...process.env, ...env },
@@ -15,7 +17,7 @@ const run = (env: Record<string, string>, code: string) => {
 describe("env-alias (import-time side effect)", () => {
   it("copies set FCODE_X to unset OPENCODE_X", () => {
     const out = run(
-      { FCODE_LOG_LEVEL: "DEBUG", OPENCODE_LOG_LEVEL: undefined as unknown as string },
+      { FCODE_LOG_LEVEL: "DEBUG", OPENCODE_LOG_LEVEL: undefined },
       `import "./src/env-alias"; console.log(process.env.OPENCODE_LOG_LEVEL)`,
     ).trim()
     expect(out).toBe("DEBUG")
@@ -53,22 +55,24 @@ describe("env-alias (import-time side effect)", () => {
 describe("env-alias alignment with flag.ts", () => {
   // Process-internal identity/machinery, not user configuration: the entry
   // client label (set programmatically by acp.ts/desktop), the plugin meta
-  // cache file override (internal state plumbing), the pure-mode switch
-  // (set by our own index.ts), and the workspace correlation id (set by the
-  // control plane). None of these is a setting a user writes in their shell.
-  const EXCLUDED = new Set(["OPENCODE_CLIENT", "OPENCODE_PLUGIN_META_FILE", "OPENCODE_PURE", "OPENCODE_WORKSPACE_ID"])
+  // cache file override (internal state plumbing), and the workspace
+  // correlation id (set by the control plane). None of these is a setting a
+  // user writes in their shell. OPENCODE_PURE is NOT one of them (review
+  // round 2, P2-4): it backs the user-facing `--pure` flag and is reachable
+  // as FCODE_PURE.
+  const EXCLUDED = new Set(["OPENCODE_CLIENT", "OPENCODE_PLUGIN_META_FILE", "OPENCODE_WORKSPACE_ID"])
 
   it("covers every flag.ts key except the documented exclusions", async () => {
     const flagSource = await Bun.file(
       path.join(import.meta.dir, "..", "..", "..", "core", "src", "flag", "flag.ts"),
     ).text()
-    const flagKeys = [...new Set([...flagSource.matchAll(/"?(OPENCODE_[A-Z_0-9]+)"?/g)].map((m) => m[1]!))].filter(
+    const flagKeys = [...new Set([...flagSource.matchAll(/"?(OPENCODE_[A-Z_0-9]+)"?/g)].map((m) => m[1]))].filter(
       (key) => !key.startsWith("OPENCODE_TEST_"),
     )
     expect(flagKeys.length).toBeGreaterThan(20)
 
     const aliasSource = await Bun.file(path.join(import.meta.dir, "..", "..", "src", "env-alias.ts")).text()
-    const aliasTargets = new Set([...aliasSource.matchAll(/"(OPENCODE_[A-Z_0-9]+)"\s*\]/g)].map((m) => m[1]!))
+    const aliasTargets = new Set([...aliasSource.matchAll(/"(OPENCODE_[A-Z_0-9]+)"\s*\]/g)].map((m) => m[1]))
 
     const missing = flagKeys.filter((key) => !aliasTargets.has(key) && !EXCLUDED.has(key))
     expect(missing).toEqual([])
@@ -98,5 +102,36 @@ describe("env-alias alignment with flag.ts", () => {
     await walk(path.join(root, "core", "src"))
     const dangling = aliasTargets.filter((key) => !readKeys.has(key))
     expect(dangling).toEqual([])
+  })
+
+  // Second flag surface (review round 2, P2-4): the user-facing switches
+  // served through RuntimeFlags (effect Config) are not registered in
+  // flag.ts, so the alignment test above never saw them. Every OPENCODE_*
+  // key that file reads must be reachable through the alias table too, under
+  // the same exclusion list.
+  it("covers every runtime-flags.ts key except the documented exclusions", async () => {
+    const source = await Bun.file(path.join(import.meta.dir, "..", "..", "src", "effect", "runtime-flags.ts")).text()
+    const keys = [...new Set([...source.matchAll(/"(OPENCODE_[A-Z_0-9]+)"/g)].map((m) => m[1]))]
+    expect(keys.length).toBeGreaterThan(20)
+
+    const aliasSource = await Bun.file(path.join(import.meta.dir, "..", "..", "src", "env-alias.ts")).text()
+    const aliasTargets = new Set([...aliasSource.matchAll(/"(OPENCODE_[A-Z_0-9]+)"\s*\]/g)].map((m) => m[1]))
+
+    const missing = keys.filter((key) => !aliasTargets.has(key) && !EXCLUDED.has(key))
+    expect(missing).toEqual([])
+  })
+})
+
+// FCODE_PURE must reach the --pure readers (Flag.OPENCODE_PURE is a getter
+// evaluated at call time; RuntimeFlags.pure reads Config at layer build), so
+// an import-time copy is sufficient — verified in a subprocess like the
+// precedence tests above.
+describe("env-alias OPENCODE_PURE", () => {
+  it("copies FCODE_PURE to OPENCODE_PURE", () => {
+    const out = run(
+      { FCODE_PURE: "1", OPENCODE_PURE: undefined },
+      `import "./src/env-alias"; const { Flag } = await import("@opencode-ai/core/flag/flag"); console.log(JSON.stringify([process.env.OPENCODE_PURE, Flag.OPENCODE_PURE]))`,
+    ).trim()
+    expect(out).toBe(JSON.stringify(["1", true]))
   })
 })

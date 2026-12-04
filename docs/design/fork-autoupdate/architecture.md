@@ -43,10 +43,10 @@ TUI 启动（cli/upgrade.ts，后台 fork）
   - generation: number — 代际 N
   - ordinal: number — 序号 M（缺省 0）
   - channel: "stable" | "beta"
-  - betaNumber: number — beta 号（stable 恒 0）
+  - betaNumber: number — beta 号（stable 恒 0；`-beta.0` 是合法 beta，k 可为 0）
 
 类型不变量：
-  - betaNumber > 0 ⇔ channel == "beta"
+  - channel == "beta" ⇔ 文法含 `-beta.<k>` 段（原稿写 `betaNumber > 0 ⇔ channel == "beta"`，被第一轮评审的 `-beta.0` 用例证伪：k=0 时 betaNumber 为 0 而 channel 仍是 beta；2026-12-04 修订）
   - 由 `v?<baseline>-fmv<N>[.<M>][-beta.<k>]` 严格文法解析；不匹配 → undefined（不可比较）
 
 跨模块共享性：模块私有（installation/version-compare.ts）

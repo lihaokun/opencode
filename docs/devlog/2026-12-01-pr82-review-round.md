@@ -27,7 +27,7 @@
 ## 关键决策与发现
 
 - **`.old` 的真实时序**（P1-1）：Windows 上 `process.execPath` 指向的就是被改名后的 `.old`（当前进程映像），所以不仅"本次末尾删不掉"，**下次**升级的 `binDir/fcode.exe` 其实是新文件、`.old` 仍被本次进程持有——直到用户重启 fcode。原注释"下次启动清理"是假的（代码里没有启动清扫）。现方案：下次升级开头 ignore-删，此时持有者通常已退出；若仍被占用则忽略，随后 rename 会报错。**未验证面**：真实 Windows 运行中 exe 的锁定行为，CI 的 fixture 不是当前进程。
-- **`bun.lock` 不能整体重锁**：本机 `bun install`（非 frozen）会把 `@octokit/*`、`ajv-keywords`、`zod-to-ts` 的 hoisting 全部翻转（~200 行），且 **HEAD 的 lockfile 本身也有此漂移**（CLAUDE.md 记过的 `.bun` store 残留类问题）。改为手工只删两个 workspace bin 块，`--frozen-lockfile` 验证通过，resolved 包集合不变。
+- **`bun.lock` 不能整体重锁**：本机 `bun install`（非 frozen）会把 `@octokit/*`、`ajv-keywords`、`zod-to-ts` 的 hoisting 全部翻转（~200 行），且 **HEAD 的 lockfile 本身也有此漂移**（本地规则文件记过的 `.bun` store 残留类问题；仓库内规则文件是 `AGENTS.md`，本地 `CLAUDE.md` 不入库）。改为手工只删两个 workspace bin 块，`--frozen-lockfile` 验证通过，resolved 包集合不变。
 - **迁移配方是错的**（评审没提）：PR 原稿 `mv opencode-dev.db* ~/.local/share/fmcode/` 保留 `-dev` 文件名，但 release channel 改成 `latest` 后运行时读 `opencode.db` → 照做会得到空历史。已改为重命名 + `-wal`/`-shm` 同行；设计文档 §6 同步修订并注明原因。
 - **drift 门禁的漂移性质实测**：`.js` 与 npm 1.18.31 完全一致，仅 `index.d.ts` 因 #97 漂移；#97 在 merge-base 里，不是合并冲突。这决定了 D1 的选项不是"修一下门禁"而是"移除"。
 - **symlink 边角不可复现**（P2-5 前半）：实测 `Glob.scan` 对 `{plugin,plugins}/*.ts` 模式在 `follow=false` 下也会产出文件 symlink 与顶层目录 symlink，与 `ConfigPlugin.load` 结果一致（唯一差异是悬空 symlink 两种都会产出）。所以该用例是回归守卫而非 RED；改用 `ConfigPlugin.load` 的理由是"与 loader 同一份扫描"，注释如实写明。
@@ -56,7 +56,7 @@
 | 每个 bug 的 RED 验证 | 11/13 有 RED（symlink 与 `.old` 两例 Linux 上恒过，已标注） |
 | 迭代轮次 | 设计决策 1 轮（D1–D6）+ 实施 6 批 |
 
-## 经验教训（已回写 CLAUDE.md）
+## 经验教训（已回写本地规则文件 `CLAUDE.md`；它经 `.git/info/exclude` 排除、不随 PR 提交，仓库内规则文件是 `AGENTS.md`）
 
 - `bun install` 非 frozen 在本仓库会重排 hoisting，且基线 lockfile 本身就带漂移；改 workspace 元数据时手工最小编辑 lock 并用 `--frozen-lockfile` 验证。
 - 用 glob 模式判断"文件是否存在"类门禁时，先用实际 pattern 实测 symlink 行为，再决定是否需要 `symlink: true`；评审意见里的"会被跳过"未必对当前 pattern 成立。

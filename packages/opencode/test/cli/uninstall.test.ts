@@ -23,14 +23,19 @@ async function withProfile(content: string, run: (file: string) => Promise<void>
   try {
     await run(file)
   } finally {
-    if (shell === undefined) delete process.env.SHELL
-    else process.env.SHELL = shell
-    if (xdg === undefined) delete process.env.XDG_CONFIG_HOME
-    else process.env.XDG_CONFIG_HOME = xdg
-    if (home === undefined) delete process.env.OPENCODE_TEST_HOME
-    else process.env.OPENCODE_TEST_HOME = home
+    setEnv("SHELL", shell)
+    setEnv("XDG_CONFIG_HOME", xdg)
+    setEnv("OPENCODE_TEST_HOME", home)
     fs.rmSync(dir, { recursive: true, force: true })
   }
+}
+
+function setEnv(key: string, value: string | undefined) {
+  if (value === undefined) {
+    delete process.env[key]
+    return
+  }
+  process.env[key] = value
 }
 
 const fcodeBlock = '# fcode\nexport PATH="$HOME/.fcode/bin:$PATH"\n'

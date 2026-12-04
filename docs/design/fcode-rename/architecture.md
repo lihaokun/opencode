@@ -52,7 +52,7 @@ fmcode 进程启动路径：
 
 类型不变量：
   - 别名仅在 OPENCODE_X 未设且 FMCODE_X 已设时生效
-  - 清单内名字逐一存在于 OPENCODE_ 全名单（CI grep 对齐检查）
+  - 清单内名字逐一存在于 OPENCODE_ 全名单，且 flag.ts / effect/runtime-flags.ts 的用户面键 ⊆ 清单（`test/cli/env-alias.test.ts` 对齐测试；原稿写的 "CI grep 对齐检查" 当时并不存在，2026-11-12 评审补齐为测试）
 跨模块共享性：模块私有（入口一处消费）
 ```
 
@@ -100,17 +100,17 @@ issue 边界 2 原要求凭据"有自己就用自己，没有就用 opencode 的
 
 功能描述：进程入口最早期，把已设且目标未设的 FMCODE_X 拷贝为 OPENCODE_X。
 
-前置条件：在任何 OPENCODE_* 读点前执行。实现约束：本模块零 src import、**import 即执行拷贝（自带副作用）**——ESM 中全部 import 先于调用方模块体求值，"import 后再调用 apply()"无法覆盖 import 求值期间的读点；`index.ts` 把该 import 置于我们自己的 import 首位（外部包如 yargs 无 env 读点，顺序无涉；首个 env 敏感链是 `cli/heap.ts` → core/flag 模块级 44 键直读）。
+前置条件：在任何 OPENCODE_* 读点前执行。实现约束：本模块零 src import、**import 即执行拷贝（自带副作用）**——ESM 中全部 import 先于调用方模块体求值，"import 后再调用 apply()"无法覆盖 import 求值期间的读点；`index.ts` 把该 import 置于我们自己的 import 首位（外部包如 yargs 无 env 读点，顺序无涉；首个 env 敏感链是 `cli/heap.ts` → core/flag 模块级直读）。
 后置条件：对下游所有代码效果等同用户直接设置了 OPENCODE_X。
 不变式：显式 OPENCODE_X 永远胜过 FMCODE_X。
 副作用：写 process.env（仅拷贝项）。
 
 ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
-  - 收入：Flag 模块注册的用户面开关（flag.ts 全部 44 键——含 Config.boolean 形态，键名相同）+ 非 Flag 的用户面直接读点（实现时从调研 §2.5 的 92 名单中按"用户面"标准逐一判定；注：`OPENCODE_DISABLE_AUTOUPDATE`/`OPENCODE_CONFIG`/`OPENCODE_DB` 等例其实都在 flag.ts 注册内，直接经 Flag 覆盖即可，无需单列）
+  - 收入：Flag 模块注册的用户面开关（flag.ts 全部键——含 Config.boolean 形态，键名相同）+ `effect/runtime-flags.ts` 经 effect Config 服务的用户面开关（第二个来源，2026-12-04 评审补）+ 非 Flag 的用户面直接读点（实现时从调研 §2.5 的 92 名单中按"用户面"标准逐一判定；注：`OPENCODE_DISABLE_AUTOUPDATE`/`OPENCODE_CONFIG`/`OPENCODE_DB` 等例其实都在 flag.ts 注册内，直接经 Flag 覆盖即可，无需单列）
   - 不收：构建 define（OPENCODE_VERSION/CHANNEL/MODELS_DEV/PLUGIN_SDK_VERSION/WORKER_PATH/LIBC）、测试隔离（OPENCODE_TEST_*）、server 握手（OPENCODE_SERVER_PASSWORD/USERNAME/CONSOLE_TOKEN）、内部标记（OPENCODE_PID/CALLER/ROUTE/PLUGIN_META_FILE 等进程间契约）
 正确性论证：
   - 前置: 执行时点早于一切读点（模块顺序保证）
-  - 论证: 拷贝后下游读 OPENCODE_X 得 FCODE_X 值；显式 OPENCODE_X 存在时不拷 ⇒ 不变式成立；清单完整性由 `test/cli/env-alias.test.ts` 的对齐测试机械保证（flag.ts 全键 ⊆ 别名表，排除项显式列举；2026-11-12 评审补——原稿承诺的 "CI grep 对齐检查" 当时并未存在，清单已漂移 4 键）
+  - 论证: 拷贝后下游读 OPENCODE_X 得 FCODE_X 值；显式 OPENCODE_X 存在时不拷 ⇒ 不变式成立；清单完整性由 `test/cli/env-alias.test.ts` 的对齐测试机械保证（flag.ts 全键 ⊆ 别名表，排除项显式列举；2026-11-12 评审补——原稿承诺的 "CI grep 对齐检查" 当时并未存在，清单已漂移 4 键；2026-12-04 第二轮评审再补：`effect/runtime-flags.ts` 是第二个用户面开关来源（effect Config，不在 flag.ts 注册），对齐测试同样扫描它，`OPENCODE_PURE`（`--pure`）由此补入）
   - 副作用论证: 仅 process.env 写
 ```
 
@@ -183,7 +183,7 @@ G3：凭据路径恒 fmcode 侧（§4.1 后置条件）⇒ opencode 凭据文件
 - H1: xdg-basedir 未设 XDG 变量时全平台回退 `$HOME/.local/{share,state}`、`$HOME/.config`、`$HOME/.cache`（源码核实）
 - H2: 官方版与 fmcode 可能同时运行——data/cache/state/tmp/config 全目录分离 + 凭据隔离后，两版间无任何共享读写面（各自 `<os.tmpdir>/fmcode` 与 `<os.tmpdir>/opencode` 亦分离）
 - H3: 凭据文件的全部消费者都在 fmcode 侧路径上（实测两处：`auth/index.ts:10`、`mcp/auth.ts:37`，均为 `path.join(Global.Path.data, ...)`，app 改名后自动跟随；grep 复核作例行评审项）
-- H4: `OPENCODE_` 92 名单当前完整；新增变量须同步别名表或显式标"不收"（env-alias 对齐测试强制：排除项为 OPENCODE_CLIENT / OPENCODE_PLUGIN_META_FILE / OPENCODE_PURE / OPENCODE_WORKSPACE_ID，均为进程内机器标识而非用户配置）
+- H4: `OPENCODE_` 92 名单当前完整；新增变量须同步别名表或显式标"不收"（env-alias 对齐测试强制扫描 flag.ts 与 effect/runtime-flags.ts 两个来源：排除项为 OPENCODE_CLIENT / OPENCODE_PLUGIN_META_FILE / OPENCODE_WORKSPACE_ID，均为进程内机器标识而非用户配置。2026-12-04 修订：OPENCODE_PURE 原被归入"进程内标识"是误判——它支撑用户可见的 `--pure` 开关，已收进别名表，`FCODE_PURE=1` 可用）
 
 ### 模块级 invariant
 

@@ -322,20 +322,20 @@ describe("installation", () => {
         try {
           fs.mkdirSync(path.join(binDir, "fcode.exe.old"))
           const result = yield* Effect.exit(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
-          if (process.platform === "win32") {
-            // rename(file → existing directory) is refused on Windows; the
-            // error must be the typed failure with the parking message.
-            expect(Exit.isFailure(result)).toBe(true)
-            if (Exit.isFailure(result)) {
-              // Typed failure only: the swallowed rm must not leave a Die behind.
-              expect(Cause.hasDies(result.cause)).toBe(false)
-              const error = Cause.squash(result.cause)
-              expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
-              if (error instanceof Installation.UpgradeFailedError) expect(error.stderr).toContain("cannot park")
-            }
-          } else {
+          if (process.platform !== "win32") {
             expect(Exit.isSuccess(result)).toBe(true)
             expect(fs.readFileSync(path.join(binDir, "fcode")).toString()).toContain("#!/bin/sh")
+            return
+          }
+          // rename(file → existing directory) is refused on Windows; the
+          // error must be the typed failure with the parking message.
+          expect(Exit.isFailure(result)).toBe(true)
+          if (Exit.isFailure(result)) {
+            // Typed failure only: the swallowed rm must not leave a Die behind.
+            expect(Cause.hasDies(result.cause)).toBe(false)
+            const error = Cause.squash(result.cause)
+            expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+            if (error instanceof Installation.UpgradeFailedError) expect(error.stderr).toContain("cannot park")
           }
         } finally {
           restore()
@@ -729,16 +729,22 @@ function fakeAssetName() {
   return `fcode-${platform}-${process.arch}${extension}`
 }
 
+function setProcessEnv(key: string, value: string | undefined) {
+  if (value === undefined) {
+    delete process.env[key]
+    return
+  }
+  process.env[key] = value
+}
+
 function withProcessEnv<A, E, R>(key: string, value: string | undefined, body: () => Effect.Effect<A, E, R>) {
   return Effect.gen(function* () {
     const previous = process.env[key]
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
+    setProcessEnv(key, value)
     try {
       return yield* body()
     } finally {
-      if (previous === undefined) delete process.env[key]
-      else process.env[key] = previous
+      setProcessEnv(key, previous)
     }
   })
 }

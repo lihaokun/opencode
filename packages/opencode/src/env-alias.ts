@@ -9,8 +9,8 @@
 // body before the importer's module body, so the copy below must run before
 // any module-level `process.env.OPENCODE_*` read anywhere else. index.ts
 // places `import "./env-alias"` first among its own imports for that reason
-// (the earliest env-reading chain is cli/heap.ts -> core/flag, which reads 44
-// keys at module evaluation time).
+// (the earliest env-reading chain is cli/heap.ts -> core/flag, which reads
+// its keys at module evaluation time).
 
 const ALIASES: [fcodeKey: string, openCodeKey: string][] = [
   // User-facing switches registered in core/src/flag/flag.ts, plus the
@@ -73,7 +73,10 @@ const ALIASES: [fcodeKey: string, openCodeKey: string][] = [
   ["FCODE_MODELS_URL", "OPENCODE_MODELS_URL"],
   // User-facing flags served through RuntimeFlags (effect Config, same env
   // surface as Flag) — kept explicit here so the alias covers them before
-  // any ConfigProvider snapshot.
+  // any ConfigProvider snapshot. OPENCODE_PURE backs the user-facing
+  // `--pure` flag (review round 2, P2-4: the first version filed it under
+  // "process-internal identity", which it is not).
+  ["FCODE_PURE", "OPENCODE_PURE"],
   ["FCODE_AUTO_SHARE", "OPENCODE_AUTO_SHARE"],
   ["FCODE_DISABLE_DEFAULT_PLUGINS", "OPENCODE_DISABLE_DEFAULT_PLUGINS"],
   ["FCODE_DISABLE_EMBEDDED_WEB_UI", "OPENCODE_DISABLE_EMBEDDED_WEB_UI"],

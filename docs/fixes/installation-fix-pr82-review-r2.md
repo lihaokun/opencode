@@ -326,7 +326,7 @@ if (written === 0) { rm; fail("download was empty") }
 
 ### 4.12 P2-1 / P2-3 / P2-4
 
-- P2-1：devlog「已回写 CLAUDE.md」→ 改为「已回写本地规则文件（仓库规则文件为 `AGENTS.md`，不随 PR 提交）」；设计文档 7 处按 §4 修订点同步（见第八部分）；PR 描述 `Closes #66`（#65/#67/#68 已关闭，#66 是汇总 issue）。
+- P2-1：devlog「已回写 CLAUDE.md」→ 改为「已回写本地规则文件（仓库规则文件为 `AGENTS.md`，不随 PR 提交）」；设计文档 7 处按 §4 修订点同步（见第八部分）；PR 描述的 Closes/Refs 整理：核实后**保持 `Closes #68 #67` + `Refs #66 #65`**——#66 是三步 issue（步骤 1 用户层改名 = 本 PR 的 `fcode-1-visible-rename`；步骤 2 项目级二选一、步骤 3 TUI 标志/上游托管服务是后续子计划，设计文档 §1/§5.6 明确不在本步），写成 `Closes #66` 会在合并时关掉一个未完成的 issue；按 PR 原有口径「issue 关闭是用户决定」补一句说明。
 - P2-3 已在 §2.4 表；P2-4：`httpapi-global.test` 恢复 200 用例（同时覆盖 ✚a：带 `v` 的 target 应被 handler strip——handler `global.ts:97` 加 `replace(/^v/, "")`）；`env-alias` 加 `OPENCODE_PURE`（用户可见 `--pure`，设计文档把它归为「进程内标识」是误判）并从 EXCLUDED 移除；`OPENCODE_DIRECT_TRACE`/`REPO_CLONE_GITHUB_BASE_URL`/`SESSION_PATCH_LOCK_MS` 不加（未向用户文档化，属内部）；`env-alias.test` 加 runtime-flags.ts 扫描；`build.ts:184` `as any` 改为 `as BunBuildTarget`-style 正确类型（若类型不可得则 `// oxlint-disable-next-line` + 理由）；测试里的 `else` 改 early-return。
 - ✚c + D-10：删 `isLocal/isPreview/userAgent/USER_AGENT` 与 `info()`/`Info`——全部是无消费者的接口成员（上游遗留），不给死代码做设计；恢复条件记入代码注释（`/global/info` 类端点需要时从上游形状恢复并补错误通道）。
 - D-8（2026-12-04 采纳）：`upgrade()` 的 `moves` 删除 `rootPkg → binDir/package.json` 一条（`index.ts:305-308` 整段删除，含 `Bun.file(rootPkg).exists()` 的 `Effect.promise`）。资产结构不变（`build.ts` 继续产出 `package.json`，nix/Dockerfile 不受影响）；安装器与升级的终态由此一致（都不放 `package.json`）。
@@ -389,7 +389,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 修改 | T-12 `installation.test` fixture 平台映射 + `:232`/`:244` 用 `withBinDir()` | 已改（随第 2 批，`884b470d45`：`fakeReleaseHandler` 用与 `assetName()` 同一映射（darwin/windows/linux）；`:232`/`:244`（reviewed head 的 `fails when the checksum entry is missing` / `…checksums file cannot be downloaded`）改用 `withBinDir()`，不再写 `dirname(execPath)`） |
 | 修改 | T-13 `uninstall.test`：profile 放 `<Global.Path.home>/.bashrc` | 已改（`withProfile` 写 `<tmp home>/.bashrc` + `OPENCODE_TEST_HOME` + `XDG_CONFIG_HOME=<tmp>/xdg-config`；`getShellConfigFile` 改读 `Global.Path.home`。falsify：换回 `os.homedir()` 的旧实现 → 8 用例全 RED——旧实现不看 `OPENCODE_TEST_HOME`，测试会读写**真实** home 的 profile） |
 | 新增 | T-14 `httpapi-global.test`：200 成功用例恢复 + 带 `v` target 成功 | 已加（随第 2 批，`884b470d45`：`for (const target of ["9.9.9", "v9.9.9"])` → 200；500 用例的 target 改 `8.8.8`，不再依赖被 strip 掉的 `v`） |
-| 新增 | T-15 `env-alias.test`：扫描 `runtime-flags.ts`；`FCODE_PURE` 生效 | 待加 |
+| 新增 | T-15 `env-alias.test`：扫描 `runtime-flags.ts`；`FCODE_PURE` 生效 | 已加（`covers every runtime-flags.ts key …` + `copies FCODE_PURE to OPENCODE_PURE`（子进程，断言 `process.env` 与 `Flag.OPENCODE_PURE` 两读点）；RED 已验证：改 EXCLUDED 前三条用例同时 RED；falsify：删 `FCODE_PURE` 行 → 3 RED，把 `AUTO_SHARE` 目标改名 → runtime-flags 扫描 + 悬空检查 2 RED） |
 | 新增 | T-16 `test/cli/upgrade-cmd.test.ts` + `upgrade-cmd-probe.ts`（子进程）：`latest()` 抛 → 输出含错误文案、`uncaught` 为 null、不含 `Unexpected error`；beta 运行版本新于 latest → `newer than the latest release`、不调 `upgrade`；同版本 → `already installed`。falsify（HEAD 版 cmd）→ 2 RED | 已加 |
 | 新增 | T-17 `installation.test`：顶层目录数 ≠ 1 → `exactly one directory` 错误列出内容（fixture：tar 内两个顶层目录）；大写 hex sums 被接受 | 已加 |
 | 新增 | T-18 `installation.test`：列表含 `draft: true` 的最大 tag → 仍选非 draft 的最大 beta | 已加（并入 beta channel 用例） |
@@ -416,10 +416,10 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `packages/opencode/src/cli/cmd/uninstall.ts` | `ownsProfile`/`getShellConfigFile`/`cleanShellConfig` | `ownsProfile` 行级（`# fcode` 行 / `export PATH=` 含 `/.fcode/bin`）；`Global.Path.home`；标记块语义：`# fcode` 下一行若是 PATH 命令则删（任意目录，安装器写什么删什么）；独立 PATH 行仅当含 `/.fcode/bin` 才删 | 已改 |
 | `packages/opencode/src/server/routes/instance/httpapi/handlers/global.ts` | `upgrade` `:97` | strip `v`（falsify → 200+v 用例 RED） | 已改（✚a） |
 | `packages/opencode/src/installation/version-compare.ts` | `BASELINE`/`NUM` | 全段无前导零（三处文法对齐） | 已改 |
-| `packages/opencode/src/env-alias.ts` + `test/cli/env-alias.test.ts` | 表 + EXCLUDED | `OPENCODE_PURE`；runtime-flags 扫描 | 待改 |
+| `packages/opencode/src/env-alias.ts` + `test/cli/env-alias.test.ts` | 表 + EXCLUDED | `FCODE_PURE` 入表（63 键）；`OPENCODE_PURE` 移出 EXCLUDED；新增 runtime-flags.ts 对齐扫描；`run()` 的 env 改为 `Record<string, string \| undefined>`（去掉两处 `as unknown as string`）；P2-4 的 `else` 风格：`installation.test.ts`（`withProcessEnv` → `setProcessEnv` helper；win32 分支改 guard clause）、`uninstall.test.ts`（`setEnv` helper）——`config.test.ts`/`tui.test.ts` 里的 `else` 是 dev 既有 helper，未动 | 已改 |
 | `.github/workflows/fork-release.yml` | `:82` | 基线三段 + `fmv` 段均 `(0|[1-9][0-9]*)`；bash `[[ =~ ]]` 实测 14 个历史 fork tag 全部仍接受、3 种前导零形态拒绝 | 已改 |
 | `packages/opencode/script/build.ts` | `:182` | `as any` → `as Bun.Build.CompileTarget`（仍是断言：`bunTarget` 由字符串拼出，但类型面收窄到合法字面量并集） | 已改 |
-| 测试 | 第六部分 T-1…T-18 | | 已改到 T-14/T-20（T-11/T-12/T-14 随第 2 批；T-2/T-3/T-10/T-13 随第 3 批）；T-15 随第 4 批 |
+| 测试 | 第六部分 T-1…T-20 | | 全部已改（T-1…T-14/T-16…T-20 随第 1–3 批；T-15 随第 4 批）。另：T-7 `archive.test.ts` 在第 3 批推送后的 Windows CI 上 RED（输入是 POSIX 路径、被 win32 `path.resolve` 重新挂到盘符下）——fixture 改为用宿主 `path` 构造，与产品调用同形；不是 oracle 修订，是用例自身的平台假设错误 |
 
 ## 第八部分：文档更新清单
 
@@ -431,9 +431,9 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `docs/design/fcode-rename/architecture.md` | `:158` macOS 数据目录改 `~/.local/share`；新增 `scriptName`/completion 到改名清单（调研遗漏记录） | 已改（`:158` 改「全平台 `~/.local/share`（xdg-basedir@5.1.0 无平台分叉）」；§5.5 追加修订段记录 mDNS default 来源与 scriptName/completion 两项调研遗漏） |
 | `FORK_INSTALL.md` | `:193` macOS 路径；`--install-dir` 行补「卸载不清理自定义 PATH 行」；升级失败说明补「重跑」 | 已改（macOS 路径改 `~/.local/share`；`--install-dir` 行补注；「升级」节补 Windows `fcode.exe.old` 处置；「升级失败」补「重跑 `fcode upgrade`」） |
 | `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 已改（#67 I-gate 定义随第 1 批 `87d2595202`；#65 并发/Windows 回滚不变量补入，随第 3 批提交） |
-| `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 待改 |
+| `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 已改（两处改为「本地规则文件 `CLAUDE.md`（经 `.git/info/exclude` 排除、不入库）；仓库内规则文件是 `AGENTS.md`」） |
 | `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 待改 |
-| PR #82 描述 | `Closes #66`；E2E seams 段改写；`67 keys` → 实际数 | 待改 |
+| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 待改（随第 4 批推送后一并 PATCH） |
 | 本地 `CLAUDE.md`（不入库） | 填占位节；新增教训（见实施后） | 待改 |
 
 ---
