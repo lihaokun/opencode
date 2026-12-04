@@ -79,7 +79,7 @@ jobs:
           SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
           git fetch -q origin main dev
           # fmv<N> or fmv<N>.<M>; see the header for what the numbers mean.
-          RELEASE='^v[0-9]+\.[0-9]+\.[0-9]+-fmv[0-9]+(\.(0|[1-9][0-9]*))?'
+          RELEASE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fmv(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?'
           if git merge-base --is-ancestor "$SHA" origin/main; then
             CHANNEL=stable
             if ! [[ "$TAG" =~ ${RELEASE}$ ]]; then

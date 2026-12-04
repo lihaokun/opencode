@@ -19,16 +19,30 @@ export const UpgradeCommand = {
     UI.println(UI.logo("  "))
     UI.empty()
     prompts.intro("Upgrade")
-    const method = await Installation.method()
+    const method = await Installation.method().catch((error: unknown) => {
+      prompts.log.error(`cannot determine the installation method: ${error instanceof Error ? error.message : String(error)}`)
+      prompts.outro("Done")
+      return undefined
+    })
+    if (method === undefined) return
     if (method === "unknown") {
       prompts.log.warn("fcode was not installed from a release; self-upgrade is unavailable")
       prompts.outro("Done")
       return
     }
 
-    const target = args.target
-      ? args.target.replace(/^v/, "")
-      : await Installation.latest(parseVersion(InstallationVersion)?.channel ?? "stable")
+    // Review round 2 (P2-3): a failed lookup used to escape the yargs handler
+    // and print as "Unexpected error" with a stack. Report it like the other
+    // failures instead.
+    const lookup = await Installation.latest(parseVersion(InstallationVersion)?.channel ?? "stable").catch(
+      (error: unknown) => {
+        prompts.log.error(error instanceof Error ? error.message : String(error))
+        prompts.outro("Done")
+        return undefined
+      },
+    )
+    const target = args.target ? args.target.replace(/^v/, "") : lookup
+    if (target === undefined) return
 
     const parsed = parseVersion(target)
     if (!parsed) {
@@ -43,10 +57,18 @@ export const UpgradeCommand = {
     // version is parseable: a local build with a fork-looking version string
     // would otherwise compare equal to itself and refuse every upgrade.
     const current = parseVersion(InstallationVersion)
-    if (!args.target && current && compareVersion(parsed, current) <= 0) {
-      prompts.log.warn(`fcode upgrade skipped: ${target} is already installed`)
-      prompts.outro("Done")
-      return
+    if (!args.target && current) {
+      const order = compareVersion(parsed, current)
+      if (order === 0) {
+        prompts.log.warn(`fcode upgrade skipped: ${target} is already installed`)
+        prompts.outro("Done")
+        return
+      }
+      if (order < 0) {
+        prompts.log.warn(`fcode upgrade skipped: ${InstallationVersion} is newer than the latest release ${target}`)
+        prompts.outro("Done")
+        return
+      }
     }
 
     prompts.log.info(`Installed: ${InstallationVersion}`)

@@ -35,7 +35,10 @@ const apiLayer = HttpRouter.serve(
     Layer.mock(Installation.Service)({
       method: () => Effect.succeed("curl" as const),
       latest: () => Effect.succeed("9.9.9"),
-      upgrade: () => Effect.fail(new Installation.UpgradeFailedError({ stderr: "mocked failure" })),
+      upgrade: (_method: unknown, target: string) =>
+        target === "9.9.9"
+          ? Effect.void
+          : Effect.fail(new Installation.UpgradeFailedError({ stderr: "mocked failure" })),
     }),
   ),
   Layer.provide(ServerAuth.Config.configLayer({ password: Option.none(), username: "opencode" })),
@@ -43,10 +46,26 @@ const apiLayer = HttpRouter.serve(
 const it = testEffect(apiLayer)
 
 describe("global HttpApi", () => {
+  // Review round 2 (P2-4, ✚a): the success case that the stub era removed,
+  // plus the leading-v form the TUI sends ("v<version>"): the handler strips
+  // it before calling upgrade().
+  it.live("upgrades to the requested version and strips a leading v", () =>
+    Effect.gen(function* () {
+      for (const target of ["9.9.9", "v9.9.9"]) {
+        const response = yield* HttpClientRequest.post(GlobalPaths.upgrade).pipe(
+          HttpClientRequest.bodyJsonUnsafe({ target }),
+          HttpClient.execute,
+        )
+        expect(response.status).toBe(200)
+        expect(yield* response.json).toEqual({ success: true, version: target.replace(/^v/, "") })
+      }
+    }),
+  )
+
   it.live("surfaces upgrade failures as a 500 with the error message", () =>
     Effect.gen(function* () {
       const response = yield* HttpClientRequest.post(GlobalPaths.upgrade).pipe(
-        HttpClientRequest.bodyJsonUnsafe({ target: "9.9.9" }),
+        HttpClientRequest.bodyJsonUnsafe({ target: "8.8.8" }),
         HttpClient.execute,
       )
 

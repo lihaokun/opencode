@@ -179,7 +179,7 @@ for (const item of targets) {
       autoloadDotenv: false,
       autoloadTsconfig: true,
       autoloadPackageJson: true,
-      target: bunTarget as any,
+      target: bunTarget as Bun.Build.CompileTarget,
       outfile: `dist/${name}/bin/fcode`,
       execArgv: [`--user-agent=opencode/${Script.version}`, "--use-system-ca", "--"],
       windows: {},

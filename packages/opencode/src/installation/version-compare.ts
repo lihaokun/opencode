@@ -1,17 +1,18 @@
 // Fork release version grammar and comparison.
 //
 // A fork release tag is `v?<baseline>-fmv<N>[.<M>][-beta.<k>]` where baseline
-// is an upstream semver and N/M/k follow the fork-release validation regex
-// (fork-release.yml:82): baseline segments accept `[0-9]+` (leading zeros
-// allowed there too), M and k accept `(0|[1-9][0-9]*)` — no leading zeros.
-// This module mirrors that grammar exactly and compares versions with a
+// is an upstream semver and every number follows the fork-release validation
+// regex (fork-release.yml): `(0|[1-9][0-9]*)` — no leading zeros anywhere
+// (2026-12-04, review round 2 P1-10: the workflow used to allow them in the
+// baseline and the generation, which let a tag semver.major() throws on reach
+// getReleaseType). This module mirrors that grammar and compares versions with a
 // lexicographic total order over (baseline, generation, ordinal, stability,
 // beta number) — semver's own ordering is wrong for this scheme (it ranks
 // 1.18.31-fmv9 above 1.18.31-fmv10 and fmv2.2-beta.1 above fmv2.2).
 
-const BASELINE = String.raw`[0-9]+\.[0-9]+\.[0-9]+`
-// Mirrors fork-release.yml:82 — M/k take no leading zero.
+// Mirrors the fork-release tag regex: no leading zeros in any segment.
 const NUM = String.raw`(?:0|[1-9][0-9]*)`
+const BASELINE = String.raw`${NUM}\.${NUM}\.${NUM}`
 const FORK_TAG = new RegExp(String.raw`^(${BASELINE})-fmv(${NUM})(?:\.(${NUM}))?(?:-beta\.(${NUM}))?$`)
 
 export interface ForkVersion {

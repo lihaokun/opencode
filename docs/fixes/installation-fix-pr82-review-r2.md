@@ -377,24 +377,24 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 修改 | T-1h `config.test` 原「declared path plugin 装进 configDir」用例：fixture 是 `../plugins/x.ts`（文件在 configDir **外**），编码的是旧谓词 → 改为负例 `does not install into a config dir whose declared path plugin lives outside it`；`tui.test` 原正例 fixture 同形（`../my-plugin.ts`）→ 文件移入 configDir、声明改 `./my-plugin.ts` | 已改（oracle 修订，见下文「oracle 修订说明」） |
 | 回归 | T-2 `help-snapshots`：无 `[default: "opencode.local"]`；`httpapi-mdns.test`：host 默认 `fcode.local`、flag 覆盖 | 待加 |
 | 回归 | T-3 `completion.test`（子进程）：脚本含 `complete … fcode`、`fcode --get-yargs-completions`，不含 `opencode` | 待加 |
-| 回归 | T-4 `installation.test`：并发——第二次 `upgrade` 在锁被持有时等待（持锁 fixture：预先 `Flock.acquire` 同 key），释放后成功；staging 目录名以 `.staging-` 开头且含随机后缀 | 待加 |
-| 回归 | T-5a `installation.test`：`dest` 在只读目录 → `cannot open`（unix skipIf win32） | 待加 |
-| 回归 | T-5b `installation.test`：流中途失败（handler 分块后抛）→ `download failed`、`dest` 已删、`end` 未调用（spy） | 待加 |
-| 回归 | T-6 `installation.test`（win32 分支）：park 成功 + 主二进制 rename 失败 → 回滚断言 `fcode.exe` 内容为旧；unix 上用 `.old` 存在 + live 缺失的 fixture 测「先恢复再 park」 | 待加 |
-| 回归 | T-7 `archive.test`（fake spawner）：命令行含 `-LiteralPath`、`O''Brien` | 待加 |
-| 回归 | T-8 `installation.test`：env 设 `FCODE_GITHUB_API=…` → 请求仍去 `api.github.com`（mock client 断言 URL 前缀） | 待加（P1-9） |
-| 回归 | T-9 `version-compare.test`：`01.18.31-fmv2` / `1.18.31-fmv02` 拒绝；`getReleaseType(v, v)` 不抛 | 待加 |
+| 回归 | T-4 `installation.test`（**`.live`**，真时钟)：预先 `Flock.acquire` 同 key → fork `upgrade` → 300ms 后 binDir 未动、无 staging → release → join 成功、新二进制就位。falsify（stub 掉 `Flock.effect`）→ RED。staging 私有：预放旧命名残留 `.staging-1.18.31-fmv2.1/` → 升级后仍存在且本次 mkdtemp 已清理；falsify（改回固定名）→ RED | 已加 |
+| 回归 | T-5a `installation.test`：binDir 只读 → typed `UpgradeFailedError`、无 Die（unix only；mkdtemp 先于 writer 失败，文案为 `cannot create staging directory`） | 已加 |
+| 回归 | T-5b `installation.test`：handler 的 ReadableStream 在首块后 `controller.error` → `download failed`、staging 已清（partial 不残留）。`end` 未调用未直接 spy——由实现顺序保证（`end` 在流成功之后） | 已加 |
+| 回归 | T-6 `installation.test`：回滚与自愈分支在 win32 守卫内，CI 无法以运行中进程驱动 → **源码契约测试**（断言 `process.platform === "win32"` 守卫、`parkedExists()…rename(parked, live)` 自愈、`restore = …rename(parked, live)`）；另有一个 unix 用例固定「unix 不 park、`.old` 原样保留」的边界。**端到端回滚仍只能在 win32 真机验证**（见未验证面） | 已加（契约级） |
+| 回归 | T-7 `test/util/archive.test.ts`：`expandArchiveCommand('/home/o'brien/…')` 含 `-LiteralPath '/home/o''brien/…'`、不含 `-Path '`；`[x]` 原样 | 已加（抽成纯函数，全平台可测） |
+| 回归 | T-8 `installation.test`：env 设 `FCODE_GITHUB_DOWNLOAD=http://127.0.0.1:9` → 所有请求 URL 仍以 `https://github.com/`/`https://api.github.com/` 开头 | 已加 |
+| 回归 | T-9 `version-compare.test`：六种前导零（基线三段 / fmv / .M / beta.k，各带与不带 v）→ undefined；`0` 本身合法（`fmv0`、`.0`、`beta.0`）。`getReleaseType` 改收 `ForkVersion`（类型层面不再可能传原始串） | 已加 |
 | 回归 | T-10 `uninstall.test`：`# fcode` + `export PATH=~/.local/bin` 块整块删；`.fcode-tools/bin` 行保留；`# fcode-custom` 不被认领 | 待加 |
 | 修改 | T-11 `version-compare.test` 随机 sweep：新 PRNG + sanity（≥20 beta、≥20 stable、betaNumber 含 0 与两位数） | 待改 |
 | 修改 | T-12 `installation.test` fixture 平台映射 + `:232`/`:244` 用 `withBinDir()` | 待改 |
 | 修改 | T-13 `uninstall.test`：profile 放 `<Global.Path.home>/.bashrc` | 待改 |
 | 新增 | T-14 `httpapi-global.test`：200 成功用例恢复 + 带 `v` target 成功 | 待加 |
 | 新增 | T-15 `env-alias.test`：扫描 `runtime-flags.ts`；`FCODE_PURE` 生效 | 待加 |
-| 新增 | T-16 `cmd/upgrade`（子进程 probe）：`latest()` 失败 → `prompts.log.error` 文案、exit 0、无堆栈；本地新于 latest → 提示不装 | 待加 |
-| 新增 | T-17 `installation.test`：`sha256sums.txt` 大写 hex 接受；`topDir` 两个目录 → 明确报错 | 待加 |
-| 新增 | T-18 `installation.test`：draft release 被 `latestBeta` 过滤 | 待加 |
-| 新增 | T-19 `installation.test`：下载后不再二次读取资产——`Bun.file(downloaded).arrayBuffer` 未被调用（spy/`mock.module`），且摘要仍校验通过 | 待加（D-7） |
-| 新增 | T-20 `installation.test`：升级后 `binDir` 无 `package.json`（happy path 原断言 `JSON.parse(package.json)` 反转） | 待加（D-8） |
+| 新增 | T-16 `test/cli/upgrade-cmd.test.ts` + `upgrade-cmd-probe.ts`（子进程）：`latest()` 抛 → 输出含错误文案、`uncaught` 为 null、不含 `Unexpected error`；beta 运行版本新于 latest → `newer than the latest release`、不调 `upgrade`；同版本 → `already installed`。falsify（HEAD 版 cmd）→ 2 RED | 已加 |
+| 新增 | T-17 `installation.test`：顶层目录数 ≠ 1 → `exactly one directory` 错误列出内容（fixture：tar 内两个顶层目录）；大写 hex sums 被接受 | 已加 |
+| 新增 | T-18 `installation.test`：列表含 `draft: true` 的最大 tag → 仍选非 draft 的最大 beta | 已加（并入 beta channel 用例） |
+| 新增 | T-19：摘要来自下载流——不再有 `arrayBuffer()` 二次读取（源码契约：`grep arrayBuffer` 为 0）；happy-path 与 checksum-mismatch 用例的 oracle 不变即证明流式摘要正确 | 已加（契约级 + 既有用例） |
+| 新增 | T-20 `installation.test`：happy path 断言 `package.json` **不存在**（原断言反转，oracle 修订随 D-8） | 已加 |
 
 **oracle 修订说明（T-1h，须 reviewer 知情）**：两个第一轮写的正例 fixture 都把插件文件放在 configDir **外**、靠声明路径引用，然后断言「装进 configDir」——这只在旧谓词（按声明文件位置）下成立，而旧谓词正是本轮要修的根因。按 D-1 的新语义，这两个 fixture 的正确期望是「不装」，所以一个改为负例（config）、一个把文件移入 configDir 保持正例（tui）。这是 oracle 随契约修订，不是为过测试改用例（workflow §5.4 / 「分阶段实施门禁与 fixture 冲突」条）。
 
@@ -407,16 +407,16 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `packages/opencode/src/config/plugin.ts` | `pluginFilePath`、`pluginFileUnder` | 新 helper，放在 `ConfigPlugin` 命名空间内（config/tui 共用；无新 src 值导入，不触环） | 已改 |
 | `packages/opencode/src/cli/network.ts`、`packages/core/src/v1/config/server.ts` | `--mdns-domain` | 去 default；describe | 待改 |
 | `packages/opencode/src/index.ts`、`src/temporary.ts`、`cli/cmd/{tui,serve,web}.ts` | `scriptName`/usage 判断/describe | `fcode` | 待改 |
-| `packages/opencode/src/installation/index.ts` | `upgrade`、`downloadToFile`、`getReleaseType`、`latestBeta`、常量、死导出 | Flock + mkdtemp；写盘三通道 + 流式摘要（返回 sha256）；park 回滚/自愈；ForkVersion 入参；draft 过滤 + 超时；删 seam；删 `info()/Info`、`isLocal/isPreview/userAgent`、`AppProcess` 依赖；删 `rootPkg` 搬运；sums 解析锚定；topDir 唯一性 | 待改 |
-| `packages/opencode/src/util/archive.ts` | `extractZip` | `-LiteralPath` + 转义 + stderr | 待改 |
-| `packages/opencode/src/cli/upgrade.ts` | `:26` | `getReleaseType(current, parsed)` | 待改 |
-| `packages/opencode/src/cli/cmd/upgrade.ts` | `:22`/`:31`/`:46-47` | catch latest/method；文案 | 待改 |
+| `packages/opencode/src/installation/index.ts` | `upgrade`、`downloadToFile`、`getReleaseType`、`latestBeta`、常量、死导出 | Flock（`Effect.exit` 捕获其 Die）+ mkdtemp；写盘三通道 + 流式摘要（返回 `{bytes, sha256}`）；park 回滚/自愈（`restore` 以 `Effect.exit` 报告成败，失败文案附 `.old` 位置）；`getReleaseType(ForkVersion, ForkVersion)`；draft 过滤 + `HttpClient.transform(Effect.timeout 30s)`；删 seam；删 `info()/Info`、`isLocal/isPreview/userAgent/USER_AGENT`、`ChildProcess`/`AppProcess`（layer 依赖只剩 `httpClient`）；删 `rootPkg`；sums 锚定 64-hex + 大小写不敏感 + 容忍 `*`；topDir 唯一 | 已改 |
+| `packages/opencode/src/util/archive.ts` | `expandArchiveCommand`（新，导出供测）、`extractZip` | `-LiteralPath` + `'`→`''`；`pwsh.exe` 优先；非零退出透出 stderr | 已改 |
+| `packages/opencode/src/cli/upgrade.ts` | `:26` | `getReleaseType(current, parsed)` | 已改 |
+| `packages/opencode/src/cli/cmd/upgrade.ts` | `:22`/`:31`/`:46-47` | `method()`/`latest()` 失败 → `prompts.log.error` + outro；`compare<0` → `newer than the latest release` | 已改 |
 | `packages/opencode/src/cli/cmd/uninstall.ts` | `getShellConfigFile`/`cleanShellConfig` | 块语义；`Global.Path.home`；行级匹配 | 待改 |
-| `packages/opencode/src/server/routes/instance/httpapi/handlers/global.ts` | `upgrade` `:97` | strip `v` | 待改（✚a） |
-| `packages/opencode/src/installation/version-compare.ts` | `BASELINE` | 前导零 | 待改 |
+| `packages/opencode/src/server/routes/instance/httpapi/handlers/global.ts` | `upgrade` `:97` | strip `v`（falsify → 200+v 用例 RED） | 已改（✚a） |
+| `packages/opencode/src/installation/version-compare.ts` | `BASELINE`/`NUM` | 全段无前导零（三处文法对齐） | 已改 |
 | `packages/opencode/src/env-alias.ts` + `test/cli/env-alias.test.ts` | 表 + EXCLUDED | `OPENCODE_PURE`；runtime-flags 扫描 | 待改 |
-| `.github/workflows/fork-release.yml` | `:82` | `fmv` 段前导零 | 待改 |
-| `packages/opencode/script/build.ts` | `:182` | `as any` | 待改 |
+| `.github/workflows/fork-release.yml` | `:82` | 基线三段 + `fmv` 段均 `(0|[1-9][0-9]*)`；bash `[[ =~ ]]` 实测 14 个历史 fork tag 全部仍接受、3 种前导零形态拒绝 | 已改 |
+| `packages/opencode/script/build.ts` | `:182` | `as any` → `as Bun.Build.CompileTarget`（仍是断言：`bunTarget` 由字符串拼出，但类型面收窄到合法字面量并集） | 已改 |
 | 测试 | 第六部分 T-1…T-18 | | 待改 |
 
 ## 第八部分：文档更新清单

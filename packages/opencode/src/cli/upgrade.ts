@@ -23,7 +23,7 @@ export async function upgrade() {
   // Guard: only a strictly newer release acts (never downgrade, never reinstall).
   if (compareVersion(parsed, current) <= 0) return
 
-  const kind = Installation.getReleaseType(InstallationVersion, latest)
+  const kind = Installation.getReleaseType(current, parsed)
 
   // Auto-install eligibility (upstream semantics kept): autoupdate is not
   // "notify" and the release is a same-baseline patch. An unset autoupdate
