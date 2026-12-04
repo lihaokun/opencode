@@ -1,6 +1,6 @@
 # 修正方案 — PR #82 第二轮评审发现（升级链路 / plugin 门禁 / CLI 入口）
 
-- 日期：2026-12-03
+- 日期：2026-12-03（2026-12-04 修订：D-7/D-8/D-10 由「不采纳」改为采纳，D-10 改为删除；见 §2.4 表与文末汇总）
 - 对应 PR：[#82](https://github.com/lihaokun/opencode/pull/82)，评审 head `6cf6b8e440`
 - 评审：lihaokun 2026-12-03 `CHANGES_REQUESTED`（P1 ×12、P2 ×4 组）；第一轮（2026-11-28）的修复记录见 `docs/devlog/2026-12-01-pr82-review-round.md`
 - 基线：`6cf6b8e440`（本地分支 `fixes/issues-65-68-analysis`）
@@ -186,10 +186,12 @@ parser 头注释声称镜像 workflow，实际 `fmv<N>` 段不一致；而 `getR
 | 未用的 `ChildProcess/AppProcess/appProcess` | ✅ 无使用 | 删（连带 ✚c 三个死导出） |
 | `cmd/upgrade.ts` `latest()`/`method()` 缺 catch；本地高于 latest 时文案错误 | ✅ `FormatError` 无 `UpgradeFailedError` 分支 → `Unexpected error` + 堆栈 | 修：catch → `prompts.log.error` + outro；`compare < 0` 时改文案「运行版本比 latest 新」不装 |
 | sha256sums 锚定 64 hex + 大小写 | ✅ 后缀匹配、大小写敏感 | 修（低成本，防格式漂移） |
-| 流式 sha256 省内存 | ✅ 现为整包 `arrayBuffer()` | **不采纳**：40MB 瞬时缓冲可接受（代码注释已论证），改流式会把校验与下载耦合、增加 P1-7 的测试面；记录引入条件（资产 >200MB 时再做） |
+| 流式 sha256 省内存 | ✅ 现为整包 `arrayBuffer()`；**实测资产 76 MB（linux-x64）/ 62 MB（darwin-arm64）**，评审写的 40MB 偏小 | **采纳**（2026-12-04 修订，原判不采纳）：P1-7 重写 `downloadToFile` 后在 `mapEffect` 里加一行 `hasher.update(chunk)`，校验直接用下载时算出的摘要，删掉二次整包读取——少一次 76 MB 堆分配 + 一次 76 MB 磁盘读；测试面不增（mismatch 用例 oracle 不变） |
 | `topDir` 按已知包名定位 | ✅ 取 readdir 第一个目录 | 修：要求**恰好一个**顶层目录，否则报错列出内容（不猜） |
-| `package.json` 污染 `~/.local/bin` | ✅ `moves` 含 `rootPkg`；安装器不放它 | **不采纳**（本轮）：`package.json` 是 `build.ts:224-237` 产出的包元数据（`os/cpu/libc` 字段），升级保持资产完整性；`~/.local/bin` 场景由 `--install-dir` 用户自担，FORK_INSTALL.md 的 `--install-dir` 行加一句说明。记入第八部分 |
-| `latestBeta` 翻页/过滤 draft/超时；`info()` 硬编码 stable + orDie；`Bun.file(rootPkg).exists()` 走 tryPromise | ✅ 翻页无、draft 无、超时无；`info` orDie | 翻页：不采纳（fork release 数 <100，`per_page=100` 已覆盖；记引入条件）；draft 过滤：修（`GitHubReleaseList` 加 `draft` 字段）；超时：修（`httpOk` 外包 `Effect.timeout("30s")`，三条调用点共享）；`info`：orDie 是上游既有接口形状（`info()` 无错误通道），改 `latest` 失败时 `latest: ""`? 不——接口 `latest: string`，保持 orDie 但加超时后 die 概率极低；**记为不采纳 + 理由**；`exists()` → `attempt` 化的 `tryPromise`：修 |
+| `package.json` 污染 `~/.local/bin` | ✅ `moves` 含 `rootPkg`；安装器不放它；**运行时无任何读点**（`installation/`、`cli/cmd/` 无 `package.json` 读取）；内容是 `build.ts:224-237` 的 npm 平台约束（`os/cpu/libc/preferUnplugged`），面向已删除的 npm 分发渠道 | **采纳，且比评审建议更彻底**（2026-12-04 修订，原判不采纳）：升级**不搬** `package.json`（`moves` 删 `rootPkg` 条）。决策 5「整体替换、无白名单」的目的是新捆绑的**可执行**件自动跟上，对无消费者的文件不成立。`build.ts` 继续产出（资产结构、nix/Dockerfile 不受影响；是否从资产里移除是另一决策，不在本轮）。设计文档决策 5 措辞收窄为「`bin/` 下全部文件」 |
+| `latestBeta` 翻页 / 过滤 draft / 超时 | ✅ 翻页无、draft 无、超时无 | 翻页：**不采纳**——仓库当前 9 个 release（4 beta），`per_page=100` 单页覆盖；beta 的 `-beta.<k>` 单调递增，最新 beta 永远在首页；stable 走 `/releases/latest` 不受影响。**引入条件**：release 总数 ≥ 80 时加翻页（`page=` 循环到空页），写入代码注释与设计文档。draft 过滤：修（schema 加 `draft`，filter 加 `!draft`——误建 draft 不该被当成最新 beta，正确性修复）。超时：修（`httpOk` 外包 `Effect.timeout("30s")`，三条调用点共享） |
+| `info()` 硬编码 stable + orDie | ✅ 且**核出新事实**：`Installation.info()` 与 `Info` 类型在整个仓库**无任何消费者**（`src`/`test`/`packages/client` 均无 `.info()` 调用），上游 `origin/dev` 同样没有——上游遗留的接口成员 | **采纳，改为删除**（2026-12-04 修订，原判「保持接口」）：删 `info()` + `Info`，与 ✚c（`isLocal/isPreview/userAgent`）、P2-3 的 `AppProcess` 同性质——无消费者的接口成员整体砍掉，不给死代码做设计。恢复条件：「需要 `/global/info` 类端点时从上游形状恢复并补错误通道」 |
+| `Bun.file(rootPkg).exists()` 走 tryPromise | ✅ | 随「不搬 package.json」一并消失（`rootPkg` 逻辑整体删除） |
 
 ---
 
@@ -287,7 +289,8 @@ if (Exit.isFailure(drained)) {
 yield* Effect.tryPromise(async () => { await writer.end() }).pipe(Effect.mapError(() => fail(`cannot close ${dest}`)))
 if (written === 0) { rm; fail("download was empty") }
 ```
-回归：`/dev/full` 不可移植（Windows 无），用「`dest` 指向只读目录下的路径」测 `cannot open`（unix），用 `Stream` 中途抛错测「不调用 end 且 rm」（现有 handler 可注入断流）。
+**流式摘要（D-7，2026-12-04 采纳）**：`mapEffect` 内同时 `hasher.update(chunk)`，`downloadToFile` 返回 `{ bytes: number, sha256: string }`；调用方直接用返回的摘要与 `sha256sums.txt` 比对，删除 `index.ts:246-253` 的整包 `arrayBuffer()` 二次读取（实测资产 76 MB：少一次堆分配 + 一次磁盘读）。摘要是对**实际落盘前的流字节**算的，与对落盘文件算等价的前提是「写盘无静默丢失」——这正是本条三个通道保证的（`write` 被await、`end` 被检查）。
+回归：`/dev/full` 不可移植（Windows 无），用「`dest` 指向只读目录下的路径」测 `cannot open`（unix），用 `Stream` 中途抛错测「不调用 end 且 rm」（现有 handler 可注入断流）；摘要正确性沿用现有 checksum-mismatch / happy-path 用例（oracle 不变：mismatch 仍报 `checksum mismatch`，happy path 仍成功）。
 
 ### 4.6 Windows park 回滚（P1-8a）
 
@@ -325,7 +328,8 @@ if (written === 0) { rm; fail("download was empty") }
 
 - P2-1：devlog「已回写 CLAUDE.md」→ 改为「已回写本地规则文件（仓库规则文件为 `AGENTS.md`，不随 PR 提交）」；设计文档 7 处按 §4 修订点同步（见第八部分）；PR 描述 `Closes #66`（#65/#67/#68 已关闭，#66 是汇总 issue）。
 - P2-3 已在 §2.4 表；P2-4：`httpapi-global.test` 恢复 200 用例（同时覆盖 ✚a：带 `v` 的 target 应被 handler strip——handler `global.ts:97` 加 `replace(/^v/, "")`）；`env-alias` 加 `OPENCODE_PURE`（用户可见 `--pure`，设计文档把它归为「进程内标识」是误判）并从 EXCLUDED 移除；`OPENCODE_DIRECT_TRACE`/`REPO_CLONE_GITHUB_BASE_URL`/`SESSION_PATCH_LOCK_MS` 不加（未向用户文档化，属内部）；`env-alias.test` 加 runtime-flags.ts 扫描；`build.ts:184` `as any` 改为 `as BunBuildTarget`-style 正确类型（若类型不可得则 `// oxlint-disable-next-line` + 理由）；测试里的 `else` 改 early-return。
-- ✚c：删 `isLocal/isPreview/userAgent/USER_AGENT` 死导出。
+- ✚c + D-10：删 `isLocal/isPreview/userAgent/USER_AGENT` 与 `info()`/`Info`——全部是无消费者的接口成员（上游遗留），不给死代码做设计；恢复条件记入代码注释（`/global/info` 类端点需要时从上游形状恢复并补错误通道）。
+- D-8（2026-12-04 采纳）：`upgrade()` 的 `moves` 删除 `rootPkg → binDir/package.json` 一条（`index.ts:305-308` 整段删除，含 `Bun.file(rootPkg).exists()` 的 `Effect.promise`）。资产结构不变（`build.ts` 继续产出 `package.json`，nix/Dockerfile 不受影响）；安装器与升级的终态由此一致（都不放 `package.json`）。
 
 ---
 
@@ -345,7 +349,7 @@ if (written === 0) { rm; fail("download was empty") }
 
 ### 5.3 `downloadToFile`（4.5）
 
-- **根因消除**：三类错误各有一个通道——`writer()` 同步抛 → `Effect.try` → typed；`write` 拒绝 → `tryPromise` → typed 且流失败 → 不 `end()`、rm；`end()` 只在流成功后调用，失败独立报 `cannot close`。`written` 计落盘字节，`=== 0` 守卫恢复有效。
+- **无回归**：happy path 行为不变（`write` 同步返回 number 时 `await` 无开销）；背压恢复（`mapEffect` 串行）。流式摘要（D-7）的正确性依赖同一前提：摘要输入 = 流字节 = 落盘字节，由「写盘三通道」保证（任何丢失都是 typed failure 而非静默）。
 - **无回归**：happy path 行为不变（`write` 同步返回 number 时 `await` 无开销）；背压恢复（`mapEffect` 串行）。
 
 ### 5.4 park 回滚（D-4）
@@ -388,6 +392,8 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 新增 | T-16 `cmd/upgrade`（子进程 probe）：`latest()` 失败 → `prompts.log.error` 文案、exit 0、无堆栈；本地新于 latest → 提示不装 | 待加 |
 | 新增 | T-17 `installation.test`：`sha256sums.txt` 大写 hex 接受；`topDir` 两个目录 → 明确报错 | 待加 |
 | 新增 | T-18 `installation.test`：draft release 被 `latestBeta` 过滤 | 待加 |
+| 新增 | T-19 `installation.test`：下载后不再二次读取资产——`Bun.file(downloaded).arrayBuffer` 未被调用（spy/`mock.module`），且摘要仍校验通过 | 待加（D-7） |
+| 新增 | T-20 `installation.test`：升级后 `binDir` 无 `package.json`（happy path 原断言 `JSON.parse(package.json)` 反转） | 待加（D-8） |
 
 ## 第七部分：代码更新清单
 
@@ -398,7 +404,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `packages/opencode/src/plugin/shared.ts` 或新 `config/plugin-target.ts` | `pluginFilePath` | 新 helper（config/tui 共用；放 `config/plugin.ts` 旁避免环） | 待改 |
 | `packages/opencode/src/cli/network.ts`、`packages/core/src/v1/config/server.ts` | `--mdns-domain` | 去 default；describe | 待改 |
 | `packages/opencode/src/index.ts`、`src/temporary.ts`、`cli/cmd/{tui,serve,web}.ts` | `scriptName`/usage 判断/describe | `fcode` | 待改 |
-| `packages/opencode/src/installation/index.ts` | `upgrade`、`downloadToFile`、`getReleaseType`、`latestBeta`、常量 | Flock + mkdtemp；写盘三通道；park 回滚/自愈；ForkVersion 入参；draft 过滤 + 超时；删 seam；删死导出与 `AppProcess` 依赖；sums 解析锚定；topDir 唯一性；`exists` tryPromise | 待改 |
+| `packages/opencode/src/installation/index.ts` | `upgrade`、`downloadToFile`、`getReleaseType`、`latestBeta`、常量、死导出 | Flock + mkdtemp；写盘三通道 + 流式摘要（返回 sha256）；park 回滚/自愈；ForkVersion 入参；draft 过滤 + 超时；删 seam；删 `info()/Info`、`isLocal/isPreview/userAgent`、`AppProcess` 依赖；删 `rootPkg` 搬运；sums 解析锚定；topDir 唯一性 | 待改 |
 | `packages/opencode/src/util/archive.ts` | `extractZip` | `-LiteralPath` + 转义 + stderr | 待改 |
 | `packages/opencode/src/cli/upgrade.ts` | `:26` | `getReleaseType(current, parsed)` | 待改 |
 | `packages/opencode/src/cli/cmd/upgrade.ts` | `:22`/`:31`/`:46-47` | catch latest/method；文案 | 待改 |
@@ -418,7 +424,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `docs/design/fork-autoupdate/architecture.md` | 流程步骤 1-6（Flock、mkdtemp、回滚）；决策「不为替换窗口做回滚」修订为「Windows 主二进制一回滚；POSIX rg/package.json 窗口保持」；`:32` 失败语义 | 待改 |
 | `docs/design/fcode-rename/detailed-design.md` | §5.5 mdns：补 `network.ts` default 来源；新增 §5.x `scriptName`/completion；§5.2.1 `apply()` → import 即执行；`:101` 「一条 mv 无重命名」→ 重命名 | 待改 |
 | `docs/design/fcode-rename/architecture.md` | `:158` macOS 数据目录改 `~/.local/share`；新增 `scriptName`/completion 到改名清单（调研遗漏记录） | 待改 |
-| `FORK_INSTALL.md` | `:193` macOS 路径；`--install-dir` 行补「卸载不清理自定义 PATH 行 + 升级会放 package.json 到该目录」；升级失败说明补「重跑」 | 待改 |
+| `FORK_INSTALL.md` | `:193` macOS 路径；`--install-dir` 行补「卸载不清理自定义 PATH 行」；升级失败说明补「重跑」 | 待改 |
 | `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 待改 |
 | `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 待改 |
 | `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 待改 |
@@ -437,7 +443,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | D-4 park 回滚 | 失败回滚 + 启动自愈 | 仅启动自愈 |
 | D-5 env seam | 整体删除 | `InstallationLocal` 门控 |
 | D-6 `method()` 的 `.local/bin` | 保持上游语义 | 收窄到 `.fcode/bin` |
-| D-7 流式 sha256（P2-3） | 不采纳（40MB 可接受，记引入条件） | 采纳 |
-| D-8 `package.json` 进 `~/.local/bin`（P2-3） | 不采纳，文档说明 | 跳过 package.json 当 binDir 非 `.fcode/bin` |
-| D-9 `latestBeta` 翻页（P2-3） | 不采纳（<100 releases，记引入条件） | 采纳 |
-| D-10 `info()` orDie（P2-3） | 不采纳（接口无错误通道，加超时后 die 概率极低） | 改接口 |
+| D-7 流式 sha256（P2-3） | **采纳**（2026-12-04 修订）：实测资产 76 MB；随 P1-7 重写一并做，删二次整包读取 | 不采纳（40MB 可接受） |
+| D-8 `package.json` 进 `~/.local/bin`（P2-3） | **采纳，更彻底**（2026-12-04 修订）：升级不搬 `package.json`（无运行时消费者、面向已删 npm 渠道、安装器不搬） | 按 binDir 路径决定搬不搬 |
+| D-9 `latestBeta` 翻页（P2-3） | **不采纳**（9 releases；引入条件：≥80 时加翻页。draft 过滤与超时已单独采纳） | 采纳 |
+| D-10 `info()` orDie（P2-3） | **删除 `info()`/`Info`**（2026-12-04 修订：核出全仓无消费者，上游遗留死接口） | 改接口去 orDie |
