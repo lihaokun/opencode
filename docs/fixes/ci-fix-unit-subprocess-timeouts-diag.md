@@ -128,7 +128,8 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | 验证 | 本机冷缓存（新 `HOME` + `NPM_CONFIG_CACHE`）+ CI 同命令行完整 shard 1/2/3：1323+1061+1905 pass / 0 fail，212/106/192s | 已验证 |
 | 验证 | `NPM_CONFIG_CACHE` 透传（无自动化守卫，CI 基建）：真实 CLI 子进程（`bun run src/index.ts acp`，全新 `HOME`，记录型 registry），带变量时 `_cacache` 落共享目录（4 文件）、不带时落子进程 `~/.npm` | 已验证（自审轮补测） |
 | 验证 | 回归测试在 CI 条件下可证伪：删掉 `test/preload.ts` 的设置 → 2 fail；删掉 `environment.ts` 的设置 → 第三条 fail；还原 → 3 pass（自审轮发现 job 级 env 会把它变成恒真，故移除 job env） | 已验证 |
-| 验证 | CI run [47770205271](https://github.com/lihaokun/opencode/actions/runs/47770205271)（head 6a023ac11d，仍含 job env）：unit 六分片 + e2e 全绿；移除 job env 后的 head 见 PR checks | 已验证；移除 job env 后的 head 待 run |
+| 验证 | CI run [47770205271](https://github.com/lihaokun/opencode/actions/runs/47770205271)（head 6a023ac11d，仍含 job env）：unit 六分片 + e2e 全绿；移除 job env 后的 head 见 PR checks | 已验证 |
+| 验证 | CI run [47781977728](https://github.com/lihaokun/opencode/actions/runs/47781977728)（head cfd315647e，**无 job 级 env**，`NPM_CONFIG_CACHE` 透传生效）：unit 六分片 + e2e + exerciser 全绿；六分片 npm 缓存全部 primary-key 命中；linux job 403/213/299s、windows 805/641/1318s（含 setup） | 已验证 |
 | 验证 | 移除 job env 后 exerciser 本机冷缓存（新 `HOME`/`NPM_CONFIG_CACHE`，父进程未设 `NPM_CONFIG_AUDIT`）：`bun run test:httpapi` 三模式 × 209 scenario，0 fail / 0 timeout，154s | 已验证（自审轮） |
 
 ### 代码更新清单（增量）
