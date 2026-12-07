@@ -591,7 +591,11 @@ describe("installation (review round 2)", () => {
     Effect.gen(function* () {
       const { dir: binDir, restore } = withBinDir()
       try {
-        const lease = yield* Effect.promise(() => Flock.acquire(`upgrade:${path.resolve(binDir)}`))
+        // Same key derivation as the product: upgradeLockKey lower-cases on
+        // win32 and the CI tmp dir has upper-case letters (C:\Users\RUNNER~1\…).
+        // Batch 5 added the folding on the product side only — the windows
+        // shard caught the test holding a different lock.
+        const lease = yield* Effect.promise(() => Flock.acquire(`upgrade:${Installation.upgradeLockKey(binDir)}`))
         // Fork inside the test runtime so the upgrade has the same context
         // production code gets (Flock.effect carries a span).
         const fiber = yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1").pipe(Effect.forkScoped)
@@ -858,6 +862,19 @@ describe("installation (review round 2)", () => {
         : path.resolve("/home/u/.fcode/bin")
     expect(key).toBe(expected)
     expect(Installation.upgradeLockKey("/home/u/.fcode/bin/")).toBe(key)
+  })
+
+  // unit (windows 2/3) on head 87402638ae: the lock test pre-held
+  // `upgrade:${path.resolve(binDir)}` while the product had started to fold
+  // case — two different locks under C:\Users\RUNNER~1\…, so the upgrade
+  // never waited. Any test that pre-holds the product's lock must derive the
+  // key exactly like the product (source contract: the only Flock.acquire in
+  // this file goes through upgradeLockKey).
+  test("a test that pre-holds the upgrade lock derives the key like the product", () => {
+    const source = fs.readFileSync(import.meta.path, "utf8")
+    const acquires = source.match(/Flock\.acquire\(`upgrade:\$\{[^}]*\}`\)/g) ?? []
+    expect(acquires.length).toBeGreaterThan(0)
+    expect(acquires.every((expr) => expr.includes("Installation.upgradeLockKey("))).toBe(true)
   })
 
   // Independent audit R-16: the "replacement failed" message carries the fs
