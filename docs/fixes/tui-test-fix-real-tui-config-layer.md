@@ -73,7 +73,7 @@
 | 文档路径 | 要改什么 | 状态 |
 |---------|---------|------|
 | 本文件 | 复现/根因/方案/验证结果 | 本 PR |
-| issue #119 | 回复：裸调用归因修正（4 处而非 10 处；真实 cwd 来自 `runtime.test.ts`）+ preload spy 守卫被 `mock.restore()` 还原的证据 + 修复 | 待发（PR 开出后） |
+| issue #119 | 回复：裸调用归因修正（4 处而非 10 处；真实 cwd 来自 `runtime.test.ts`）+ preload spy 守卫被 `mock.restore()` 还原的证据 + 修复 | 已发（[评论](https://github.com/lihaokun/opencode/issues/119#issuecomment-7475070819)） |
 | `docs/devlog/2026-12-07-pr118-review-and-119.md`（在 PR #118 上） | 归因过程与度量；本 PR 自带 `docs/devlog/2026-12-07-tui-test-real-config-layer.md` | 已写（本 PR 补度量） |
 | `AGENTS.md` 无需改；本地 `CLAUDE.md`「已知限制」 | 回写教训（见 devlog） | 本地 |
 
