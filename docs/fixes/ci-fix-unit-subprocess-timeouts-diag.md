@@ -1,6 +1,6 @@
 # 修正方案 — unit 分片 CLI 子进程测试超时（#117）
 
-- 状态：根因已定位并本机复现；修复已实施（测试基建，不改产品代码）；**2026-12-07 评审轮按 reviewer 意见精简为核心修复**（见第九部分：移除常驻诊断、`NPM_CONFIG_CACHE` 透传、exerciser 自包含、新增回归测试）。首轮 CI（run 47053727761）：6 个 unit 分片零冻结；HttpApi exerciser 不走 test preload 仍吃 audit → 第二轮把 `NPM_CONFIG_AUDIT=false` 提到 job 级并修正 npm 缓存路径。第二轮 CI（run 47058836302，head 02dca460be）：**linux 三分片 + windows 3/3 全绿，exerciser 绿，六分片 trace 零冻结**；windows 残留两族与 #117 无关（windows 1/3 `shell-background` 10s——#93 同样的 3 个用例；windows 2/3 ShareNext——ModelsDev 真实网络请求，见文末 P4）
+- 状态：根因已定位并本机复现；修复已实施（测试基建，不改产品代码）；**2026-12-07 评审轮按 reviewer 意见精简为核心修复**（见第九部分：移除常驻诊断、`NPM_CONFIG_CACHE` 透传、exerciser 自包含、新增回归测试）；**同日自审轮移除冗余的 job 级 `NPM_CONFIG_AUDIT`**（它让回归测试在 CI 里恒真）。首轮 CI（run 47053727761）：6 个 unit 分片零冻结；HttpApi exerciser 不走 test preload 仍吃 audit → 第二轮把 `NPM_CONFIG_AUDIT=false` 提到 job 级并修正 npm 缓存路径。第二轮 CI（run 47058836302，head 02dca460be）：**linux 三分片 + windows 3/3 全绿，exerciser 绿，六分片 trace 零冻结**；windows 残留两族与 #117 无关（windows 1/3 `shell-background` 10s——#93 同样的 3 个用例；windows 2/3 ShareNext——ModelsDev 真实网络请求，见文末 P4）
 - 日期：2026-12-03
 - 对应 issue：[#117](https://github.com/lihaokun/opencode/issues/117)
 - workflow 路径：`docs/workflow.md` §7 bug-fix flow；修复分类：测试/CI 基建，不改变公共接口或 Agent 契约
@@ -34,7 +34,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 ## 第四部分：修复方案
 
 1. `packages/opencode/test/preload.ts`：`process.env["NPM_CONFIG_AUDIT"] = "false"`。子进程经 `{...process.env}` 继承，测试进程与 ACP 子进程的 audit 同时消失。
-2. `.github/workflows/test.yml`：job 级 `env: NPM_CONFIG_AUDIT: "false"`——首轮修复后 unit 六分片零冻结，但 HttpApi exerciser（`bun run test:httpapi`，不经过 test preload）在两次 attempt 各有一个不同的 30s scenario 超时（`vcs.diff.raw`、`command.list`），同一根因；再加 `Cache npm`（路径由 `npm config get cache` 解析；首版写成 `runner.temp/..` 指错目录），让每个新配置目录的剩余安装 IO 从 ~55s 降到 ~10s。
+2. `.github/workflows/test.yml`：~~job 级 `env: NPM_CONFIG_AUDIT: "false"`~~ **[已移除，2026-12-07 自审轮]**——它当初是为 HttpApi exerciser（`bun run test:httpapi`，不经过 test preload；首轮修复后两个 attempt 各超时一个 30s scenario）加的；评审轮让 `environment.ts` 自设之后 unit job 里再没有别的步骤跑 npm install，而它会把 `test/preload.test.ts` 的前两条断言在 CI 里变成恒真（实测：删掉 preload 行 + job env 在 → 3 pass）。现在 audit 只在两个消费点各设一次（`test/preload.ts`、exerciser 的 `environment.ts`）。另加 `Cache npm`（路径由 `npm config get cache` 解析；首版写成 `runner.temp/..` 指错目录）并把 `NPM_CONFIG_CACHE` 写入 `$GITHUB_ENV`，让每个新配置目录的剩余安装 IO 从 ~55s 降到 ~10s。
 3. ~~保留诊断 preload、junit reporter、runner shape、artifact 上传作为回归 tripwire~~ **[已废弃，2026-12-07 评审轮]**：reviewer 要求 PR 精简为核心修复，且常驻诊断自身有四个已复现问题（profiler 启动即开且健康分片永不 stop、`ps --ppid` 参数错排、`Profiler.stop` 无错误处理、`mkdir ../../ci-diag` 越界 + artifact 名缺 `run_attempt`）。诊断代码已整体移除；定位时它产出的证据链保留在本文第二部分。复发时的重加要点：profiler 改为观察到首个 ≥5s 空隙后再 start（不要常驻）、孙进程查询用 `ps --ppid p1,p2`（逗号分隔）、`Profiler.stop` 回调处理 `err` 并给 Promise 加 `.catch`、输出目录用 `$GITHUB_WORKSPACE` 绝对路径、artifact 名带 `-${{ github.run_attempt }}`。
 
 不改：测试集合、任何超时预算、`--max-concurrency`、turbo 调度、产品代码。
@@ -106,7 +106,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 ### 修正方案
 
 1. **移除常驻诊断**：删 `packages/opencode/test/ci-diag-preload.ts`；`test.yml` 删 `DIAG`/`DIAG_FLAGS`/`--preload`/junit reporter、`Upload unit diagnostics` 步骤、`Report runner shape` 步骤；删 `.gitignore` 的 `/ci-diag`。根因已定位，按 reviewer 意见不留 tripwire；本文档保留"若复发如何重新加诊断"的说明（探针做法、ps 正确形式、artifact 名带 attempt、profiler 应 lazy start）。
-2. **`NPM_CONFIG_CACHE` 透传**：`Locate npm cache` 步骤同时 `echo "NPM_CONFIG_CACHE=$dir" >> "$GITHUB_ENV"`，让测试进程与所有 CLI 子进程（`HOME` 被覆写）统一命中 `Cache npm`。Windows 路径含反斜杠，`$GITHUB_ENV` 原样透传。
+2. **`NPM_CONFIG_CACHE` 透传**：`Locate npm cache` 步骤同时 `echo "NPM_CONFIG_CACHE=$dir" >> "$GITHUB_ENV"`，让测试进程与所有 CLI 子进程（`HOME` 被覆写）统一命中 `Cache npm`。Windows 路径含反斜杠，`$GITHUB_ENV` 原样透传。实测走真实产品路径（`bun run src/index.ts acp` 子进程，全新 `HOME`，记录型 registry）：带 `NPM_CONFIG_CACHE` → 子进程的 `_cacache` 写进共享目录、`~/.npm` 零文件；不带 → 写进子进程自己的 `~/.npm`、共享目录零文件。
 3. **exerciser 自包含**：`packages/opencode/test/server/httpapi-exercise/environment.ts` 顶部 `process.env.NPM_CONFIG_AUDIT = "false"`。
 4. **回归测试**：新增 `packages/opencode/test/preload.test.ts`（镜像 core）：(a) `expect(process.env.NPM_CONFIG_AUDIT).toBe("false")`；(b) `NpmConfig.load(dir)` 解析出 `audit === false`。exerciser 的 `environment.ts` 不能被单测 import（它在模块顶层改 `XDG_*`/`OPENCODE_DB`，bun 又把整个 shard 跑在一个进程里，会污染后续测试）→ 用子进程 `bun -e "await import('<environment.ts>'); console.log(process.env.NPM_CONFIG_AUDIT)"` 断言输出 `false`。
 5. **PR 标题**改为 `fix(test): …`。
@@ -126,14 +126,17 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | 回归 | 同文件：子进程 import `httpapi-exercise/environment.ts` 后输出 `AUDIT=false`（子进程 env 先 strip 该变量，避免从 preload 继承造成假绿） | 已加（本 PR） |
 | falsify | 去掉 preload 的 `NPM_CONFIG_AUDIT=false` → 前两条 RED（1 pass / 2 fail）；去掉 `environment.ts` 的设置 → 第三条 RED（`AUDIT=undefined`）；还原 → 3 pass | 已验证 |
 | 验证 | 本机冷缓存（新 `HOME` + `NPM_CONFIG_CACHE`）+ CI 同命令行完整 shard 1/2/3：1323+1061+1905 pass / 0 fail，212/106/192s | 已验证 |
-| 验证 | CI：linux 三分片 + exerciser 绿 | 待 run |
+| 验证 | `NPM_CONFIG_CACHE` 透传（无自动化守卫，CI 基建）：真实 CLI 子进程（`bun run src/index.ts acp`，全新 `HOME`，记录型 registry），带变量时 `_cacache` 落共享目录（4 文件）、不带时落子进程 `~/.npm` | 已验证（自审轮补测） |
+| 验证 | 回归测试在 CI 条件下可证伪：删掉 `test/preload.ts` 的设置 → 2 fail；删掉 `environment.ts` 的设置 → 第三条 fail；还原 → 3 pass（自审轮发现 job 级 env 会把它变成恒真，故移除 job env） | 已验证 |
+| 验证 | CI run [47770205271](https://github.com/lihaokun/opencode/actions/runs/47770205271)（head 6a023ac11d，仍含 job env）：unit 六分片 + e2e 全绿；移除 job env 后的 head 见 PR checks | 已验证；移除 job env 后的 head 待 run |
+| 验证 | 移除 job env 后 exerciser 本机冷缓存（新 `HOME`/`NPM_CONFIG_CACHE`，父进程未设 `NPM_CONFIG_AUDIT`）：`bun run test:httpapi` 三模式 × 209 scenario，0 fail / 0 timeout，154s | 已验证（自审轮） |
 
 ### 代码更新清单（增量）
 
 | 文件 | 改动 | 状态 |
 |---|---|---|
 | `packages/opencode/test/ci-diag-preload.ts` | 删除 | 已改（本 PR） |
-| `.github/workflows/test.yml` | 删诊断步骤/flags（`Run unit tests` 回到 dev 版本）；`NPM_CONFIG_CACHE` 写入 `$GITHUB_ENV` | 已改（本 PR） |
+| `.github/workflows/test.yml` | 删诊断步骤/flags（`Run unit tests` 回到 dev 版本）；`NPM_CONFIG_CACHE` 写入 `$GITHUB_ENV`；自审轮移除 job 级 `NPM_CONFIG_AUDIT` | 已改（本 PR） |
 | `.gitignore` | 删 `/ci-diag`（文件回到 dev 版本） | 已改（本 PR） |
 | `packages/opencode/test/server/httpapi-exercise/environment.ts` | `NPM_CONFIG_AUDIT=false` | 已改（本 PR） |
 | `packages/opencode/test/preload.test.ts` | 新增回归 | 已加（本 PR） |
