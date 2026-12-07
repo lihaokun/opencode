@@ -38,6 +38,15 @@ describe("parseVersion", () => {
 
   // Review P2-2: fork-release.yml accepts -beta.0 (k is (0|[1-9][0-9]*)), so a
   // beta numbered 0 is a beta, not a stable equal to the release it leads to.
+  // Independent audit R-16: two-digit beta numbers order numerically, not
+  // lexically (beta.10 > beta.9); the random sweep only reaches this pair by
+  // chance, so it is also pinned directly.
+  it("orders beta numbers numerically across digit widths", () => {
+    expect(compareVersion(v("1.18.31-fmv3-beta.10"), v("1.18.31-fmv3-beta.9"))).toBe(1)
+    expect(compareVersion(v("1.18.31-fmv3-beta.100"), v("1.18.31-fmv3-beta.99"))).toBe(1)
+    expect(compareVersion(v("1.18.31-fmv10"), v("1.18.31-fmv9"))).toBe(1)
+  })
+
   it("parses beta.0 as a beta channel version", () => {
     accept("v1.18.31-fmv3-beta.0", { generation: 3, ordinal: 0, channel: "beta", betaNumber: 0 })
     expect(compareVersion(v("1.18.31-fmv3"), v("1.18.31-fmv3-beta.0"))).toBe(1)
@@ -46,7 +55,14 @@ describe("parseVersion", () => {
   // Review round 2 (P1-10): no leading zeros anywhere — semver.major used to
   // throw on a baseline the parser still accepted.
   it("rejects leading zeros in every segment", () => {
-    for (const bad of ["01.18.31-fmv2", "1.018.31-fmv2", "1.18.031-fmv2", "1.18.31-fmv02", "1.18.31-fmv2.01", "1.18.31-fmv2-beta.01"]) {
+    for (const bad of [
+      "01.18.31-fmv2",
+      "1.018.31-fmv2",
+      "1.18.031-fmv2",
+      "1.18.31-fmv02",
+      "1.18.31-fmv2.01",
+      "1.18.31-fmv2-beta.01",
+    ]) {
       expect(parseVersion(bad)).toBeUndefined()
       expect(parseVersion("v" + bad)).toBeUndefined()
     }
@@ -116,7 +132,7 @@ describe("compareVersion", () => {
       state ^= state >>> 17
       state ^= state << 5
       state >>>= 0
-      return Math.floor((state >>> 8) / (2 ** 24) * n)
+      return Math.floor(((state >>> 8) / 2 ** 24) * n)
     }
   }
   const randVersion = (next: (n: number) => number): ForkVersion => {

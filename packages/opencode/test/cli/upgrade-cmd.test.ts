@@ -40,13 +40,23 @@ async function run(options: { latestFails?: boolean; latest?: string; version?: 
   if (code !== 0) throw new Error(`probe exited ${code}\n${stdout}\n${stderr}`)
   // prompts writes its UI to stdout too; the probe's record is the last
   // non-empty line (the outro leaves trailing blank lines).
-  const lines = stdout.split("\n").map((line) => line.trim()).filter((line) => line.length > 0)
+  const lines = stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
   const parsed: unknown = JSON.parse(lines.at(-1) ?? "")
   if (typeof parsed !== "object" || parsed === null || !("calls" in parsed) || !("uncaught" in parsed)) {
-    throw new Error(`probe printed an unexpected shape: ${JSON.stringify(stdout).slice(0, 400)} / stderr ${JSON.stringify(stderr).slice(0, 200)}`)
+    throw new Error(
+      `probe printed an unexpected shape: ${JSON.stringify(stdout).slice(0, 400)} / stderr ${JSON.stringify(stderr).slice(0, 200)}`,
+    )
   }
   const { calls, uncaught } = parsed as Record<string, unknown>
-  return { calls: Array.isArray(calls) ? calls.map(String) : [], uncaught: typeof uncaught === "string" ? uncaught : undefined, stdout, stderr }
+  return {
+    calls: Array.isArray(calls) ? calls.map(String) : [],
+    uncaught: typeof uncaught === "string" ? uncaught : undefined,
+    stdout,
+    stderr,
+  }
 }
 
 describe("cli/cmd/upgrade (manual command)", () => {
@@ -65,6 +75,20 @@ describe("cli/cmd/upgrade (manual command)", () => {
     expect(result.calls).toEqual(["method", "latest:beta"])
     expect(result.stderr + result.stdout).toContain("newer than the latest release")
     expect(result.stderr + result.stdout).not.toContain("already installed")
+  })
+
+  test("a newer latest is installed through the curl method", async () => {
+    const result = await run({ version: "1.18.31-fmv8", latest: "1.18.31-fmv9" })
+    expect(result.uncaught).toBeUndefined()
+    expect(result.calls).toEqual(["method", "latest:stable", "upgrade:curl:1.18.31-fmv9"])
+  })
+
+  test("an explicit target is installed as given (downgrade allowed), its v prefix stripped", async () => {
+    const result = await run({ version: "1.18.31-fmv9", latest: "1.18.31-fmv9", target: "v1.18.31-fmv2.1" })
+    expect(result.uncaught).toBeUndefined()
+    // latest() is still consulted (the running version is a stable here, so
+    // the stable channel); the explicit target wins and is installed as given.
+    expect(result.calls).toEqual(["method", "latest:stable", "upgrade:curl:1.18.31-fmv2.1"])
   })
 
   test("the exact running version is skipped as already installed", async () => {

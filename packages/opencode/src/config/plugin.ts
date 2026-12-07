@@ -66,11 +66,15 @@ export async function resolvePluginSpec(
 // round 2, P1-1/P1-2: the global config is merged under its directory, a
 // project-root opencode.json may point into ./.opencode/, and
 // OPENCODE_CONFIG_CONTENT is merged with a literal source).
-//   - file:// URL: already normalized by resolvePluginSpec for file-backed configs.
-//   - bare/relative spec that was never normalized (OPENCODE_CONFIG_CONTENT,
-//     remote config): the loader falls back to cwd, so the gate does too. A
-//     relative spec merged under a directory source (the global config) or a
-//     file source resolves against that directory / the file's directory.
+//   - file:// URL: normalized by resolvePluginSpec for every file-backed config.
+//   - absolute path: as is.
+//   - bare/relative spec: only two producers exist — OPENCODE_CONFIG_CONTENT
+//     and remote configs (the loader resolves those against cwd) and the
+//     global config, which is merged under its DIRECTORY. A relative spec
+//     under a FILE source cannot occur (loadFile → resolvePluginSpec already
+//     turned it into a file:// URL); the first version guessed file-vs-dir
+//     from `path.extname(source)`, which mis-resolved dotted directories and
+//     extensionless files (independent audit R-8). Fail closed: undefined.
 //   - npm spec: undefined (needs no local SDK).
 export function pluginFilePath(spec: string, source: string): string | undefined {
   if (!isPathPluginSpec(spec)) return undefined
@@ -82,25 +86,32 @@ export function pluginFilePath(spec: string, source: string): string | undefined
     }
   }
   if (path.isAbsolute(spec) || /^[A-Za-z]:[\\/]/.test(spec)) return path.resolve(spec)
-  // Never normalized: OPENCODE_CONFIG_CONTENT and remote configs skip
-  // resolveLoadedPlugins, and the global config is merged under its directory.
-  // Mirror the loader's fallback: relative to cwd for the content/remote
-  // sources, relative to the declaring file's directory otherwise (a
-  // directory source is used as is).
   if (source === "OPENCODE_CONFIG_CONTENT" || /^https?:\/\//.test(source)) return path.resolve(process.cwd(), spec)
-  const base = path.extname(source) ? path.dirname(source) : source
-  return path.resolve(base, spec)
+  // Every path-backed config goes through loadFile → resolvePluginSpec, which
+  // turns a relative spec into an absolute file:// URL before it reaches an
+  // Origin — whether the origin is later merged under a file or a directory
+  // source. A relative spec with a plain-path source is therefore a shape the
+  // loader would not resolve from this directory either: fail closed.
+  return undefined
 }
+
+// Comparisons on win32 (and, defensively, on macOS) fold case: NTFS and APFS
+// are case-insensitive and the two sides come from different strings (the env
+// value / cwd for the dir, the config file's path for the spec), so a case
+// difference must not read as "outside" while the plugin still loads
+// (independent audit R-9).
+const foldCase = (value: string) =>
+  process.platform === "win32" || process.platform === "darwin" ? value.toLowerCase() : value
 
 // True when at least one of `origins` is a plugin file inside `dir`'s subtree.
 // Both sides go through path.resolve so a trailing slash on OPENCODE_CONFIG_DIR
 // (passed through raw by ConfigPaths.directories) compares equal.
 export function pluginFileUnder(dir: string, origins: readonly Origin[]): boolean {
-  const root = path.resolve(dir)
+  const root = foldCase(path.resolve(dir))
   return origins.some((origin) => {
     const file = pluginFilePath(pluginSpecifier(origin.spec), origin.source)
     if (file === undefined) return false
-    const resolved = path.resolve(file)
+    const resolved = foldCase(path.resolve(file))
     return resolved === root || resolved.startsWith(root + path.sep)
   })
 }

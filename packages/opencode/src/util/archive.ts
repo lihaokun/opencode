@@ -18,11 +18,16 @@ export function expandArchiveCommand(zipPath: string, destDir: string) {
 export async function extractZip(zipPath: string, destDir: string) {
   if (process.platform === "win32") {
     const shell = which("pwsh.exe") ?? "powershell.exe"
-    const result = await Process.run([shell, "-NoProfile", "-NonInteractive", "-Command", expandArchiveCommand(zipPath, destDir)], {
-      nothrow: true,
-    })
+    const result = await Process.run(
+      [shell, "-NoProfile", "-NonInteractive", "-Command", expandArchiveCommand(zipPath, destDir)],
+      {
+        nothrow: true,
+      },
+    )
     if (result.code !== 0) {
-      throw new Error(result.stderr.toString().trim() || result.stdout.toString().trim() || `Expand-Archive exited ${result.code}`)
+      throw new Error(
+        result.stderr.toString().trim() || result.stdout.toString().trim() || `Expand-Archive exited ${result.code}`,
+      )
     }
     return
   }

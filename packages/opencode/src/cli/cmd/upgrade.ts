@@ -20,7 +20,9 @@ export const UpgradeCommand = {
     UI.empty()
     prompts.intro("Upgrade")
     const method = await Installation.method().catch((error: unknown) => {
-      prompts.log.error(`cannot determine the installation method: ${error instanceof Error ? error.message : String(error)}`)
+      prompts.log.error(
+        `cannot determine the installation method: ${error instanceof Error ? error.message : String(error)}`,
+      )
       prompts.outro("Done")
       return undefined
     })

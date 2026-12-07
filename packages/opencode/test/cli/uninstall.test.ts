@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { cleanShellConfig, getShellConfigFile } from "../../src/cli/cmd/uninstall"
+import { cleanShellConfig, getShellConfigFile, getShellConfigFiles } from "../../src/cli/cmd/uninstall"
 
 // getShellConfigFile resolves the profile candidates from Global.Path.home
 // (OPENCODE_TEST_HOME aware) and XDG_CONFIG_HOME. The profile is placed at
@@ -80,13 +80,44 @@ describe("uninstall shell config cleaning", () => {
     })
   })
 
-  // Review round 2 (P1-11): the marker block is two lines — the PATH command
-  // under `# fcode` goes whatever directory it names (fm-install.py
-  // --install-dir ~/.local/bin writes that path).
-  test("removes the PATH line under the marker even when it names another directory", async () => {
-    await withProfile('export PATH="$HOME/.local/bin:$PATH"\n# fcode\nexport PATH=/home/u/.local/bin:"$PATH"\n', async (file) => {
+  // Review round 2 (P1-11) → independent audit R-5 / decision D-C (oracle
+  // revised): the first fix removed whatever PATH command followed the
+  // marker, which also ate a user's own PATH line under their own bare
+  // `# fcode` comment. Uninstall now only recognises the installer's default
+  // directory (~/.fcode/bin); a `--install-dir` line names a directory it
+  // never knew and is left for the user (documented in FORK_INSTALL.md).
+  test("leaves the marker block alone when its PATH line names another directory (--install-dir)", async () => {
+    const content = 'export PATH="$HOME/.local/bin:$PATH"\n# fcode\nexport PATH=/home/u/.local/bin:"$PATH"\n'
+    await withProfile(content, async (file) => {
+      expect(await getShellConfigFile()).toBeNull()
       await cleanShellConfig(file)
-      expect(fs.readFileSync(file, "utf8")).toBe('export PATH="$HOME/.local/bin:$PATH"\n')
+      expect(fs.readFileSync(file, "utf8")).toBe(content)
+    })
+  })
+
+  // R-5: a bare marker comment followed by the user's own PATH line is not
+  // fcode's — neither claimed nor rewritten.
+  test("does not claim or rewrite a profile whose marker is a bare comment over the user's own PATH line", async () => {
+    const content = 'export EDITOR=vim\n# fcode\nexport PATH="$HOME/bin:$PATH"\n'
+    await withProfile(content, async (file) => {
+      expect(await getShellConfigFile()).toBeNull()
+      await cleanShellConfig(file)
+      expect(fs.readFileSync(file, "utf8")).toBe(content)
+    })
+  })
+
+  // R-5: every candidate carrying a block is cleaned, not only the first.
+  test("cleans every candidate that carries a block, not just the first", async () => {
+    await withProfile(other + fcodeBlock, async (file) => {
+      // A second candidate: the XDG bash rc (4th in the bash list).
+      const xdg = path.join(process.env.XDG_CONFIG_HOME!, "bash", ".bashrc")
+      fs.mkdirSync(path.dirname(xdg), { recursive: true })
+      fs.writeFileSync(xdg, "# fcode\nfish_add_path --prepend /home/u/.fcode/bin\n" + other)
+      const files = await getShellConfigFiles()
+      expect(files.sort()).toEqual([file, xdg].sort())
+      for (const candidate of files) await cleanShellConfig(candidate)
+      expect(fs.readFileSync(file, "utf8")).toBe(other)
+      expect(fs.readFileSync(xdg, "utf8")).toBe(other)
     })
   })
 

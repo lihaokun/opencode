@@ -235,12 +235,14 @@ yield* Effect.scoped(Effect.gen(function* () { yield* Flock.effect(lockKey); …
 ```ts
 // 解析后的 spec：file:// URL（文件型配置已规范化）或仍是相对路径（CONFIG_CONTENT / 远程配置）
 // 返回插件文件绝对路径；npm spec 返回 undefined
+// （2026-12-04 独立审查 R-8/D-K 修订：原稿按 isFilePath(source) 分流；实现中相对 spec 只有两个
+//  产出源——CONFIG_CONTENT/远程（loader 按 cwd 兜底）——其余一律 fail-closed，不猜 source 是文件还是目录）
 function pluginFilePath(spec: string, source: string): string | undefined
   if (!isPathPluginSpec(spec)) return undefined
-  if (spec.startsWith("file://")) return fileURLToPath(spec)
-  // 未规范化的相对路径：按 loader 的兜底规则（cwd）解析；source 是文件时按其目录（与 resolvePluginSpec 一致）
-  const base = isFilePath(source) ? path.dirname(source) : process.cwd()
-  return path.resolve(base, spec)
+  if (spec.startsWith("file://")) return fileURLToPath(spec)        // 解析失败 → undefined
+  if (path.isAbsolute(spec) || /^[A-Za-z]:[\\/]/.test(spec)) return path.resolve(spec)
+  if (source === "OPENCODE_CONFIG_CONTENT" || /^https?:\/\//.test(source)) return path.resolve(process.cwd(), spec)
+  return undefined
 
 function pluginUnder(dir: string, origins: Origin[]): boolean
   const root = path.resolve(dir) + path.sep
@@ -338,20 +340,18 @@ if (written === 0) { rm; fail("download was empty") }
 ### 5.1 门禁（D-1）
 
 - **根因消除**：谓词从「配置文件 ∈ dir」改为「插件文件 ∈ dir 子树」，与 ESM 解析规则一一对应（loader `import(entry)`，`npm.install(dir)` → `<dir>/node_modules`）。四种漏装来源在几何判据下统一成立：全局配置的 spec 已是 `file://…/.config/fcode/x.ts` → 在 `Global.Path.config` 子树内 ✓；项目根声明 `./.opencode/x.ts` → 规范化为 `<root>/.opencode/x.ts` → 在 `<root>/.opencode` 子树内 ✓；`OPENCODE_CONFIG`/`TUI_CONFIG` 单文件同理；`CONFIG_CONTENT` 的相对 spec 按 cwd 解析（loader 兜底规则一致）→ 落在哪个 dir 子树就装哪 ✓，其 origins 在循环前预读 → 门禁能看到 ✓。
-- **不变量 I-gate 保持**：`装 ⇔ ∃ 将被加载的插件文件 ∈ dir 子树`。`⇐` 由谓词；`⇒` 需 origins 集合 = loader 的输入集合：server 侧 `cfg.plugin_origins` 由同一个 `mergePluginOrigins` 累积（循环末尾自动发现 + 各配置源），门禁读取时机在「本 dir 的配置文件与自动发现已合并、后续 dir 的尚未合并」——后续 dir 声明的插件若落在**当前** dir 子树（跨目录引用）会漏。**边界如实声明**：跨 dir 引用（`.opencode/A/opencode.json` 声明 `../B/x.ts`）不在覆盖内；与 PR 原版相同的边界，记入设计文档。
+- **不变量 I-gate 保持**：`装 ⇔ ∃ 将被加载的插件文件 ∈ dir 子树`。`⇐` 由谓词；`⇒` 需 origins 集合 = loader 的输入集合：server 侧 `cfg.plugin_origins` 由同一个 `mergePluginOrigins` 累积（循环末尾自动发现 + 各配置源），门禁在**第二遍**对完整的 origins 集合求值（2026-12-04 独立审查 R-4/D-B 修订：第 1 批把门禁留在合并循环内，`directories` 有固定顺序、`OPENCODE_CONFIG_DIR` 永远最后，「后处理的配置声明指向先处理目录」这一方向会漏；现在配置合并与自动发现扫描先全部完成，再逐目录门禁+安装）。跨目录引用两个方向都成立：插件文件落在哪个目录就装进哪个。
 - **无回归**：现有 5 个门禁用例（`config.test.ts:1169-1287`、`tui.test.ts:934-940`）全部在新谓词下成立（fixture 的插件文件都在 `OPENCODE_CONFIG_DIR` 子树内或明确在外）；symlink 用例：`pluginUnder` 用 `path.resolve`（不解析 symlink），symlink 文件本身在 dir 内 ✓。
 
 ### 5.2 并发（D-3）
 
 - **根因消除**：临界区互斥由 `Flock` 保证（mkdir 原子 + 心跳）；staging 隔离由 `mkdtemp` 保证。两者独立：无锁时两进程各自完整 staging，rename 到同目标后者覆盖前者（终态完整）；无 mkdtemp 时锁已排除并发，但强杀残留仍可能被复用（`mkdir recursive` 不报错）→ 所以两者都要。
 - **不变量**：`任一时刻 binDir/fcode 要么旧要么新`（I_2）在并发下成立：锁内才 rename；`.old` 回滚（D-4）补齐 Windows 主二进制。
-- **无回归**：`Flock` 依赖 `Global.Path.state`（已由 `global.ts:33` 初始化；测试 preload 隔离）；`installation.test.ts` 的 layer 需加 `Flock` 无需——`Flock.effect` 是纯函数（用 `setGlobal` 的全局 state），不加 layer 依赖。
+- **无回归**：`Flock` 依赖 `Global.Path.state`（已由 `global.ts:33` 初始化；测试 preload 隔离）；`installation.test.ts` 的 layer 无需加 `Flock`——`Flock.effect` 是纯函数（用 `setGlobal` 的全局 state），不加 layer 依赖。
 
 ### 5.3 `downloadToFile`（4.5）
 
 - **无回归**：happy path 行为不变（`write` 同步返回 number 时 `await` 无开销）；背压恢复（`mapEffect` 串行）。流式摘要（D-7）的正确性依赖同一前提：摘要输入 = 流字节 = 落盘字节，由「写盘三通道」保证（任何丢失都是 typed failure 而非静默）。
-- **无回归**：happy path 行为不变（`write` 同步返回 number 时 `await` 无开销）；背压恢复（`mapEffect` 串行）。
-
 ### 5.4 park 回滚（D-4）
 
 - **根因消除**：不可自愈状态「`binDir` 无 fcode.exe」由两条消除：失败后 `rename(.old → live)` 恢复；启动时若 live 缺失而 `.old` 存在先恢复再 park。回滚本身可失败（Windows 持锁）——失败则报原错误 + `; the previous executable was kept as fcode.exe.old`，用户仍可用安装器恢复；比「删空」严格更好。
@@ -386,14 +386,14 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | 回归 | T-9 `version-compare.test`：六种前导零（基线三段 / fmv / .M / beta.k，各带与不带 v）→ undefined；`0` 本身合法（`fmv0`、`.0`、`beta.0`）。`getReleaseType` 改收 `ForkVersion`（类型层面不再可能传原始串） | 已加 |
 | 回归 | T-10 `uninstall.test`：`# fcode` + `export PATH=~/.local/bin` 块整块删；`.fcode-tools/bin` 行保留；`# fcode-custom` 不被认领 | 已加（3 用例；RED 已验证：对 HEAD 版 `uninstall.ts` 跑新用例，`~/.local/bin` 行未被删、`.fcode-tools` 行被删、lookalike 被认领） |
 | 修改 | T-11 `version-compare.test` 随机 sweep：新 PRNG + sanity（≥20 beta、≥20 stable、betaNumber 含 0 与两位数） | 已改（随第 2 批，`884b470d45`：xorshift32 取高 16 位；sanity 断言采样含 ≥20 beta、≥20 stable、betaNumber 含 0 与两位数；同前缀 stable/beta 对由采样派生——随机同前缀对约 1/3000 概率，原 `stableOverBeta` 分支从未执行） |
-| 修改 | T-12 `installation.test` fixture 平台映射 + `:232`/`:244` 用 `withBinDir()` | 已改（随第 2 批，`884b470d45`：`fakeReleaseHandler` 用与 `assetName()` 同一映射（darwin/windows/linux）；`:232`/`:244`（reviewed head 的 `fails when the checksum entry is missing` / `…checksums file cannot be downloaded`）改用 `withBinDir()`，不再写 `dirname(execPath)`） |
-| 修改 | T-13 `uninstall.test`：profile 放 `<Global.Path.home>/.bashrc` | 已改（`withProfile` 写 `<tmp home>/.bashrc` + `OPENCODE_TEST_HOME` + `XDG_CONFIG_HOME=<tmp>/xdg-config`；`getShellConfigFile` 改读 `Global.Path.home`。falsify：换回 `os.homedir()` 的旧实现 → 8 用例全 RED——旧实现不看 `OPENCODE_TEST_HOME`，测试会读写**真实** home 的 profile） |
+| 修改 | T-12 `installation.test` fixture 平台映射 + `:232`/`:244` 用 `withBinDir()` | **第 2 批只做了前半**（`fakeReleaseHandler` 平台映射，`884b470d45`）；后半（两用例 `withBinDir()`）当时**误记为已改**——独立审查 R-1 发现两用例仍无隔离、在真实 `~/.bun/bin` 下建 staging。第 5 批补上（`withBinDir()` + 源码契约「每个调 `upgrade()` 的用例都隔离 execPath」+ `afterAll` 泄漏检查；falsify：去掉一处隔离 → 契约用例 RED） |
+| 修改 | T-13 `uninstall.test`：profile 放 `<Global.Path.home>/.bashrc` | 已改（`withProfile` 写 `<tmp home>/.bashrc` + `OPENCODE_TEST_HOME` + `XDG_CONFIG_HOME=<tmp>/xdg-config`；`getShellConfigFile` 改读 `Global.Path.home`。falsify：换回 `os.homedir()` 的旧实现 → 经 `withProfile`/`getShellConfigFile` 的用例 RED（独立审查更正：是 5 条不是 8 条，另 3 条与 home 无关）——旧实现不看 `OPENCODE_TEST_HOME`，测试会读写**真实** home 的 profile） |
 | 新增 | T-14 `httpapi-global.test`：200 成功用例恢复 + 带 `v` target 成功 | 已加（随第 2 批，`884b470d45`：`for (const target of ["9.9.9", "v9.9.9"])` → 200；500 用例的 target 改 `8.8.8`，不再依赖被 strip 掉的 `v`） |
 | 新增 | T-15 `env-alias.test`：扫描 `runtime-flags.ts`；`FCODE_PURE` 生效 | 已加（`covers every runtime-flags.ts key …` + `copies FCODE_PURE to OPENCODE_PURE`（子进程，断言 `process.env` 与 `Flag.OPENCODE_PURE` 两读点）；RED 已验证：改 EXCLUDED 前三条用例同时 RED；falsify：删 `FCODE_PURE` 行 → 3 RED，把 `AUTO_SHARE` 目标改名 → runtime-flags 扫描 + 悬空检查 2 RED） |
 | 新增 | T-16 `test/cli/upgrade-cmd.test.ts` + `upgrade-cmd-probe.ts`（子进程）：`latest()` 抛 → 输出含错误文案、`uncaught` 为 null、不含 `Unexpected error`；beta 运行版本新于 latest → `newer than the latest release`、不调 `upgrade`；同版本 → `already installed`。falsify（HEAD 版 cmd）→ 2 RED | 已加 |
 | 新增 | T-17 `installation.test`：顶层目录数 ≠ 1 → `exactly one directory` 错误列出内容（fixture：tar 内两个顶层目录）；大写 hex sums 被接受 | 已加 |
 | 新增 | T-18 `installation.test`：列表含 `draft: true` 的最大 tag → 仍选非 draft 的最大 beta | 已加（并入 beta channel 用例） |
-| 新增 | T-19：摘要来自下载流——不再有 `arrayBuffer()` 二次读取（源码契约：`grep arrayBuffer` 为 0）；happy-path 与 checksum-mismatch 用例的 oracle 不变即证明流式摘要正确 | 已加（契约级 + 既有用例） |
+| 新增 | T-19：摘要来自下载流——不再有 `arrayBuffer()` 二次读取；happy-path 与 checksum-mismatch 用例的 oracle 不变即证明流式摘要正确 | **无独立测试**（独立审查更正：原文写「源码契约 grep 为 0」但没有这样的用例）；由既有 happy-path / mismatch 用例覆盖——摘要若算错，这两条必有一条红 |
 | 新增 | T-20 `installation.test`：happy path 断言 `package.json` **不存在**（原断言反转，oracle 修订随 D-8） | 已加 |
 
 **oracle 修订说明（T-1h，须 reviewer 知情）**：两个第一轮写的正例 fixture 都把插件文件放在 configDir **外**、靠声明路径引用，然后断言「装进 configDir」——这只在旧谓词（按声明文件位置）下成立，而旧谓词正是本轮要修的根因。按 D-1 的新语义，这两个 fixture 的正确期望是「不装」，所以一个改为负例（config）、一个把文件移入 configDir 保持正例（tui）。这是 oracle 随契约修订，不是为过测试改用例（workflow §5.4 / 「分阶段实施门禁与 fixture 冲突」条）。
@@ -413,13 +413,14 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `packages/opencode/src/util/archive.ts` | `expandArchiveCommand`（新，导出供测）、`extractZip` | `-LiteralPath` + `'`→`''`；`pwsh.exe` 优先；非零退出透出 stderr | 已改 |
 | `packages/opencode/src/cli/upgrade.ts` | `:26` | `getReleaseType(current, parsed)` | 已改 |
 | `packages/opencode/src/cli/cmd/upgrade.ts` | `:22`/`:31`/`:46-47` | `method()`/`latest()` 失败 → `prompts.log.error` + outro；`compare<0` → `newer than the latest release` | 已改 |
+| `packages/opencode/src/cli/cmd/{github.handler,debug/index,pr,run/splash}.ts`、`test/lib/cli-process.ts`、`test/cli/help/help-snapshots.test.ts`（第 4 批，独立审查补列） | 横幅/提示里残留的 `opencode` 字面量；harness 注释随 serve 横幅 | 已改（`967bf157c1`） |
 | `packages/opencode/src/cli/cmd/uninstall.ts` | `ownsProfile`/`getShellConfigFile`/`cleanShellConfig` | `ownsProfile` 行级（`# fcode` 行 / `export PATH=` 含 `/.fcode/bin`）；`Global.Path.home`；标记块语义：`# fcode` 下一行若是 PATH 命令则删（任意目录，安装器写什么删什么）；独立 PATH 行仅当含 `/.fcode/bin` 才删 | 已改 |
 | `packages/opencode/src/server/routes/instance/httpapi/handlers/global.ts` | `upgrade` `:97` | strip `v`（falsify → 200+v 用例 RED） | 已改（✚a） |
 | `packages/opencode/src/installation/version-compare.ts` | `BASELINE`/`NUM` | 全段无前导零（三处文法对齐） | 已改 |
 | `packages/opencode/src/env-alias.ts` + `test/cli/env-alias.test.ts` | 表 + EXCLUDED | `FCODE_PURE` 入表（63 键）；`OPENCODE_PURE` 移出 EXCLUDED；新增 runtime-flags.ts 对齐扫描；`run()` 的 env 改为 `Record<string, string \| undefined>`（去掉两处 `as unknown as string`）；P2-4 的 `else` 风格：`installation.test.ts`（`withProcessEnv` → `setProcessEnv` helper；win32 分支改 guard clause）、`uninstall.test.ts`（`setEnv` helper）——`config.test.ts`/`tui.test.ts` 里的 `else` 是 dev 既有 helper，未动 | 已改 |
 | `.github/workflows/fork-release.yml` | `:82` | 基线三段 + `fmv` 段均 `(0|[1-9][0-9]*)`；bash `[[ =~ ]]` 实测 14 个历史 fork tag 全部仍接受、3 种前导零形态拒绝 | 已改 |
 | `packages/opencode/script/build.ts` | `:182` | `as any` → `as Bun.Build.CompileTarget`（仍是断言：`bunTarget` 由字符串拼出，但类型面收窄到合法字面量并集） | 已改 |
-| 测试 | 第六部分 T-1…T-20 | | 全部已改（T-1…T-14/T-16…T-20 随第 1–3 批；T-15 随第 4 批）。另：T-7 `archive.test.ts` 在第 3 批推送后的 Windows CI 上 RED（输入是 POSIX 路径、被 win32 `path.resolve` 重新挂到盘符下）——fixture 改为用宿主 `path` 构造，与产品调用同形；不是 oracle 修订，是用例自身的平台假设错误 |
+| 测试 | 第六部分 T-1…T-20 + 第 5 批 6' 清单 | | 全部已改（T-1…T-14/T-16…T-20 随第 1–4 批，T-12 后半随第 5 批）。另：T-7 `archive.test.ts` 在第 3 批推送后的 Windows CI 上 RED（输入是 POSIX 路径、被 win32 `path.resolve` 重新挂到盘符下）——fixture 改为用宿主 `path` 构造，与产品调用同形；不是 oracle 修订，是用例自身的平台假设错误 |
 
 ## 第八部分：文档更新清单
 
@@ -528,51 +529,51 @@ R-1/R-2/R-3 的复现即审查方式本身：R-1 用 `fs.promises.mkdtemp` 钩�
 
 | 类型 | 用例 | 状态 |
 |---|---|---|
-| 修改 | R-1：`fails when the checksum entry is missing` / `…checksums file cannot be downloaded` 加 `withBinDir()`（falsify：去掉 → 探针可见真实目录落盘） | 待改 |
-| 修改 | R-2：`ignores the removed FCODE_GITHUB_*` 改为 recording 合进外层 layer + `seen.length > 0`（falsify：加回 seam → RED） | 待改 |
-| 修改 | R-3：D-4 契约加顺序断言（falsify：`rm(parked)` 改无条件 → RED） | 待改 |
-| 回归 | R-4：`OPENCODE_CONFIG_DIR` 的 `opencode.json` 声明 `../<global>/x.ts` → 装进全局目录；同形指向项目 `.opencode`（对旧时序 RED） | 待加 |
-| 回归 | R-5：裸 `# fcode` + 用户自己的 `export PATH="$HOME/bin:…"` → 不认领、不改写；标记 + 两个候选都有块 → 两个都清；标记下一行 `export PATH=~/.local/bin` **不再被删**（oracle 修订，随 D-C） | 待加 |
-| 回归 | R-6：`FCODE_PURE=0` → `Flag.OPENCODE_PURE === false` 且 `RuntimeFlags` 解码为 false | 待加 |
-| 回归 | R-7：`OPENCODE_CONFIG` 单文件声明 `./p.ts` 且该文件目录 = `OPENCODE_CONFIG_DIR` → 装；TUI 全局 `tui.json` 声明 → 装进 `Global.Path.config` | 待加 |
-| 回归 | R-8：`pluginFilePath("./x.ts", "/tmp/x.y")` → `/tmp/x.y/x.ts`；`("./p.ts", "/etc/cfg-noext")` → `undefined` | 待加 |
-| 回归 | R-9：win32 下大小写不同的 file URL 仍判在目录内（`path.win32` 下运行） | 待加 |
-| 契约 | R-10：`pr.ts` 源码不含 `Process.spawn(["opencode"` / `Process.text(["opencode"` | 待加 |
-| 回归 | R-15：快照显式断言；`resolveNetworkOptionsNoConfig` 三例 | 待加 |
-| 回归 | R-16：解压非零退出文案含 stderr 片段；`replacement failed` 文案含 fs 原因片段（fixture：binDir 内同名普通文件占位目录）；`order>0`、显式 target、`beta.10>beta.9` | 待加 |
-| 回归 | D-L：L1 锁键大小写（纯函数）；L2 stable 遇 `/latest` 返回 beta tag → 不装；L3 `--mdns-domain ""` → `fcode.local`；L4 sums 重复条目 → `ambiguous checksum`；L8 body 停滞 > 空闲超时 → `download failed` 且锁释放 | 待加 |
+| 修改 | R-1：`fails when the checksum entry is missing` / `…checksums file cannot be downloaded` 加 `withBinDir()`；新增源码契约 `every upgrade() test isolates binDir`（每个调 `upgrade()` 的用例体都含 `withBinDir()` 或 `defineProperty(process, "execPath")`）+ `afterAll` 泄漏检查 | 已改（契约 falsify：去掉一处隔离 → RED；`afterAll` 单独对无隔离用例**不红**——清理成功时不留残余，真正钉住的是源码契约） |
+| 修改 | R-2：`ignores the removed FCODE_GITHUB_*` 改为 recording 合进外层 layer + `seen.length > 0` + 源码契约（`index.ts` 不含 `FCODE_GITHUB`） | 已改（falsify：加回 seam → 契约用例 RED。第一版只改了 recorder/`seen`，falsify **不红**——seam 在模块求值期读 env，body 里事后设 env 观察不到；补源码契约后才可证伪） |
+| 修改 | R-3：D-4 去掉只钉方向的两条正则，改为 `if (yield* liveExists()) { yield* attempt(() => fs.rm(parked` 与 `else if (yield* parkedExists()) { … fs.rename(parked, live)` 两条顺序/控制流断言 | 已改（falsify：`rm(parked)` 改无条件 → RED；原四条正则对同一错误版本全部匹配，见 §1'） |
+| 回归 | R-4：`OPENCODE_CONFIG_DIR` 的 `opencode.json` 声明 `../<global>/x.ts` → 装进全局目录（`installs into the GLOBAL config dir when a later-processed OPENCODE_CONFIG_DIR declares a plugin there`） | 已加（RED 已验证：一遍版对同形场景不装） |
+| 回归 | R-5：裸 `# fcode` + 用户自己的 `export PATH="$HOME/bin:…"` → 不认领、不改写；标记 + 两个候选都有块 → 两个都清；标记下一行 `export PATH=~/.local/bin` **不再被删**（oracle 修订，随 D-C） | 已加 3 例（`leaves the marker block alone when its PATH line names another directory`、`does not claim or rewrite a profile whose marker is a bare comment`、`cleans every candidate that carries a block, not just the first`）；既有 `--install-dir` 正例按 D-C 反转为负例（oracle 修订） |
+| 回归 | R-6：`FCODE_PURE=0` → `Flag.OPENCODE_PURE === false` 且 `RuntimeFlags` 解码为 false | 已加（`env-alias.test`：`FCODE_PURE=0/1` 两读点一致；探针另证 `Config.boolean` 认 10 个字面量、`Flag.truthy` 只认 `true/1`——`yes/on/y` 两读点相反属预存类，按 D-G 只记录不修） |
+| 回归 | R-7：`OPENCODE_CONFIG` 单文件声明 `./p.ts`（文件目录 = `OPENCODE_CONFIG_DIR`）→ 装；TUI 全局 `tui.json` 声明 → 装进 `Global.Path.config` | 已加 2 例（`installs the plugin SDK for a path plugin declared by an OPENCODE_CONFIG single file`——`Flag.OPENCODE_CONFIG` 是模块级快照，用 `Object.defineProperty(Flag, …)` 设并在 finally 还原；`tui: installs the plugin SDK into the global config dir for a globally declared path plugin`——对旧 `dirs` 过滤 RED） |
+| 回归 | R-8：`pluginFilePath("./x.ts", "/tmp/x.y")` → `/tmp/x.y/x.ts`；相对 spec + 目录 source → 该目录；相对 spec + 文件 source（理论不可达）→ `undefined` | 已加（`test/config/plugin.test.ts`，8 个纯函数用例；R-8 用例对 `extname` 版 RED） |
+| 回归 | R-9：大小写折叠只在 win32/darwin（用例按 `process.platform` 写期望；POSIX 上不折叠） | 已加（纯函数用例；CI 的 Windows 分片覆盖 win32 分支） |
+| 契约 | R-10/11/12：`pr.ts` 不再 spawn 字面量 `opencode`；ACP `terminal-auth.command` 为 `fcode`；`--mini` UI 文案为 `fcode` | 已加（`test/cli/rename-residue.test.ts` 3 例 + ACP 既有用例补 `command: "fcode"` 断言 + `permission.shared.test` 两处期望；falsify：6 个源文件回退到 HEAD → 5 RED） |
+| 回归 | R-15：快照显式断言（`not.toContain("opencode.local")`、usage 行名 `fcode`、serve/web 无 `--mdns-domain` default）；`resolveNetworkOptionsNoConfig` 四例 | 已加（falsify：恢复 yargs `default` → 显式断言 RED） |
+| 回归 | R-16：解压非零退出文案含 stderr 片段；`replacement failed` 文案含 fs 原因片段（fixture：binDir 内以 `rg` 名字占位的**目录**）；`order>0`、显式 target、`beta.10>beta.9`；chmod 用例 root 守卫 | 已加（`a failed rename reports the filesystem reason`——断言 `not.toContain("UnknownError")` + fs 原因正则；`upgrade-cmd` +2；`version-compare` +1；chmod 用例 `getuid()===0` 时 skip 并断言文案） |
+| 回归 | D-L：L1 锁键大小写（纯函数）；L2 stable 遇 `/latest` 返回 beta tag → 不装；L3 `--mdns-domain ""` → 视为未设（resolver 返回 `undefined`，发布时回落 `fcode.local`）；L4 sums 重复条目 → `ambiguous checksum`；L8 body 停滞 > 空闲超时 → `download failed`、live 未动、staging 已清 | 已加（L1 `upgradeLockKey folds case on win32 and nowhere else`；L2 `upgrade.test` +2（stable 不跨渠道 / beta 不跨渠道）；L3 `network-resolver.test` 空串例；L4 `refuses an ambiguous sha256sums.txt`；L8 `a stalled download body fails on the idle timeout`——TestClock 驱动，三层嵌套 Exit 剥两层；各自 falsify RED） |
 
 ## 7'. 代码更新清单（第 5 批）
 
 | 文件 | 改动 | 状态 |
 |---|---|---|
-| `packages/opencode/test/installation/installation.test.ts` | R-1/R-2/R-3/R-16 修正与新增 | 待改 |
-| `packages/opencode/src/config/config.ts` | D-B 两遍扫描 | 待改 |
-| `packages/opencode/src/config/plugin.ts` | D-K 去 `extname`；D-I win32 大小写折叠 | 待改 |
-| `packages/opencode/src/config/tui.ts` | D-J install dirs 含 `Global.Path.config` | 待改 |
-| `packages/opencode/src/cli/cmd/uninstall.ts` | D-C 认领/清理/全部候选；L5 提示补 `rg` | 待改 |
-| `packages/opencode/src/cli/cmd/pr.ts`、`src/acp/service.ts`、`run/{splash,footer.permission,permission.shared,footer.prompt}` | D-D/D-E/D-F 文案与 spawn 目标 | 待改 |
-| `packages/opencode/src/installation/index.ts` | R-16 stderr/原因透出；L1 锁键；L4 sums 歧义；L8 body 空闲超时；分页阈值注释；删未用导入 | 待改 |
-| `packages/opencode/src/cli/upgrade.ts` | L2 channel 守卫 | 待改 |
-| `packages/opencode/src/cli/network.ts` | L3 空串视为未设 | 待改 |
-| `packages/opencode/src/cli/cmd/mcp.ts`、`src/provider/provider.ts`、`src/server/routes/instance/httpapi/public.ts` | L6 残留字面量 | 待改 |
-| `packages/opencode/src/env-alias.ts` | D-G 注释 | 待改 |
-| 全部触碰文件 | L7 prettier | 待改 |
-| 测试 | 第六部分清单 | 待改 |
+| `packages/opencode/test/installation/installation.test.ts` | R-1/R-2/R-3/R-16 修正与新增 | 已改（+7 用例：源码契约、ambiguous sums、stalled body、锁键、rename 原因文案；两用例补隔离；seam 用例重写；D-4 顺序契约） |
+| `packages/opencode/src/config/config.ts` | D-B 两遍扫描 | 已改（第一遍合并全部来源，第二遍逐目录门禁+安装；`contentOrigins` 预读随之删除） |
+| `packages/opencode/src/config/plugin.ts` | D-K 去 `extname`；D-I win32 大小写折叠 | 已改（`foldCase`：win32/darwin 小写化两侧；相对 spec 只认 content/remote 来源，其余 `undefined`） |
+| `packages/opencode/src/config/tui.ts` | D-J install dirs 含 `Global.Path.config` | 已改（`dirs: result.plugin?.length ? unique([Global.Path.config, ...dirs]) : []`） |
+| `packages/opencode/src/cli/cmd/uninstall.ts` | D-C 认领/清理/全部候选；L5 提示补 `rg` | 已改（`RemovalTargets.shellConfigs: string[]`；`blockAt`：标记行 + 下一行为指向 `/.fcode/bin` 的 PATH 命令；`ownsProfile` = 存在块或独立 `/.fcode/bin` 行；逐候选 `cleanShellConfig`；`getShellConfigFile` 保留为首个候选的兼容导出） |
+| `packages/opencode/src/cli/cmd/pr.ts`、`src/acp/service.ts`、`run/{splash,footer.permission,permission.shared,footer.prompt}` | D-D/D-E/D-F 文案与 spawn 目标 | 已改（`process.execPath`；ACP `command: "fcode"`/`Login with fcode`/`fcode Login`；`--mini` 6 处字面量；身份字段 `agentInfo.name`/`AuthMethodID` 不动） |
+| `packages/opencode/src/installation/index.ts` | R-16 stderr/原因透出；L1 锁键（`upgradeLockKey`）；L4 sums 歧义；L8 `Stream.timeoutOrElse` 60s body 空闲超时；分页阈值注释；删未用导入 | 已改（`reason()` 解包 `UnknownError.cause`；解压失败抛 `extraction failed: <stderr>`；`download stalled`） |
+| `packages/opencode/src/cli/upgrade.ts` | L2 channel 守卫 | 已改（`parsed.channel !== current.channel` → 不升级） |
+| `packages/opencode/src/cli/network.ts` | L3 空串视为未设 | 已改（`mdnsDomainExplicitlySet ? mdnsDomainArg.trim() || undefined : config ?? arg`） |
+| `packages/opencode/src/cli/cmd/mcp.ts`、`src/provider/provider.ts`、`src/server/routes/instance/httpapi/public.ts` | L6 残留字面量 | 已改（占位/示例文案与 httpapi `title`/`description`） |
+| `packages/opencode/src/env-alias.ts` | D-G 注释 | 已改（两个读点的解析面说明） |
+| 全部触碰文件 | L7 prettier | 已改（34 个代码/测试文件全部通过 `prettier --check`；6 个 `.md` 在 HEAD 就不过 prettier，仓库不强制 markdown 格式化，未重排） |
+| 测试 | 第六部分清单 | 全部已改（+32 个用例声明：installation +7、plugin +8、network-resolver +4、rename-residue +3、uninstall/upgrade/upgrade-cmd/config 各 +2、tui/version-compare 各 +1；另 3 个既有用例的断言/期望被修改） |
 
 ## 8'. 文档更新清单（第 5 批）
 
 | 文档 | 改动 | 状态 |
 |---|---|---|
-| `FORK_INSTALL.md` | D-6 说明（`--install-dir ~/.local/bin` 视为 curl 安装，upgrade/uninstall 可用）；D-C 之后自定义目录 PATH 行手删；卸载后二进制与 `rg` 残留；Windows 注册表 PATH 不清理 | 待改 |
-| `docs/design/fork-autoupdate/architecture.md` | `:19` beta 过滤改文法；`:110` 删 userAgent；H5 翻页口径；超时声明改为「请求（标头）30s，body 空闲超时」 | 待改 |
-| `docs/design/fork-autoupdate/detailed-design.md` | `:46/50/54` 文法；`:48` channel 判定；`:78` 删 `info()` 调用方；`:81` prerelease 字段非过滤；`:107` `.old` 处置；`:172` 两文件；`:188` 删 E2E seam；L8 空闲超时；锁键大小写；sums 歧义 | 待改 |
-| `docs/design/fcode-rename/architecture.md` | `:128` release note 口径；§1 补 `--mini` 属步骤 1；§5.4 uninstall 规则改 D-C 形态；H4 补 PURE 值域 | 待改 |
-| `docs/design/fcode-rename/detailed-design.md` | `:67` 删不存在的 CI 脚本；`:84` uninstall 块语义改 D-C；`:88` 删 userAgent | 待改 |
-| `docs/fixes/issues-65-68-analysis.md` | `:25`「循环前汇总」改两遍扫描；#65「rg/package.json 窗口」改「仅 rg」 | 待改 |
-| 本文档 | §4.1 伪代码对齐代码；§5.2 乱句；§5.3 重复条；第六部分 T-12 行改真；T-19 行改「无独立测试，由既有 oracle 覆盖」；T-13 行「8 用例全 RED」改 5；第七部分补漏列文件 | 待改 |
-| `docs/devlog/2026-12-03-pr82-review-round-2.md` | 度量实测（30 / +7 / 60 文件）；「零新增告警」改口；`pr-standards` 措辞降级、删「两位作者」；「config 38」改 135；补第 5 批与独立审查一节 | 待改 |
-| PR 描述草稿 | #67 段「same scan as the loader」改 `pluginFileUnder` + 两遍扫描；删「Draft until reviewed」；「5 tests」→ 8；uninstall 规则改 D-C | 待改（随回复一起给用户审） |
+| `FORK_INSTALL.md` | D-6 说明（`--install-dir ~/.local/bin` 视为 curl 安装，upgrade/uninstall 可用）；D-C 之后自定义目录 PATH 行手删；卸载后二进制与 `rg` 残留；Windows 注册表 PATH 不清理 | 已改 |
+| `docs/design/fork-autoupdate/architecture.md` | `:19` beta 过滤改文法；`:110` 删 userAgent；H5 翻页口径；超时声明改为「请求（标头）30s，body 空闲超时」 | 已改 |
+| `docs/design/fork-autoupdate/detailed-design.md` | `:46/50/54` 文法；`:48` channel 判定；`:78` 删 `info()` 调用方；`:81` prerelease 字段非过滤；`:107` `.old` 处置；`:172` 两文件；`:188` 删 E2E seam；L8 空闲超时；锁键大小写；sums 歧义 | 已改 |
+| `docs/design/fcode-rename/architecture.md` | `:128` release note 口径；§1 补 `--mini` 属步骤 1；§5.4 uninstall 规则改 D-C 形态；H4 补 PURE 值域 | 已改 |
+| `docs/design/fcode-rename/detailed-design.md` | `:67` 删不存在的 CI 脚本；`:84` uninstall 块语义改 D-C；`:88` 删 userAgent | 已改 |
+| `docs/fixes/issues-65-68-analysis.md` | `:25`「循环前汇总」改两遍扫描；#65「rg/package.json 窗口」改「仅 rg」 | 已改 |
+| 本文档 | §4.1 伪代码对齐代码；§5.2 乱句；§5.3 重复条；第六部分 T-12 行改真；T-19 行改「无独立测试，由既有 oracle 覆盖」；T-13 行「8 用例全 RED」改 5；第七部分补漏列文件 | 已改 |
+| `docs/devlog/2026-12-03-pr82-review-round-2.md` | 度量实测（30 / +7 / 60 文件）；「零新增告警」改口；`pr-standards` 措辞降级、删「两位作者」；「config 38」改 135；补第 5 批与独立审查一节 | 已改 |
+| PR 描述草稿 | #67 段「same scan as the loader」改 `pluginFileUnder` + 两遍扫描；删「Draft until reviewed」；「5 tests」→ 8；uninstall 规则改 D-C；补第 5 批（独立审查）摘要 | 待改（草稿含 `<BATCH5>` 占位，随回复一起给用户审；用户 2026-12-04 指示「先不要推」——审过之前不发 PATCH、不发回复） |
 
 ## 决策项（2026-12-04 用户已拍板，第 5 批）
 

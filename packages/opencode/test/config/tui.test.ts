@@ -941,6 +941,34 @@ it.effect("tui: installs the plugin SDK for a config-declared path plugin", () =
   }),
 )
 
+// Independent audit R-7 / decision D-J: the global config dir is a plugin
+// source for the TUI (tui.json), so a path plugin declared there must get
+// the SDK installed into Global.Path.config — the server side always did,
+// the TUI's install-dir filter used to leave it out.
+it.effect("tui: installs the plugin SDK into the global config dir for a globally declared path plugin", () =>
+  Effect.gen(function* () {
+    yield* NpmTest.reset
+    const fs = yield* FSUtil.Service
+    const global = Global.Path.config
+    const dirs = yield* withCleanState(
+      Effect.gen(function* () {
+        // Inside cleanState: its acquire step removes the global config files,
+        // so the fixture has to be written after it.
+        yield* fs.ensureDir(global)
+        yield* fs.writeJson(path.join(global, "tui.json"), { plugin: ["./my-plugin.ts"] })
+        yield* Effect.promise(() => Bun.write(path.join(global, "my-plugin.ts"), "export default {}\n"))
+        return yield* TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
+          Effect.andThen(NpmTest.calls),
+          Effect.map((calls) => calls.map((call) => call.dir)),
+          Effect.provide(tuiGateLayer()),
+        )
+      }),
+    )
+    yield* fs.remove(path.join(global, "my-plugin.ts"), { force: true })
+    expect(dirs.includes(global)).toBe(true)
+  }),
+)
+
 it.effect("tui: does not install the plugin SDK for an npm-spec plugin only", () =>
   Effect.gen(function* () {
     expect(yield* tuiGate("some-npm-plugin")).toBe(false)

@@ -16,7 +16,7 @@ TUI 启动（cli/upgrade.ts，后台 fork）
       stable → "stable"；beta → "beta"；解析失败（本地/PR 构建）→ 不检查，返回
   → 渠道最新版（无缓存，每次直查）：
       stable：GET repos/lihaokun/opencode/releases/latest（天然排除 pre-release）
-      beta：  GET repos/lihaokun/opencode/releases?per_page=100 → 过滤 prerelease==true ∧ tag 匹配 fork 模式 → 比较器取最大
+      beta：  GET repos/lihaokun/opencode/releases?per_page=100 → 过滤 draft==false ∧ tag 匹配 fork beta 文法（`-beta.<k>`）→ 比较器取最大（`prerelease` 字段只解码不过滤：历史条目可能缺它，2026-12-04 修订）
   → compareVersion(latest, current) <= 0 ？ → 返回（不降级、不重装）
   → kind = getReleaseType(current, latest)（基线域 major/minor/patch）
   → 自动安装资格 = autoupdate ≠ "notify"（未配置即自动装）∧ kind == patch
@@ -107,7 +107,7 @@ upgrade(method, target) -> Effect<void, UpgradeFailedError>：
 - `method()`：`.fmcode/bin` / `.local/bin` → curl，其余 unknown（fmcode-1 已落）。
 - `cli/cmd/upgrade.ts` 手动命令：继续调同一 `upgrade()`——stub 变实装后手动命令自动获得真升级能力；无参数时 `latest()` 取当前渠道。
 - 事件 schema：UpdateAvailable / Updated（properties.version: string）不变。
-- User-Agent、`getReleaseType`、任何持久化 state（无缓存，§1）。
+- 任何持久化 state（无缓存，§1）。（2026-12-04 修订：`getReleaseType` 签名改为收已解析的 `ForkVersion`，语义不变；安装模块的 `userAgent()`/`info()` 等无消费者接口已删除——见细化 §5.8。）
 
 ## 5. 关键设计决策
 
@@ -137,7 +137,7 @@ upgrade(method, target) -> Effect<void, UpgradeFailedError>：
 - H2: `dirname(process.execPath)` 可写（curl 安装语义；不可写时 upgrade 失败并保留原样，报 UpgradeFailedError）
 - H3: GitHub API 可达；网络失败沿"静默返回"路径（与现状 catch(() => {}) 一致，不影响使用）
 - H4: sha256sums.txt 格式为 `<hex>  <filename>` 两空格分隔（coreutils sha256sum -c 兼容形态）
-- H5: beta 渠道 per_page=100 内必有最新 beta（发版频率 << 100/页；翻页为细化可选优化）
+- H5: beta 渠道 per_page=100 内必有最新 beta（发版频率 << 100/页）。引入条件：release 总数 ≥ 80 时加 `page=` 循环（D-9，2026-12-04；阈值写在 `installation/index.ts` 的 `latestBeta` 注释里）
 
 ### 模块级 invariant
 

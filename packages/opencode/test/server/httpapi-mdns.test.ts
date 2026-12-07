@@ -4,7 +4,10 @@ import { withTimeout } from "../../src/util/timeout"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances } from "../fixture/fixture"
 
-type Event = { kind: "publish"; port: number; name: string; host?: string } | { kind: "unpublishAll" } | { kind: "destroy" }
+type Event =
+  | { kind: "publish"; port: number; name: string; host?: string }
+  | { kind: "unpublishAll" }
+  | { kind: "destroy" }
 const events: Event[] = []
 
 void mock.module("bonjour-service", () => ({
@@ -63,7 +66,8 @@ describe("HttpApi Server.listen mDNS", () => {
       expect(event?.port).toBe(listener.port)
       expect(event?.name).toBe(`fcode-${listener.port}`)
       // Review round 2 (P1-4): the advertised host defaults to fcode.local.
-      expect(event?.host).toBe("fcode.local")    } finally {
+      expect(event?.host).toBe("fcode.local")
+    } finally {
       await withTimeout(listener.stop(true), 10_000, "timed out stopping mdns listener")
     }
     expect(events.some((e) => e.kind === "unpublishAll")).toBe(true)

@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
+import * as TestClock from "effect/testing/TestClock"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { Installation } from "../../src/installation"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -63,7 +64,13 @@ function jsonResponse(body: unknown) {
 // usable tar for C:\... paths — it parses the drive letter as a remote host),
 // and matches the real asset layout per platform: tar.gz everywhere, zip on
 // win32 (same as the fork-release workflow's matrix).
-function fakeReleaseHandler(options: { corrupt?: boolean; extraTopDir?: string; uppercaseHash?: boolean }) {
+function fakeReleaseHandler(options: {
+  corrupt?: boolean
+  extraTopDir?: string
+  uppercaseHash?: boolean
+  duplicateSums?: boolean
+  stallAfterChunk?: boolean
+}) {
   // Same mapping as the production assetName(): darwin / windows / linux.
   const platform = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux"
   const extension = process.platform === "win32" ? ".zip" : ".tar.gz"
@@ -75,7 +82,9 @@ function fakeReleaseHandler(options: { corrupt?: boolean; extraTopDir?: string; 
     { name: `${name.replace(extension, "")}/package.json`, content: Buffer.from("{}"), mode: 0o644 },
     // A second top-level directory: a packaging regression the upgrade must
     // refuse rather than guess which one to install from.
-    ...(options.extraTopDir ? [{ name: `${options.extraTopDir}/bin/other`, content: Buffer.from("x"), mode: 0o644 }] : []),
+    ...(options.extraTopDir
+      ? [{ name: `${options.extraTopDir}/bin/other`, content: Buffer.from("x"), mode: 0o644 }]
+      : []),
   ]
   const bytes =
     extension === ".zip"
@@ -92,8 +101,25 @@ function fakeReleaseHandler(options: { corrupt?: boolean; extraTopDir?: string; 
   const body = new Uint8Array(bytes)
   return (request: HttpClientRequest.HttpClientRequest) => {
     const url = request.url
-    if (url.endsWith(`/${name}`)) return new Response(body)
-    if (url.endsWith("/sha256sums.txt")) return new Response(`${hash}  ${name}\n`)
+    if (url.endsWith(`/${name}`)) {
+      if (options.stallAfterChunk) {
+        // One chunk, then the body never ends: exercises the idle timeout.
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(body.slice(0, 64))
+            // never closed
+          },
+        })
+        return new Response(stream)
+      }
+      return new Response(body)
+    }
+    if (url.endsWith("/sha256sums.txt")) {
+      // A duplicated entry with a different digest: the updater must treat
+      // this as ambiguous rather than take the first (L4).
+      const lines = options.duplicateSums ? `${hash}  ${name}\n${"0".repeat(64)}  ${name}\n` : `${hash}  ${name}\n`
+      return new Response(lines)
+    }
     return new Response("not found", { status: 404 })
   }
 }
@@ -199,6 +225,33 @@ function withBinDir() {
   }
 }
 
+// Independent audit R-1: every upgrade() test must isolate binDir. A test that
+// forgets withBinDir() creates .staging-* next to the real bun binary (and
+// fails on a read-only bun dir). Two guards: a source-level contract (every
+// test body that calls upgrade() also isolates execPath — this is the one
+// that catches the mistake deterministically) and a leak check at the end
+// (only catches leftovers, i.e. a cleanup that failed, not the isolation itself).
+const realBinDir = path.dirname(process.execPath)
+const stagingLeftovers = () => {
+  try {
+    return fs.readdirSync(realBinDir).filter((entry) => entry.startsWith(".staging-"))
+  } catch {
+    return []
+  }
+}
+afterAll(() => {
+  expect(stagingLeftovers()).toEqual([])
+})
+test("every upgrade() test isolates binDir (source contract)", () => {
+  const source = fs.readFileSync(import.meta.path, "utf8")
+  const bodies = source.split(/\.effect\("|\.live\("|^\s*"[a-z][^"]{20,}",$/m).slice(1)
+  const unisolated = bodies.filter(
+    (body) =>
+      /Installation\.use\.upgrade\(/.test(body) && !/withBinDir\(\)|defineProperty\(process, "execPath"/.test(body),
+  )
+  expect(unisolated.map((body) => body.slice(0, 80))).toEqual([])
+})
+
 describe("installation", () => {
   describe("latest", () => {
     testEffect(testLayer(() => jsonResponse({ tag_name: "v1.2.3-fmv1" }))).effect(
@@ -227,13 +280,13 @@ describe("installation", () => {
         }),
     )
 
-    testEffect(testLayer(() => jsonResponse([{ tag_name: "v1.18.31-fmv2.1", prerelease: false, draft: false }]))).effect(
-      "beta channel fails when no beta exists",
-      () =>
-        Effect.gen(function* () {
-          const error = yield* Effect.flip(Installation.use.latest("beta"))
-          expect(error.stderr).toContain("no beta release")
-        }),
+    testEffect(
+      testLayer(() => jsonResponse([{ tag_name: "v1.18.31-fmv2.1", prerelease: false, draft: false }])),
+    ).effect("beta channel fails when no beta exists", () =>
+      Effect.gen(function* () {
+        const error = yield* Effect.flip(Installation.use.latest("beta"))
+        expect(error.stderr).toContain("no beta release")
+      }),
     )
   })
 
@@ -247,8 +300,17 @@ describe("installation", () => {
       }),
     ).effect("fails when the checksum entry is missing", () =>
       Effect.gen(function* () {
-        const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
-        expect(error.stderr).toContain("checksum entry")
+        // Independent audit R-1: the plan claimed this got withBinDir() in
+        // batch 2; it did not, and the test created staging dirs in the real
+        // dirname(process.execPath). Never touch the developer's bun dir.
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+          expect(error.stderr).toContain("checksum entry")
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
       }),
     )
 
@@ -259,8 +321,15 @@ describe("installation", () => {
       }),
     ).effect("fails when the checksums file cannot be downloaded", () =>
       Effect.gen(function* () {
-        const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
-        expect(error.stderr).toContain("cannot download sha256sums.txt")
+        // Independent audit R-1: same as above — isolate binDir.
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+          expect(error.stderr).toContain("cannot download sha256sums.txt")
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
       }),
     )
 
@@ -545,29 +614,36 @@ describe("installation (review round 2)", () => {
 
   // D-3: each upgrade gets its own staging directory; a leftover from a killed
   // run under the OLD deterministic name is neither reused nor deleted.
-  testEffect(testLayer(fakeReleaseHandler({}))).effect("uses a private staging directory and leaves older leftovers alone", () =>
-    Effect.gen(function* () {
-      const { dir: binDir, restore } = withBinDir()
-      try {
-        const leftover = path.join(binDir, ".staging-1.18.31-fmv2.1")
-        fs.mkdirSync(leftover)
-        fs.writeFileSync(path.join(leftover, "garbage"), "x")
-        yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
-        expect(fs.existsSync(path.join(leftover, "garbage"))).toBe(true)
-        // Only the leftover remains; this run's mkdtemp staging is gone.
-        const staging = fs.readdirSync(binDir).filter((entry) => entry.startsWith(".staging-"))
-        expect(staging).toEqual([".staging-1.18.31-fmv2.1"])
-        expect(fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString()).toContain("#!/bin/sh")
-      } finally {
-        restore()
-        fs.rmSync(binDir, { recursive: true, force: true })
-      }
-    }),
+  testEffect(testLayer(fakeReleaseHandler({}))).effect(
+    "uses a private staging directory and leaves older leftovers alone",
+    () =>
+      Effect.gen(function* () {
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          const leftover = path.join(binDir, ".staging-1.18.31-fmv2.1")
+          fs.mkdirSync(leftover)
+          fs.writeFileSync(path.join(leftover, "garbage"), "x")
+          yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
+          expect(fs.existsSync(path.join(leftover, "garbage"))).toBe(true)
+          // Only the leftover remains; this run's mkdtemp staging is gone.
+          const staging = fs.readdirSync(binDir).filter((entry) => entry.startsWith(".staging-"))
+          expect(staging).toEqual([".staging-1.18.31-fmv2.1"])
+          expect(
+            fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString(),
+          ).toContain("#!/bin/sh")
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
+      }),
   )
 
   // P1-7: writer() throwing synchronously (here: the staging directory is
   // not writable) must surface as a typed UpgradeFailedError, not a defect.
-  platformEffect(testLayer(fakeReleaseHandler({})), process.platform !== "win32")(
+  // Skipped as root: chmod 0o555 does not restrict root, so the test would
+  // pass vacuously (independent audit B-F3). Asserts the message text too —
+  // mkdtemp fails before any writer is opened, which is what this exercises.
+  platformEffect(testLayer(fakeReleaseHandler({})), process.platform !== "win32" && process.getuid?.() !== 0)(
     "reports an unwritable staging directory as a typed failure",
     () =>
       Effect.gen(function* () {
@@ -580,6 +656,9 @@ describe("installation (review round 2)", () => {
             expect(Cause.hasDies(result.cause)).toBe(false)
             const error = Cause.squash(result.cause)
             expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+            if (error instanceof Installation.UpgradeFailedError) {
+              expect(error.stderr).toContain("cannot create staging directory")
+            }
           }
         } finally {
           fs.chmodSync(binDir, 0o755)
@@ -649,34 +728,42 @@ describe("installation (review round 2)", () => {
 
   // P2-3: the asset must extract to exactly one top-level directory; two is
   // a packaging regression and gets reported, not guessed at.
-  testEffect(testLayer(fakeReleaseHandler({ extraTopDir: "fcode-extra" }))).effect("refuses an archive with more than one top-level directory", () =>
-    Effect.gen(function* () {
-      const { dir: binDir, restore } = withBinDir()
-      try {
-        const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
-        expect(error.stderr).toContain("exactly one directory")
-        expect(error.stderr).toContain("fcode-extra")
-        expect(fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString()).toContain("echo old")
-      } finally {
-        restore()
-        fs.rmSync(binDir, { recursive: true, force: true })
-      }
-    }),
+  testEffect(testLayer(fakeReleaseHandler({ extraTopDir: "fcode-extra" }))).effect(
+    "refuses an archive with more than one top-level directory",
+    () =>
+      Effect.gen(function* () {
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+          expect(error.stderr).toContain("exactly one directory")
+          expect(error.stderr).toContain("fcode-extra")
+          expect(
+            fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString(),
+          ).toContain("echo old")
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
+      }),
   )
 
   // P2-3: sha256sums.txt digests compare case-insensitively (coreutils writes
   // lowercase, but a hand-maintained file must not turn into a false mismatch).
-  testEffect(testLayer(fakeReleaseHandler({ uppercaseHash: true }))).effect("accepts an uppercase digest in sha256sums.txt", () =>
-    Effect.gen(function* () {
-      const { dir: binDir, restore } = withBinDir()
-      try {
-        yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
-        expect(fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString()).toContain("#!/bin/sh")
-      } finally {
-        restore()
-        fs.rmSync(binDir, { recursive: true, force: true })
-      }
-    }),
+  testEffect(testLayer(fakeReleaseHandler({ uppercaseHash: true }))).effect(
+    "accepts an uppercase digest in sha256sums.txt",
+    () =>
+      Effect.gen(function* () {
+        const { dir: binDir, restore } = withBinDir()
+        try {
+          yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
+          expect(
+            fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString(),
+          ).toContain("#!/bin/sh")
+        } finally {
+          restore()
+          fs.rmSync(binDir, { recursive: true, force: true })
+        }
+      }),
   )
 
   // D-4: the rollback (park → new exe fails to land → rename .old back) and
@@ -688,7 +775,11 @@ describe("installation (review round 2)", () => {
   test("D-4 rollback branch is guarded to win32 and the recovery restores .old first (unix: no park, .old untouched)", () => {
     const src = fs.readFileSync(path.join(import.meta.dir, "..", "..", "src", "installation", "index.ts"), "utf8")
     expect(src).toContain('process.platform === "win32"')
-    expect(src).toMatch(/parkedExists\(\)[\s\S]{0,200}fs\.rename\(parked, live\)/)
+    // Independent audit R-3: pin the ORDER and the control flow, not just the
+    // presence of the recovery rename — the original P1-8a bug deleted .old
+    // unconditionally and every regex above still matched that version.
+    expect(src).toMatch(/if \(yield\* liveExists\(\)\) \{\s*yield\* attempt\(\(\) => fs\.rm\(parked/)
+    expect(src).toMatch(/\} else if \(yield\* parkedExists\(\)\) \{[\s\S]{0,300}fs\.rename\(parked, live\)/)
     expect(src).toMatch(/restore = Effect\.tryPromise\(\(\) => fs\.rename\(parked, live\)\)/)
     // The lock's timeout is a Die inside Flock.effect (a rejected promise in
     // Effect.promise); it is converted with Effect.exit + Cause.squash, not
@@ -699,26 +790,145 @@ describe("installation (review round 2)", () => {
     expect(src).not.toMatch(/Flock\.effect\([^)]*\)\.pipe\(\s*Effect\.mapError/)
   })
 
-  // P1-9 / D-5: the former FCODE_GITHUB_* seam must not exist any more —
-  // the request goes to the real host regardless of the environment.
-  testEffect(testLayer(fakeReleaseHandler({}))).effect("ignores the removed FCODE_GITHUB_* environment seam", () =>
-    withProcessEnv("FCODE_GITHUB_DOWNLOAD", "http://127.0.0.1:9", () =>
+  // Independent audit L4: a sums file listing the asset twice is ambiguous —
+  // the Python installer already refuses it; the updater must not pick one.
+  testEffect(testLayer(fakeReleaseHandler({ duplicateSums: true }))).effect("refuses an ambiguous sha256sums.txt", () =>
+    Effect.gen(function* () {
+      const { dir: binDir, restore } = withBinDir()
+      try {
+        const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+        expect(error.stderr).toContain("ambiguous checksum")
+        expect(
+          fs.readFileSync(path.join(binDir, process.platform === "win32" ? "fcode.exe" : "fcode")).toString(),
+        ).toContain("echo old")
+      } finally {
+        restore()
+        fs.rmSync(binDir, { recursive: true, force: true })
+      }
+    }),
+  )
+
+  // Independent audit L8: the 30s request timeout covers the headers only; a
+  // body that stalls after the first chunk must fail on the idle timeout,
+  // report it, clean staging and leave the live binary alone. The idle
+  // timeout's clock is the suite's TestClock, so the 60s window is advanced
+  // rather than waited for.
+  testEffect(testLayer(fakeReleaseHandler({ stallAfterChunk: true }))).effect(
+    "a stalled download body fails on the idle timeout",
+    () =>
       Effect.gen(function* () {
         const { dir: binDir, restore } = withBinDir()
-        const seen: string[] = []
         try {
-          // The fake handler serves everything; record what host was asked.
-          const layer = testLayer((request) => {
-            seen.push(request.url)
-            return fakeReleaseHandler({})(request)
-          })
-          yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1").pipe(Effect.provide(layer))
-          expect(seen.every((url) => url.startsWith("https://github.com/") || url.startsWith("https://api.github.com/"))).toBe(true)
+          const fiber = yield* Effect.forkScoped(Installation.use.upgrade("curl", "1.18.31-fmv2.1").pipe(Effect.exit))
+          // Let the first chunk land and the writer step run. This waits on a
+          // REAL timer: the suite's Effect.sleep runs on the TestClock.
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)))
+          yield* TestClock.adjust("61 seconds")
+          const joined = yield* Fiber.await(fiber).pipe(Effect.timeout("5 seconds"), Effect.exit)
+          if (Exit.isFailure(joined)) throw new Error(`upgrade fiber did not finish: ${String(joined).slice(0, 200)}`)
+          // Three layers: Effect.timeout+exit (joined) → Fiber.await's Exit
+          // (the fiber's outcome) → the upgrade's own Effect.exit. Peel both.
+          const outcome = joined.value
+          if (Exit.isFailure(outcome))
+            throw new Error(`upgrade fiber interrupted: ${String(outcome.cause).slice(0, 200)}`)
+          const inner = outcome.value
+          if (Exit.isSuccess(inner)) throw new Error("upgrade unexpectedly succeeded")
+          const error = Cause.squash(inner.cause)
+          expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+          if (error instanceof Installation.UpgradeFailedError) {
+            expect(error.stderr).toContain("download failed")
+            expect(error.stderr).toContain("download stalled")
+          }
+          const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
+          expect(fs.readFileSync(path.join(binDir, executable)).toString()).toContain("echo old")
+          expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
         } finally {
           restore()
           fs.rmSync(binDir, { recursive: true, force: true })
         }
       }),
+  )
+
+  // Independent audit L1: the lock key is case-folded on win32 only.
+  test("upgradeLockKey folds case on win32 and nowhere else", () => {
+    const key = Installation.upgradeLockKey(path.resolve("/home/u/.fcode/bin"))
+    const expected =
+      process.platform === "win32"
+        ? path.resolve("/home/u/.fcode/bin").toLowerCase()
+        : path.resolve("/home/u/.fcode/bin")
+    expect(key).toBe(expected)
+    expect(Installation.upgradeLockKey("/home/u/.fcode/bin/")).toBe(key)
+  })
+
+  // Independent audit R-16: the "replacement failed" message carries the fs
+  // reason (Effect.tryPromise wraps it in UnknownError; the first version
+  // printed "UnknownError: An error occurred in Effect.tryPromise").
+  testEffect(testLayer(fakeReleaseHandler({}))).effect("a failed rename reports the filesystem reason", () =>
+    Effect.gen(function* () {
+      const { dir: binDir, restore } = withBinDir()
+      try {
+        // A directory squatting the rg name makes rename(file → existing
+        // dir) fail on every platform, after fcode itself was replaced.
+        fs.mkdirSync(path.join(binDir, process.platform === "win32" ? "rg.exe" : "rg"))
+        const result = yield* Effect.exit(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+        expect(Exit.isFailure(result)).toBe(true)
+        if (Exit.isFailure(result)) {
+          expect(Cause.hasDies(result.cause)).toBe(false)
+          const error = Cause.squash(result.cause)
+          expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+          if (error instanceof Installation.UpgradeFailedError) {
+            expect(error.stderr).toContain("replacement failed (")
+            expect(error.stderr).not.toContain("UnknownError")
+            expect(error.stderr).toMatch(/EISDIR|ENOTDIR|EEXIST|EPERM|is a directory|not a directory|exists|directory/)
+          }
+        }
+      } finally {
+        restore()
+        fs.rmSync(binDir, { recursive: true, force: true })
+      }
+    }),
+  )
+
+  // P1-9 / D-5: the former FCODE_GITHUB_* seam must not exist any more —
+  // the request goes to the real host regardless of the environment.
+  // Independent audit R-2: the first version provided the recording layer
+  // inside the body, but Installation.use is a serviceUse proxy that resolves
+  // the OUTER layer, so `seen` stayed empty and `[].every(...)` passed
+  // vacuously. The recorder now lives in the layer the proxy resolves, and
+  // the absence of the seam is also pinned at the source level (a seam read
+  // at module evaluation cannot be observed by setting the env afterwards).
+  const seamSeen: string[] = []
+  testEffect(
+    testLayer((request) => {
+      seamSeen.push(request.url)
+      return fakeReleaseHandler({})(request)
+    }),
+  ).effect("ignores the removed FCODE_GITHUB_* environment seam", () =>
+    withProcessEnv("FCODE_GITHUB_DOWNLOAD", "http://127.0.0.1:9", () =>
+      withProcessEnv("FCODE_GITHUB_API", "http://127.0.0.1:9", () =>
+        Effect.gen(function* () {
+          const { dir: binDir, restore } = withBinDir()
+          seamSeen.length = 0
+          try {
+            yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1")
+            // Non-empty: the recorder is the client the service actually used.
+            expect(seamSeen.length).toBeGreaterThan(0)
+            expect(
+              seamSeen.every(
+                (url) => url.startsWith("https://github.com/") || url.startsWith("https://api.github.com/"),
+              ),
+            ).toBe(true)
+            const source = fs.readFileSync(
+              path.join(import.meta.dir, "..", "..", "src", "installation", "index.ts"),
+              "utf8",
+            )
+            expect(source).not.toMatch(/process\.env\.?FCODE_GITHUB|FCODE_GITHUB_(API|DOWNLOAD)/)
+          } finally {
+            restore()
+            fs.rmSync(binDir, { recursive: true, force: true })
+          }
+        }),
+      ),
     ),
   )
 })

@@ -64,7 +64,7 @@
 - **显式假设链**：执行早于一切 `OPENCODE_*` 读点——由 index.ts 首行 import + 本模块零 src import 保证；Flag 模块（core/flag）在 index.ts 的 import 图中位于 env-alias 之后求值（评审项：核对 index.ts import 顺序，env-alias 必须第一）。
 - **正确性论证**：
   - 前置: 同上假设链
-  - 论证: 拷贝后下游读 `OPENCODE_X` 即得 `FMCODE_X` 值 ⇒ 语义等同用户直设；目标已设不拷 ⇒ I_3；清单完整性由 CI 检查（`scripts/check-env-alias.ts` 或 CI inline：`FMCODE_` 名单非空且每项 ⊆ `OPENCODE_` 全名单 grep 结果）
+  - 论证: 拷贝后下游读 `OPENCODE_X` 即得 `FMCODE_X` 值 ⇒ 语义等同用户直设；目标已设不拷 ⇒ I_3；清单完整性由 `test/cli/env-alias.test.ts` 的对齐测试机械保证（flag.ts 与 `effect/runtime-flags.ts` 两个来源的用户面键 ⊆ 别名表，排除项显式列举；2026-11-12 评审补齐——原稿承诺的 CI 脚本当时并不存在）
   - 后置: 架构 §5.2 后置条件成立
   - 副作用论证: 仅 process.env 拷贝项写入
 
@@ -81,11 +81,11 @@
 - **schema/helper 删除**：`NpmPackage`、`BrewFormula`、`BrewInfoV2`、`ChocoPackage`、`ScoopManifest`、`getBrewFormula`、`upgradeScriptShell`、`NpmConfig` import、`httpOk` 若无消费者随之删。
 - **`cli/upgrade.ts`**：`method === "unknown"` → 现状 return（不升级）；`method === "curl"` → 因 upgrade 为 stub，行为改为发 `UpdateAvailable` 事件（notify 语义）后 return——**自动更新在 #65 落地前整体降级为纯提示**，与 release note 现行"autoupdate: false"要求一致但不再危险。
 - **`cli/cmd/upgrade.ts`**：`--method` 选项与 choices 删除（`detectedMethod` 直用）；`method === "unknown"` 的"仍要安装？"交互随 stub 语义调整——unknown 时直接提示手动安装方式并退出（不再提供绕过）；有 target 或无 target 均走 stub 提示（"从 release 页下载安装"），不执行替换。
-- **uninstall.ts**：映射表删除；`method` 参数保留（curl → 清 binary/shell PATH；unknown → 只清目录）。shell 配置清理**只匹配 fcode 自己的标记**（`# fcode` / `.fcode/bin`）——官方 opencode 的 PATH 行属于另一份安装，目录隔离后不在 fcode 卸载范围内（2026-12-01 评审修订 P2-4）。
+- **uninstall.ts**：映射表删除；`method` 参数保留（curl → 清 binary/shell PATH；unknown → 只清目录）。shell 配置清理**只认安装器写入的形态**：`# fcode` 标记紧跟一条指向 `~/.fcode/bin` 的 `export PATH=`/`fish_add_path`，或一条独立的指向 `~/.fcode/bin` 的 PATH 行；裸 `# fcode` 注释不认领（注释下用户自己的 PATH 行不删）；`--install-dir` 自定义目录的块不自动删（卸载时无法得知当时的目录，文档说明）；所有含块的候选 profile 都清理，不只第一个。官方 opencode 的 PATH 行属于另一份安装，目录隔离后不在 fcode 卸载范围内（2026-12-01 评审修订 P2-4 → 2026-12-04 独立审查 R-5/决策 D-C 修订：第二轮的「标记下一行任意目录都删」会吃掉用户自己的 PATH 行）。
 - **正确性论证**（升级链路收敛）：
   - 前置: 决策"release-only 分发"
   - 论证: latest() 指向 fork ⇒ 提示的版本号正确；upgrade stub ⇒ 不存在"换回官方版"的执行路径（危害根除）；手动命令给出明确指引 ⇒ 用户可完成升级（下载新 release 手动装，#65 后自动化）
-  - 不变量保持: `getReleaseType`、`userAgent`、事件类型（UpdateAvailable/Updated）不变
+  - 不变量保持: 事件类型（UpdateAvailable/Updated）不变；`getReleaseType` 语义不变（签名已改为收已解析版本）；`userAgent()` 已随无消费者接口一并删除（2026-12-04，D-10/✚c）
   - 无回归: 现有 installation 测试按新形态修订（npm/brew 等 latest 用例删除，curl/unknown 用例保留）
 
 ### 5.5 `server/mdns.ts`

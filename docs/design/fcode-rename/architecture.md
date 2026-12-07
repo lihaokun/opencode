@@ -4,8 +4,8 @@
 
 ## 1. 范围（步骤 1）
 
-改：二进制名、安装目录、数据/缓存/状态目录、环境变量前缀（后备兼容）、mDNS 名、release 资产名、分发收敛（删包管理器路径，调研 §4.2）。
-不改：数据库文件名与命名函数（调研 §1.4）、内部包名（调研 §1.1）、User-Agent、项目级 `.opencode/`（步骤 2 子计划）、TUI 标志与上游托管服务（步骤 3）、凭据模块代码（§4，零改动）。
+改：二进制名、安装目录、数据/缓存/状态目录、环境变量前缀（后备兼容）、mDNS 名、release 资产名、分发收敛（删包管理器路径，调研 §4.2）；CLI 入口的用户可见文案——yargs describe/usage、补全脚本的命令名（`scriptName`）、命令横幅与提示、`--mini` 界面文案（splash 头、permission placeholder、「until fcode is restarted」）、`fcode pr` 与 ACP terminal-auth 指向的本二进制（2026-12-04 独立审查 D-D/D-E/D-F 补：调研清单遗漏）。
+不改：数据库文件名与命名函数（调研 §1.4）、内部包名（调研 §1.1）、发给提供商的 User-Agent、项目级 `.opencode/`（步骤 2 子计划）、**TUI（packages/tui）的品牌文案**与上游托管服务（步骤 3）、凭据模块代码（§4，零改动）；ACP 的 `agentInfo.name`/`AuthMethodID`（`OpenCode`/`opencode-login`）是与客户端配对的身份契约，不改。
 
 ## 2. 核心流程
 
@@ -125,7 +125,7 @@ ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
 
 - script/build.ts：outfile dist/<name>/bin/fmcode；smoke test 路径同步；--user-agent 不改
 - packages/opencode/package.json：bin 字段删除（npm shim 对 fork 无意义，见细化 §5.6；2026-12-01 评审修订）
-- fork-release.yml：资产名 fmcode-<os>-<arch>；OPENCODE_CHANNEL=dev → latest（调研 §1.4 选项 b）；安装说明 ~/.fmcode/bin；release note"关闭自动更新"一节保留至 #65 落地
+- fork-release.yml：资产名 fmcode-<os>-<arch>；OPENCODE_CHANNEL=dev → latest（调研 §1.4 选项 b）；安装说明 ~/.fmcode/bin；release note 不再要求关闭自动更新（#65 已随本 PR 落地；安装器默认写 `autoupdate:false` 是保守选择，2026-12-04 修订）
 - FORK_INSTALL.md：安装路径、迁移步骤（见 §6，含两种库名 glob）、先卸官方包说明（调研 §4.3）、凭据不继承说明（§4.2）
 ```
 
@@ -183,7 +183,7 @@ G3：凭据路径恒 fmcode 侧（§4.1 后置条件）⇒ opencode 凭据文件
 - H1: xdg-basedir 未设 XDG 变量时全平台回退 `$HOME/.local/{share,state}`、`$HOME/.config`、`$HOME/.cache`（源码核实）
 - H2: 官方版与 fmcode 可能同时运行——data/cache/state/tmp/config 全目录分离 + 凭据隔离后，两版间无任何共享读写面（各自 `<os.tmpdir>/fmcode` 与 `<os.tmpdir>/opencode` 亦分离）
 - H3: 凭据文件的全部消费者都在 fmcode 侧路径上（实测两处：`auth/index.ts:10`、`mcp/auth.ts:37`，均为 `path.join(Global.Path.data, ...)`，app 改名后自动跟随；grep 复核作例行评审项）
-- H4: `OPENCODE_` 92 名单当前完整；新增变量须同步别名表或显式标"不收"（env-alias 对齐测试强制扫描 flag.ts 与 effect/runtime-flags.ts 两个来源：排除项为 OPENCODE_CLIENT / OPENCODE_PLUGIN_META_FILE / OPENCODE_WORKSPACE_ID，均为进程内机器标识而非用户配置。2026-12-04 修订：OPENCODE_PURE 原被归入"进程内标识"是误判——它支撑用户可见的 `--pure` 开关，已收进别名表，`FCODE_PURE=1` 可用）
+- H4: `OPENCODE_` 92 名单当前完整；新增变量须同步别名表或显式标"不收"（env-alias 对齐测试强制扫描 flag.ts 与 effect/runtime-flags.ts 两个来源：排除项为 OPENCODE_CLIENT / OPENCODE_PLUGIN_META_FILE / OPENCODE_WORKSPACE_ID，均为进程内机器标识而非用户配置。2026-12-04 修订：OPENCODE_PURE 原被归入"进程内标识"是误判——它支撑用户可见的 `--pure` 开关，已收进别名表，`FCODE_PURE=1` 可用。值域注意：该键有两个读点——`Flag.OPENCODE_PURE`（`truthy`：`true`/`1`）与 `RuntimeFlags.pure`（`Config.boolean`：10 个字面量，大小写敏感）——`0`/`false`/`1`/`true` 两处一致，是唯一可推荐的值；`TRUE`/空串会在 layer 构建期以 `SchemaError` 终止启动（预存类，`FCODE_EXPERIMENTAL` 同样；`Flag.truthy` 对齐另开 issue，2026-12-04 独立审查 R-6/决策 D-G）
 
 ### 模块级 invariant
 

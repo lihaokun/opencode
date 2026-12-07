@@ -221,7 +221,12 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
   return {
     config: result,
     pluginOrigins: acc.plugin_origins,
-    dirs: result.plugin?.length ? dirs : [],
+    // The global config dir is a plugin source too (step 1 above), so it is
+    // an install candidate like the project dirs — the server-side gate
+    // covers it, and without it a path plugin declared only in
+    // ~/.config/fcode/tui.json never got the SDK in a TUI process
+    // (independent audit R-7 / decision D-J). The gate still decides.
+    dirs: result.plugin?.length ? unique([Global.Path.config, ...dirs]) : [],
   }
 })
 

@@ -75,7 +75,13 @@ const ALIASES: [fcodeKey: string, openCodeKey: string][] = [
   // surface as Flag) — kept explicit here so the alias covers them before
   // any ConfigProvider snapshot. OPENCODE_PURE backs the user-facing
   // `--pure` flag (review round 2, P2-4: the first version filed it under
-  // "process-internal identity", which it is not).
+  // "process-internal identity", which it is not). It has two readers with
+  // different parsers — Flag.OPENCODE_PURE (`truthy`: "true"/"1") and
+  // RuntimeFlags.pure (Config.boolean: true/yes/on/1/y and their negatives,
+  // case-sensitive, anything else is a SchemaError at layer build) — so
+  // "0"/"false"/"1"/"true" agree everywhere and are the only values to
+  // recommend; `Flag.truthy` alignment is a separate change (independent
+  // audit R-6 / decision D-G).
   ["FCODE_PURE", "OPENCODE_PURE"],
   ["FCODE_AUTO_SHARE", "OPENCODE_AUTO_SHARE"],
   ["FCODE_DISABLE_DEFAULT_PLUGINS", "OPENCODE_DISABLE_DEFAULT_PLUGINS"],

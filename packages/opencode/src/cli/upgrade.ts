@@ -22,6 +22,10 @@ export async function upgrade() {
 
   // Guard: only a strictly newer release acts (never downgrade, never reinstall).
   if (compareVersion(parsed, current) <= 0) return
+  // Channels never cross (I_4): the stable endpoint is expected to exclude
+  // pre-releases, but a beta published without --prerelease would surface
+  // there — the tag grammar is the authority, not the endpoint (L2).
+  if (parsed.channel !== current.channel) return
 
   const kind = Installation.getReleaseType(current, parsed)
 

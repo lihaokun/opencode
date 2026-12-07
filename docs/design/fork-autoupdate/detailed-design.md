@@ -43,11 +43,11 @@
 - **调用关系**：callers: `compareVersion`、`cli/upgrade.ts`（渠道判定）、§5.2 beta 渠道过滤；callees: 无（纯正则 + Number）。
 - **实现思路**（推导连续）：
   1. `text.replace(/^v/, "")` 去前导 v
-  2. 正则 `^(\d+)\.(\d+)\.(\d+)-fmv(\d+)(?:\.(\d+))?(?:-beta\.(\d+))?$` 捕获基线三段、N、M（可选）、k（可选）；**锚定首尾**（`^...$`）——`1.18.31-fmv3-pr59.2`、`1.18.31`、`1.18.31-fmv02`（前导零）等一律不匹配
+  2. 正则 `^v?(NUM)\.(NUM)\.(NUM)-fmv(NUM)(?:\.(NUM))?(?:-beta\.(NUM))?$`（`NUM = (0|[1-9][0-9]*)`）捕获基线三段、N、M（可选）、k（可选）；**锚定首尾**（`^...$`）——`1.18.31-fmv3-pr59.2`、`1.18.31`、`01.18.31-fmv2` / `1.18.31-fmv02` / `-beta.01`（任何段的前导零）等一律不匹配（2026-12-04 评审 P1-10：全段禁前导零，与 `fork-release.yml`、`fm-install.py` 三处文法逐字符一致）
   3. 各捕获段转 Number；M 缺省 0；k 缺省 0
-  4. `channel = k > 0 ? "beta" : "stable"`
+  4. `channel = k 存在 ? "beta" : "stable"`（`-beta.0` 是 beta；2026-12-04 修订，原稿写 `k > 0`，被第一轮评审的 `-beta.0` 用例证伪）
   5. 返回 `{ baseline: {major, minor, patch}, generation: N, ordinal: M, channel, betaNumber: k }`
-- **分支覆盖**：完整匹配 / M 省略 / M+k 都省略 / 仅 k / 前导 v / 非 fork 版本（undefined）/ 前导零（undefined，待评审项定夺）/ 多余后缀（undefined）。八类输入覆盖于测试。
+- **分支覆盖**：完整匹配 / M 省略 / M+k 都省略 / 仅 k / 前导 v / 非 fork 版本（undefined）/ 任何段前导零（undefined）/ 多余后缀（undefined）。八类输入覆盖于测试。
 - **退出覆盖**：唯一返回点，无错误路径（正则不匹配即 undefined）。
 - **callee 契约**：`String.replace`（首现替换）、`Number`（非法串 NaN——被正则 `\d+` 保证不出现）。
 - **循环刻画**：无循环。
@@ -79,7 +79,7 @@
 - **实现思路**：
   1. stable：`GET /repos/lihaokun/opencode/releases/latest` → `tag_name` 去 v（现有实现逻辑，仅换 channel 参数语义）
   2. beta：`GET /repos/lihaokun/opencode/releases?per_page=100` → 逐条 `parseVersion(tag_name)`，取 `channel === "beta"` 的条目（**文法过滤是真正的门**——`-beta.k` 后缀即在 beta 渠道；`prerelease === true` 字段作辅助过滤，但注明 fork-release.yml 仅在后期的 release create 才加 `--prerelease`，历史条目可能缺该标记，故文法判定优先）→ `compareVersion` 归约取最大 → 去 v 返回
-  3. beta 空集（过滤后无元素）→ `UpgradeFailedError("no beta release found")`（2026-12-04 修订：原稿写 orDie，实现一直是 typed failure）。列表过滤 `draft === false`（2026-12-04，评审 P2-3：误建的 draft 不该被当成最新 beta）；**不翻页**——仓库当前 9 个 release，`per_page=100` 单页覆盖，引入条件：release 总数 ≥ 80 时加 `page=` 循环。三个 GitHub 请求共用 `Effect.timeout("30s")`（原稿无超时，停滞连接会无限期挂住启动时的自动检查）。
+  3. beta 空集（过滤后无元素）→ `UpgradeFailedError("no beta release found")`（2026-12-04 修订：原稿写 orDie，实现一直是 typed failure）。列表过滤 `draft === false`（2026-12-04，评审 P2-3：误建的 draft 不该被当成最新 beta）；**不翻页**——仓库当前 9 个 release，`per_page=100` 单页覆盖，引入条件：release 总数 ≥ 80 时加 `page=` 循环。三个 GitHub 请求共用 `Effect.timeout("30s")`——只覆盖到响应头（`HttpClient.transform` 包的是 `execute`），资产 body 另有 60s **空闲**超时（`Stream.timeoutOrElse`，每个 chunk 之间；慢而持续的下载不受限，停滞的连接会被打断并释放升级锁；2026-12-04 独立审查 L8）。
 - **分支覆盖**：stable 端点 / beta 端点非空 / beta 过滤后空（typed failure）/ draft 条目被过滤 / 超时（typed failure）/ API 非 200（httpOk 抛 → 调用方处理）。
 - **正确性论证**：
   - 前置: H1/H5（资产与列表假设）

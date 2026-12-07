@@ -72,7 +72,7 @@ python3 fm-install.py --mode build --source .      # 构建当前本地仓库
 
 | 选项                   | 用途 / 默认值                                                                           |
 | ---------------------- | --------------------------------------------------------------------------------------- |
-| `--install-dir <目录>` | 安装 `fcode` 和 `rg`，默认 `~/.fcode/bin`。用自定义目录（如 `~/.local/bin`）时：`fcode uninstall` 按 `# fcode` 标记块清理 PATH 行；升级不会往该目录放 `package.json` |
+| `--install-dir <目录>` | 安装 `fcode` 和 `rg`，默认 `~/.fcode/bin`。用自定义目录（如 `~/.local/bin`）时：`fcode upgrade`/`fcode uninstall` 把它当作 release 安装（与 `~/.fcode/bin` 同等识别）；升级不会往该目录放 `package.json`；**`fcode uninstall` 只清理指向默认目录 `~/.fcode/bin` 的 PATH 行**，自定义目录的 `# fcode` 块要自己删 |
 | `--config-dir <目录>`  | 要修改的全局配置目录，默认 `$XDG_CONFIG_HOME/fcode`，未设置时为 `~/.config/fcode` |
 | `--no-modify-path`     | 不修改 shell 配置或 Windows 用户 PATH，改由自己添加安装目录                             |
 | `--help`               | 查看全部参数、依赖要求与示例                                                            |
@@ -182,6 +182,14 @@ echo 'export PATH="$HOME/.fcode/bin:$PATH"' >> ~/.zshrc
 - 安装器默认写入 `"autoupdate": false`，这是保守选择；自从更新器只读本 fork 的 release（#65）起不再是安全必需，可自行改为 `true`。
 
 Windows 上升级时正在运行的 `fcode.exe` 会被改名为 `fcode.exe.old` 占位（运行中的文件不能删除），**下一次升级**开始时清理它——期间多出一个 `.old` 文件属正常。
+
+### 卸载
+
+`fcode uninstall` 删除数据、缓存、状态目录（配置目录可选保留）并清理 shell 配置里 fcode 自己的 PATH 行。边界如实说明：
+
+- **PATH 行的识别**：只认安装器写入的形态——`# fcode` 标记紧跟一条指向 `~/.fcode/bin` 的 `export PATH=` / `fish_add_path`，或一条独立的指向 `~/.fcode/bin` 的 PATH 行。一行裸 `# fcode` 注释不算 fcode 的（注释下面你自己写的 PATH 行不会被删）；`--install-dir` 自定义目录的块也不算（卸载时无法得知当时的目录），需要自己删。所有含 fcode 块的 profile 都会被清理，不只是第一个。
+- **二进制不自动删**（运行中的程序不能可靠地自删）：结束时会提示 `rm` 掉 `fcode` 和同目录的 `rg`；默认目录下再 `rmdir ~/.fcode/bin`（只在空目录时成功，里面装过的 LSP server 等不会被删）。
+- **Windows 用户 PATH（注册表）**：安装器会写入，卸载**不**清理，需在「环境变量」里手动移除。
 
 ---
 

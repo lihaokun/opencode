@@ -17,7 +17,7 @@ interface UninstallArgs {
 
 interface RemovalTargets {
   directories: Array<{ path: string; label: string; keep: boolean }>
-  shellConfig: string | null
+  shellConfigs: string[]
   binary: string | null
 }
 
@@ -94,10 +94,10 @@ async function collectRemovalTargets(args: UninstallArgs, method: Installation.M
     { path: Global.Path.state, label: "State", keep: false },
   ]
 
-  const shellConfig = method === "curl" ? await getShellConfigFile() : null
+  const shellConfigs = method === "curl" ? await getShellConfigFiles() : []
   const binary = method === "curl" ? process.execPath : null
 
-  return { directories, shellConfig, binary }
+  return { directories, shellConfigs, binary }
 }
 
 async function showRemovalSummary(targets: RemovalTargets, method: Installation.Method) {
@@ -122,8 +122,8 @@ async function showRemovalSummary(targets: RemovalTargets, method: Installation.
     prompts.log.info(`  ✓ Binary: ${shortenPath(targets.binary)}`)
   }
 
-  if (targets.shellConfig) {
-    prompts.log.info(`  ✓ Shell PATH in ${shortenPath(targets.shellConfig)}`)
+  for (const file of targets.shellConfigs) {
+    prompts.log.info(`  ✓ Shell PATH in ${shortenPath(file)}`)
   }
 }
 
@@ -153,24 +153,29 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
     spinner.stop(`Removed ${dir.label}`)
   }
 
-  if (targets.shellConfig) {
-    spinner.start("Cleaning shell config...")
-    const err = await cleanShellConfig(targets.shellConfig).catch((e) => e)
+  for (const file of targets.shellConfigs) {
+    spinner.start(`Cleaning ${shortenPath(file)}...`)
+    const err = await cleanShellConfig(file).catch((e) => e)
     if (err) {
-      spinner.stop("Failed to clean shell config", 1)
-      errors.push(`Shell config: ${err.message}`)
+      spinner.stop(`Failed to clean ${shortenPath(file)}`, 1)
+      errors.push(`Shell config ${shortenPath(file)}: ${err.message}`)
     } else {
-      spinner.stop("Cleaned shell config")
+      spinner.stop(`Cleaned ${shortenPath(file)}`)
     }
   }
 
   if (method === "curl" && targets.binary) {
     UI.empty()
-    prompts.log.message("To finish removing the binary, run:")
-    prompts.log.info(`  rm "${targets.binary}"`)
-
+    // The installer puts fcode and rg side by side; neither is removed by
+    // this command (a running executable cannot delete itself reliably), so
+    // both are named (independent audit L5).
     const binDir = path.dirname(targets.binary)
+    prompts.log.message("To finish removing the binaries, run:")
+    prompts.log.info(`  rm "${targets.binary}"`)
+    prompts.log.info(`  rm "${path.join(binDir, process.platform === "win32" ? "rg.exe" : "rg")}" 2>/dev/null`)
     if (binDir.includes(".fcode")) {
+      // Only succeeds once the directory is empty (LSP servers and other
+      // tools installed under ~/.fcode/bin keep it alive).
       prompts.log.info(`  rmdir "${binDir}" 2>/dev/null`)
     }
   }
@@ -187,17 +192,33 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
   prompts.log.success("Thank you for using fcode!")
 }
 
-// A profile "belongs to fcode" when it carries fcode's marker line or a PATH
-// entry into fcode's own bin directory. Line-level: `# fcode-custom` is not
-// our marker (review round 2, P1-11).
+// A profile "belongs to fcode" when it carries a PATH entry into fcode's own
+// bin directory — the installer's block (the `# fcode` marker followed by the
+// PATH command it wrote) or a standalone line. A bare `# fcode` comment does
+// NOT count (independent audit R-5 / decision D-C): the previous version
+// claimed any profile with the marker and deleted the next line whatever it
+// named, which ate a user's own PATH line under their own comment. The
+// installer (script/fm-install.py) writes `"\n# fcode\n" + <command> + "\n"`
+// with the command `export PATH=<dir>:"$PATH"` / `fish_add_path --prepend
+// <dir>`, <dir> defaulting to ~/.fcode/bin.
 const MARKER = "# fcode"
-const ownsProfile = (content: string) =>
-  content.split("\n").some((line) => {
-    const trimmed = line.trim()
-    return trimmed === MARKER || (trimmed.startsWith("export PATH=") && trimmed.includes("/.fcode/bin")) || trimmed.includes("/.fcode/bin:")
-  })
+const isPathCommand = (trimmed: string) => trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")
+// Only the default install directory is recognisable on its own; a
+// `--install-dir` line names a directory uninstall never knew (D-C).
+const isFcodePath = (trimmed: string) => isPathCommand(trimmed) && trimmed.includes("/.fcode/bin")
+// The installer's block: the marker line, then its PATH command.
+const blockAt = (lines: string[], index: number) =>
+  lines[index]?.trim() === MARKER && isFcodePath(lines[index + 1] ?? "")
+const ownsProfile = (content: string) => {
+  const lines = content.split("\n")
+  return lines.some((line, index) => blockAt(lines, index) || isFcodePath(line.trim()))
+}
 
-export async function getShellConfigFile(): Promise<string | null> {
+// Every candidate carrying one of fcode's PATH entries — not just the first:
+// the installer may have been run from different shells, and a block in a
+// later candidate must not survive because an earlier one was cleaned
+// (independent audit R-5).
+export async function getShellConfigFiles(): Promise<string[]> {
   const shell = path.basename(process.env.SHELL || "bash")
   // Global.Path.home honours OPENCODE_TEST_HOME, so tests can isolate the
   // real profile lookup (os.homedir() ignored it — review round 2, P1-12iii).
@@ -224,7 +245,7 @@ export async function getShellConfigFile(): Promise<string | null> {
   }
 
   const candidates = configFiles[shell] || configFiles.bash
-
+  const found: string[] = []
   for (const file of candidates) {
     const exists = await fs
       .access(file)
@@ -232,47 +253,36 @@ export async function getShellConfigFile(): Promise<string | null> {
       .catch(() => false)
     if (!exists) continue
 
-    // Only fcode's own markers: the official opencode keeps its own install
+    // Only fcode's own entries: the official opencode keeps its own install
     // directory and PATH lines, and removing those is not fcode's to do.
-    if (ownsProfile(await Filesystem.readText(file).catch(() => ""))) {
-      return file
-    }
+    if (ownsProfile(await Filesystem.readText(file).catch(() => ""))) found.push(file)
   }
 
-  return null
+  return found
 }
 
-// Removes what fm-install.py wrote: a two-line block — the marker, then the
-// PATH command it added (`export PATH=<dir>:$PATH`, or `fish_add_path …`).
-// The command is removed because it follows the marker, whatever directory
-// it names: `fm-install.py --install-dir ~/.local/bin` writes that path under
-// `# fcode`, and a `.fcode/bin`-only match used to delete the marker and
-// orphan the line. Standalone PATH lines into fcode's own bin directory are
-// removed too; `.fcode-tools/bin` and the official opencode's lines are not
-// fcode's (review round 2, P1-11).
-const isPathCommand = (trimmed: string) => trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")
+export const getShellConfigFile = async () => (await getShellConfigFiles())[0] ?? null
 
 export async function cleanShellConfig(file: string) {
   const content = await Filesystem.readText(file)
   const lines = content.split("\n")
 
   const filtered: string[] = []
-  let afterMarker = false
+  let skipNext = false
 
-  for (const line of lines) {
-    const trimmed = line.trim()
-
-    if (trimmed === MARKER) {
-      afterMarker = true
+  for (const [index, line] of lines.entries()) {
+    // The PATH command that belongs to the marker removed just above.
+    if (skipNext) {
+      skipNext = false
       continue
     }
-
-    if (afterMarker) {
-      afterMarker = false
-      if (isPathCommand(trimmed)) continue
+    // The installer's block: marker and its PATH line go together.
+    if (blockAt(lines, index)) {
+      skipNext = true
+      continue
     }
-
-    if (isPathCommand(trimmed) && trimmed.includes("/.fcode/bin")) continue
+    // A standalone PATH entry into fcode's own bin directory.
+    if (isFcodePath(line.trim())) continue
 
     filtered.push(line)
   }

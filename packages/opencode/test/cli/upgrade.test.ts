@@ -120,4 +120,20 @@ describe("cli/upgrade (auto path)", () => {
     expect(result.calls).toEqual(["latest:stable"])
     expect(result.events).toEqual([])
   })
+
+  // Independent audit L2: the stable endpoint is expected to exclude
+  // pre-releases, but a beta published without --prerelease would surface
+  // there. The tag grammar is the authority: a stable install never crosses
+  // onto a beta, and a beta install never drops onto a stable release.
+  test("never crosses channels: a stable install ignores a beta on the stable endpoint", async () => {
+    const result = await run({ method: "curl", latest: "1.18.31-fmv9-beta.1" })
+    expect(result.calls).toEqual(["latest:stable"])
+    expect(result.events).toEqual([])
+  })
+
+  test("never crosses channels: a beta install ignores a stable release", async () => {
+    const result = await run({ method: "curl", version: "1.18.31-fmv9-beta.1", latest: "1.18.31-fmv9" })
+    expect(result.calls).toEqual(["latest:beta"])
+    expect(result.events).toEqual([])
+  })
 })

@@ -127,11 +127,19 @@ describe("env-alias alignment with flag.ts", () => {
 // an import-time copy is sufficient — verified in a subprocess like the
 // precedence tests above.
 describe("env-alias OPENCODE_PURE", () => {
-  it("copies FCODE_PURE to OPENCODE_PURE", () => {
-    const out = run(
-      { FCODE_PURE: "1", OPENCODE_PURE: undefined },
-      `import "./src/env-alias"; const { Flag } = await import("@opencode-ai/core/flag/flag"); console.log(JSON.stringify([process.env.OPENCODE_PURE, Flag.OPENCODE_PURE]))`,
+  // The RuntimeFlags reader is Config.boolean over the process env, the same
+  // decoding `effect/runtime-flags.ts` performs (via its ConfigProvider).
+  const probe = (value: string) =>
+    run(
+      { FCODE_PURE: value, OPENCODE_PURE: undefined },
+      `import "./src/env-alias"; const { Flag } = await import("@opencode-ai/core/flag/flag"); const { Config, ConfigProvider, Effect } = await import("effect"); const decoded = await Effect.runPromise(Config.boolean("OPENCODE_PURE").pipe(Config.withDefault(false), Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(process.env))))); console.log(JSON.stringify([process.env.OPENCODE_PURE, Flag.OPENCODE_PURE, decoded]))`,
     ).trim()
-    expect(out).toBe(JSON.stringify(["1", true]))
+
+  it("copies FCODE_PURE to OPENCODE_PURE (both readers see it)", () => {
+    // Independent audit R-6 (decision D-G): the two readers parse differently
+    // (Flag.truthy: "true"/"1"; Config.boolean: 10 literals). "0"/"1" are the
+    // values that agree everywhere and the ones to recommend.
+    expect(probe("1")).toBe(JSON.stringify(["1", true, true]))
+    expect(probe("0")).toBe(JSON.stringify(["0", false, false]))
   })
 })

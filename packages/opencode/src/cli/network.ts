@@ -68,7 +68,11 @@ export function resolveNetworkOptionsNoConfig(args: NetworkOptions, config?: Con
   const mdnsExplicitlySet = hasBooleanArg("--mdns")
   const mdnsDomainExplicitlySet = hasArg("--mdns-domain")
   const mdns = mdnsExplicitlySet ? args.mdns : (config?.server?.mdns ?? args.mdns)
-  const mdnsDomain = mdnsDomainExplicitlySet ? args["mdns-domain"] : (config?.server?.mdnsDomain ?? args["mdns-domain"])
+  // An explicitly empty --mdns-domain ("") is treated as unset so the default
+  // from server/mdns.ts applies; otherwise `""` would be advertised as the
+  // host while the banner prints an empty name (independent audit L3).
+  const mdnsDomainArg = args["mdns-domain"]?.trim() || undefined
+  const mdnsDomain = mdnsDomainExplicitlySet ? mdnsDomainArg : config?.server?.mdnsDomain || mdnsDomainArg
   const port = portExplicitlySet ? args.port : (config?.server?.port ?? args.port)
   const hostname = hostnameExplicitlySet
     ? args.hostname
