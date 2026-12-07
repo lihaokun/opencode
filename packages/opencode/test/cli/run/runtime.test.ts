@@ -2,6 +2,8 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { OpencodeClient } from "@opencode-ai/sdk/v2"
 import { runInteractiveMode } from "@/cli/cmd/run/runtime"
 import type { FooterApi, RunProvider } from "@/cli/cmd/run/types"
+import { TuiConfig } from "@/config/tui"
+import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 
 type SessionMessage = NonNullable<Awaited<ReturnType<OpencodeClient["session"]["messages"]>>["data"]>[number]
 
@@ -179,6 +181,9 @@ describe("run interactive runtime", () => {
     spyOn(sdk.app, "agents").mockImplementation(() => ok([]))
     spyOn(sdk.experimental.resource, "list").mockImplementation(() => ok({}))
     spyOn(sdk.command, "list").mockImplementation(() => ok([]))
+    // Never build the real TuiConfig layer here: it is memoized for the whole bun
+    // process and with the real cwd it installs @opencode-ai/plugin into <repo>/.opencode (#119).
+    spyOn(TuiConfig, "get").mockResolvedValue(createTuiResolvedConfig())
 
     const task = runInteractiveMode(
       {
