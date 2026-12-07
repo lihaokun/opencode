@@ -1,6 +1,6 @@
 # 修正方案 — unit 分片 CLI 子进程测试超时（#117）
 
-- 状态：根因已定位并本机复现；修复已实施（测试基建，不改产品代码）。首轮 CI（run 47053727761）：6 个 unit 分片零冻结；HttpApi exerciser 不走 test preload 仍吃 audit → 第二轮把 `NPM_CONFIG_AUDIT=false` 提到 job 级并修正 npm 缓存路径。第二轮 CI（run 47058836302，head 02dca460be）：**linux 三分片 + windows 3/3 全绿，exerciser 绿，六分片 trace 零冻结**；windows 残留两族与 #117 无关（windows 1/3 `shell-background` 10s——#93 同样的 3 个用例；windows 2/3 ShareNext——ModelsDev 真实网络请求，见文末 P4）
+- 状态：根因已定位并本机复现；修复已实施（测试基建，不改产品代码）；**2026-12-07 评审轮按 reviewer 意见精简为核心修复**（见第九部分：移除常驻诊断、`NPM_CONFIG_CACHE` 透传、exerciser 自包含、新增回归测试）。首轮 CI（run 47053727761）：6 个 unit 分片零冻结；HttpApi exerciser 不走 test preload 仍吃 audit → 第二轮把 `NPM_CONFIG_AUDIT=false` 提到 job 级并修正 npm 缓存路径。第二轮 CI（run 47058836302，head 02dca460be）：**linux 三分片 + windows 3/3 全绿，exerciser 绿，六分片 trace 零冻结**；windows 残留两族与 #117 无关（windows 1/3 `shell-background` 10s——#93 同样的 3 个用例；windows 2/3 ShareNext——ModelsDev 真实网络请求，见文末 P4）
 - 日期：2026-12-03
 - 对应 issue：[#117](https://github.com/lihaokun/opencode/issues/117)
 - workflow 路径：`docs/workflow.md` §7 bug-fix flow；修复分类：测试/CI 基建，不改变公共接口或 Agent 契约
@@ -15,7 +15,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 
 ## 第二部分：根因
 
-1. `packages/opencode/src/config/config.ts:452`：配置加载器对**每个**配置目录 forkDetach 一个 `Npm.install(dir, { add: "@opencode-ai/plugin" })`；目录没有 `node_modules` 就走 `Arborist.reify`（真实的 `npm install`）。
+1. `packages/opencode/src/config/config.ts:453-472`（`config/tui.ts:237` 的 TUI 配置 layer 有同类安装）：配置加载器对**每个**配置目录 forkDetach 一个 `Npm.install(dir, { add: "@opencode-ai/plugin" })`；目录没有 `node_modules` 就走 `Arborist.reify`（真实的 `npm install`）。
 2. 测试隔离保证了"没有"是常态：`test/preload.ts` 给每个 bun test 进程一个新的 `XDG_CONFIG_HOME`；CLI harness 给每个子进程新的 `HOME`/XDG（tmpdir）。于是**每个测试进程、每个 ACP 子进程**启动时都装一次 `@opencode-ai/plugin`。
 3. Arborist 默认 `audit: true`。registry 对 `@opencode-ai/plugin`（~12,000 个已发布版本）、`@opencode-ai/sdk`（~11,800）返回 advisory；`@npmcli/metavuln-calculator` 的 `Advisory.load → testVersions` 对每个版本跑 `semver.satisfies` → **60–90s 纯 CPU，在该进程主线程**。测试进程与子进程同时跑 → 两个核各 ~100%。
 4. 主线程被占满 → 事件循环冻结 53–94s → 窗口内所有 timer 迟到 → 30s/60s 的 ACP 请求 deadline 与 harness 60s 子进程 deadline 落在窗口内就红，落在窗口外就绿。
@@ -35,7 +35,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 
 1. `packages/opencode/test/preload.ts`：`process.env["NPM_CONFIG_AUDIT"] = "false"`。子进程经 `{...process.env}` 继承，测试进程与 ACP 子进程的 audit 同时消失。
 2. `.github/workflows/test.yml`：job 级 `env: NPM_CONFIG_AUDIT: "false"`——首轮修复后 unit 六分片零冻结，但 HttpApi exerciser（`bun run test:httpapi`，不经过 test preload）在两次 attempt 各有一个不同的 30s scenario 超时（`vcs.diff.raw`、`command.list`），同一根因；再加 `Cache npm`（路径由 `npm config get cache` 解析；首版写成 `runner.temp/..` 指错目录），让每个新配置目录的剩余安装 IO 从 ~55s 降到 ~10s。
-3. 保留诊断 preload（lag + `/proc` + 冻结期 CPU profile）、junit reporter、runner shape、artifact 上传作为回归 tripwire；删除两个一次性探针步骤；撤销 ACP 子进程的 `--cpu-prof` 钩子。lag 改用 `performance.now()`（Hyper-V runner 上见过 `Date.now()` 单样本跳 40 分钟）。
+3. ~~保留诊断 preload、junit reporter、runner shape、artifact 上传作为回归 tripwire~~ **[已废弃，2026-12-07 评审轮]**：reviewer 要求 PR 精简为核心修复，且常驻诊断自身有四个已复现问题（profiler 启动即开且健康分片永不 stop、`ps --ppid` 参数错排、`Profiler.stop` 无错误处理、`mkdir ../../ci-diag` 越界 + artifact 名缺 `run_attempt`）。诊断代码已整体移除；定位时它产出的证据链保留在本文第二部分。复发时的重加要点：profiler 改为观察到首个 ≥5s 空隙后再 start（不要常驻）、孙进程查询用 `ps --ppid p1,p2`（逗号分隔）、`Profiler.stop` 回调处理 `err` 并给 Promise 加 `.catch`、输出目录用 `$GITHUB_WORKSPACE` 绝对路径、artifact 名带 `-${{ github.run_attempt }}`。
 
 不改：测试集合、任何超时预算、`--max-concurrency`、turbo 调度、产品代码。
 
@@ -61,10 +61,10 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | 文件                                        | 改动                                           | 状态  |
 | ------------------------------------------- | ---------------------------------------------- | ----- |
 | `packages/opencode/test/preload.ts`         | `NPM_CONFIG_AUDIT=false` + 注释                | 本 PR |
-| `.github/workflows/test.yml`                | `Cache npm` 步骤；删探针步骤                   | 本 PR |
-| `packages/opencode/test/ci-diag-preload.ts` | 保留；lag 用单调时钟；注释更新                 | 本 PR |
-| `packages/opencode/test/lib/cli-process.ts` | 撤销 `--cpu-prof` 钩子（文件回到 dev 版本，零 diff） | 本 PR |
-| `.gitignore`                                | `/ci-diag`                                     | 本 PR |
+| `.github/workflows/test.yml`                | job 级 `NPM_CONFIG_AUDIT=false`；`Locate npm cache`（含 `NPM_CONFIG_CACHE` → `$GITHUB_ENV`）+ `Cache npm`；`Run unit tests` 回到 dev 版本 | 本 PR |
+| `packages/opencode/test/ci-diag-preload.ts` | 已删除（评审轮；曾用于定位，见 §四.3）          | 本 PR |
+| `packages/opencode/test/server/httpapi-exercise/environment.ts` | `NPM_CONFIG_AUDIT=false`（脚本自包含）        | 本 PR |
+| `packages/opencode/test/preload.test.ts`     | 新增：env / `NpmConfig.load().audit` / exerciser 子进程 三条回归 | 本 PR |
 
 ## 第八部分：文档更新清单
 
@@ -81,3 +81,60 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 - (P2) harness `ChildProcess.make` 加 `forceKillAfter` 让超时回收有界。
 - (P3) 配置加载器是否真的需要在每个 fresh 配置目录预装 `@opencode-ai/plugin`。
 - (P4) **单元测试里的 ModelsDev 真实网络请求**（Windows 2/3 ShareNext 失败的根因，与 #117 无关）：`ModelsDev.layer` 构造时 `forkScoped(refresh())`（`packages/core/src/models-dev.ts:255-258`），`refresh()` 判 `fresh()` 看的是 `Global.Path.cache/models.json` 而不是 `OPENCODE_MODELS_PATH`——opencode test preload 只设了后者（fixture），所以**每个**构建了 `Provider.node` 的测试进程（`ShareNext.node → Provider.node → ModelsDev.node`）都会在 layer 构造时发起一次真实 `GET https://models.opencode.ai/api.json`，而且用的是**该测试的 fake HttpClient**（override 替换的是 `httpClient` node）。探针（fixture MODELS_PATH + DISABLE=false 构造 `ModelsDev.node`）实测 fake client 收到 `GET https://models.opencode.ai/api.json`。CI 上它 ~100–300ms，偶尔抢在断言前落到 `seen[]` → `expect(seen.map(...)).toEqual([...])` 多出一行（run 47058836302 windows 2/3，历史首见，重跑即绿）；本机经代理 5.4s，首个用例直接 5s 超时（10 次跑 6 次红），加 `OPENCODE_DISABLE_MODELS_FETCH=true` 10/10 绿 3.1s。core 包 preload 自 2026-06-22（`d2c866bf70`）就设了该 flag。**不能**只在 opencode preload 加 flag：`populate()` 在无缓存文件时返回 `{}`，`provider.test.ts`/`model-status.test.ts` 等靠 `OPENCODE_MODELS_PATH` fixture 经 `get()` 取数——`get()` 走 `loadFromDisk`（读 MODELS_PATH）本来就不需要网络，所以 `refresh()` 对 `fresh()` 的判据应改为看 `OPENCODE_MODELS_PATH`（或 flag 设了 MODELS_PATH 时跳过 refresh）；改产品代码前另开 fix 流程。
+
+## 第九部分：评审轮修正（2026-12-07，PR #118 review）
+
+状态：**已实施，待 CI 验证**（方案经用户确认 2026-12-07）。reviewer（lihaokun）要求 PR 精简为核心修复并尽快合入。逐条核实结论（都做了实测，不是照单全收）：
+
+### 核实结果
+
+| 评审项 | 核实 | 结论 |
+|---|---|---|
+| P1.1 `ci-diag-preload.ts` 常驻开销：进程启动即开 5ms Profiler，健康分片永不 `stop()` | 读码确认：L201 `profile.start()` 无条件，L206 仅 `lagMaxMs >= 10_000` 才 stop；每秒 `Bun.spawnSync("ps")` 1–2 次（r08/r09 短测开销淹没在噪声里，长跑 6–33 分钟的累积没测，但"永不 stop"是结构性问题） | 成立 |
+| P1.1 `ps` 参数错排 | 实测 `ps -o ... --ppid --ppid <pid1> <pid2>` → `error: process ID list syntax error`；正确形式 `--ppid pid1,pid2` | 成立（grandchildren 静默为空） |
+| P1.1 `profile.stop()` 无错误处理/无 `.catch` | 读码确认：`session.post("Profiler.stop", (_, p) => resolve(p))` 丢 `err`，`!result.profile` 时 `TypeError`，调用处 `void ... .then()` 无 `.catch()` | 成立 |
+| P1.1 `mkdir -p "../../ci-diag"` 建到工作区上两层 | step cwd 是仓库根，`../../` 确实越界；junit 没报错是靠 preload 自己按 `OPENCODE_CI_DIAG_DIR` `mkdir` 兜住 | 成立 |
+| P1.1 artifact 名缺 `run_attempt`/`overwrite` | 读码确认：e2e job 的 playwright artifact 带了 `-${{ github.run_attempt }}`，unit 的没带；重跑同名会 409 | 成立 |
+| P1.2 `Cache npm` 对 CLI 子进程 100% 未命中 | 实测 `NpmConfig.load`：`HOME` 被改写、无 `NPM_CONFIG_CACHE` → cache=`<HOME>/.npm/_cacache`；设 `NPM_CONFIG_CACHE` → cache=该值 | 成立（`cli-process.ts:71` 给每个子进程新 `HOME`，缓存被绕过） |
+| P1.3 exerciser 本地冷缓存仍吃 audit | 读码确认：`environment.ts` 不设 audit，只靠 job 级 env | 成立 |
+| P1.4 缺自动化回归 | `packages/core/test/preload.test.ts` 存在（4 行），opencode 无对应文件 | 成立 |
+| P2.1 标题前缀 `ci(` 不在允许集合 | `pr-standards.yml:88` 与 `AGENTS.md:17`：feat/fix/docs/chore/refactor/test（作者是 team member 所以没被打回） | 成立 |
+| P2.2 `config.ts:452` 是空行 | 当前 dev：`npmSvc.install` 在 `config.ts:453-472`；`config/tui.ts:237` 有同类 `npm.install` | 成立 |
+| P2.2 devlog 写"已同步回写 `CLAUDE.md`" | 仓库跟踪的是 `AGENTS.md`；`CLAUDE.md`/`docs/workflow.md` 是本地文件（`.git/info/exclude`） | 成立（改为注明"本地"） |
+| P2.3 `arborist.auditReport` 无人读取 | 读码确认（`Npm.reify` 不读 auditReport）；属 P1 首启 UX 的延伸，不放本 PR | 记为后续 |
+
+### 修正方案
+
+1. **移除常驻诊断**：删 `packages/opencode/test/ci-diag-preload.ts`；`test.yml` 删 `DIAG`/`DIAG_FLAGS`/`--preload`/junit reporter、`Upload unit diagnostics` 步骤、`Report runner shape` 步骤；删 `.gitignore` 的 `/ci-diag`。根因已定位，按 reviewer 意见不留 tripwire；本文档保留"若复发如何重新加诊断"的说明（探针做法、ps 正确形式、artifact 名带 attempt、profiler 应 lazy start）。
+2. **`NPM_CONFIG_CACHE` 透传**：`Locate npm cache` 步骤同时 `echo "NPM_CONFIG_CACHE=$dir" >> "$GITHUB_ENV"`，让测试进程与所有 CLI 子进程（`HOME` 被覆写）统一命中 `Cache npm`。Windows 路径含反斜杠，`$GITHUB_ENV` 原样透传。
+3. **exerciser 自包含**：`packages/opencode/test/server/httpapi-exercise/environment.ts` 顶部 `process.env.NPM_CONFIG_AUDIT = "false"`。
+4. **回归测试**：新增 `packages/opencode/test/preload.test.ts`（镜像 core）：(a) `expect(process.env.NPM_CONFIG_AUDIT).toBe("false")`；(b) `NpmConfig.load(dir)` 解析出 `audit === false`。exerciser 的 `environment.ts` 不能被单测 import（它在模块顶层改 `XDG_*`/`OPENCODE_DB`，bun 又把整个 shard 跑在一个进程里，会污染后续测试）→ 用子进程 `bun -e "await import('<environment.ts>'); console.log(process.env.NPM_CONFIG_AUDIT)"` 断言输出 `false`。
+5. **PR 标题**改为 `fix(test): …`。
+6. **文档事实**：行号改 `config.ts:453-472` 并补 `config/tui.ts:237`；devlog 的 `CLAUDE.md` 改为"本地 `CLAUDE.md`（未跟踪）"；§七代码清单同步精简后的改动。
+
+### 正确性论证
+
+- **根因消除不变**：核心修复（`NPM_CONFIG_AUDIT=false` preload + job 级 + `Cache npm`）逐字节不动；移除的只是观测代码，不在任何被测路径上。
+- **缓存命中扩大**：`NPM_CONFIG_CACHE` 只是 npm 的 cache 目录配置，不改安装结果；子进程从"每次冷缓存 reify"变成"命中 runner 缓存"，与测试进程一致。
+- **无回归**：删掉的 `--preload`/reporter 不影响用例集合与断言；`.gitignore` 一行只影响本地未跟踪目录。修后本机三个 shard 全量 + CI 全绿为准。
+
+### 测试用例清单（增量）
+
+| 类型 | 用例 | 状态 |
+|---|---|---|
+| 回归 | `test/preload.test.ts`：`NPM_CONFIG_AUDIT === "false"`；`NpmConfig.load().audit === false` | 已加（本 PR） |
+| 回归 | 同文件：子进程 import `httpapi-exercise/environment.ts` 后输出 `AUDIT=false`（子进程 env 先 strip 该变量，避免从 preload 继承造成假绿） | 已加（本 PR） |
+| falsify | 去掉 preload 的 `NPM_CONFIG_AUDIT=false` → 前两条 RED（1 pass / 2 fail）；去掉 `environment.ts` 的设置 → 第三条 RED（`AUDIT=undefined`）；还原 → 3 pass | 已验证 |
+| 验证 | 本机冷缓存（新 `HOME` + `NPM_CONFIG_CACHE`）+ CI 同命令行完整 shard 1/2/3：1323+1061+1905 pass / 0 fail，212/106/192s | 已验证 |
+| 验证 | CI：linux 三分片 + exerciser 绿 | 待 run |
+
+### 代码更新清单（增量）
+
+| 文件 | 改动 | 状态 |
+|---|---|---|
+| `packages/opencode/test/ci-diag-preload.ts` | 删除 | 已改（本 PR） |
+| `.github/workflows/test.yml` | 删诊断步骤/flags（`Run unit tests` 回到 dev 版本）；`NPM_CONFIG_CACHE` 写入 `$GITHUB_ENV` | 已改（本 PR） |
+| `.gitignore` | 删 `/ci-diag`（文件回到 dev 版本） | 已改（本 PR） |
+| `packages/opencode/test/server/httpapi-exercise/environment.ts` | `NPM_CONFIG_AUDIT=false` | 已改（本 PR） |
+| `packages/opencode/test/preload.test.ts` | 新增回归 | 已加（本 PR） |
+| 本文档 / devlog | 行号、`CLAUDE.md` 注明、清单同步 | 已改（本 PR） |
