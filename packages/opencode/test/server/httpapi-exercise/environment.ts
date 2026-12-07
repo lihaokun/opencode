@@ -11,6 +11,11 @@ process.env.XDG_CONFIG_HOME = path.join(exerciseGlobalRoot, "config")
 process.env.XDG_STATE_HOME = path.join(exerciseGlobalRoot, "state")
 process.env.XDG_CACHE_HOME = path.join(exerciseGlobalRoot, "cache")
 process.env.OPENCODE_DISABLE_SHARE = "true"
+// The exerciser boots real instances, and the config loader installs
+// @opencode-ai/plugin into every fresh config dir; npm's default audit then
+// burns 60-90s of main-thread CPU on a cold cache (#117). The CI job sets this
+// too, but a local `bun run test:httpapi` on a cold cache should not hang.
+process.env.NPM_CONFIG_AUDIT = "false"
 export const exerciseConfigDirectory = path.join(exerciseGlobalRoot, "config", "opencode")
 export const exerciseDataDirectory = path.join(exerciseGlobalRoot, "data", "opencode")
 export const exerciseAuthDirectory = path.join(exerciseGlobalRoot, "auth-workspace")

@@ -76,7 +76,14 @@ jobs:
       # (see env); a warm cache keeps the remaining IO under the test budgets.
       - name: Locate npm cache
         id: npm-cache-dir
-        run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+        # NPM_CONFIG_CACHE goes into the job env as well: the CLI test harness
+        # overrides HOME for every child (test/lib/cli-process.ts isolatedEnv),
+        # so without it npm resolves the cache to the child's fresh HOME and
+        # never sees the restored one.
+        run: |
+          dir="$(npm config get cache)"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "NPM_CONFIG_CACHE=$dir" >> "$GITHUB_ENV"
 
       - name: Cache npm
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -100,34 +107,11 @@ jobs:
         working-directory: packages/core
         run: bun test/lib/prepare-ripgrep.ts
 
-      # Runner shape for the record. The CLI-subprocess timeouts tracked in
-      # #117 are not explained by test-side concurrency (CI already caps it at
-      # 4), so the host itself is a variable and its size belongs next to the
-      # results.
-      - name: Report runner shape
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            echo "cpus=$NUMBER_OF_PROCESSORS"
-          else
-            echo "cpus=$(nproc)"
-            free -m
-            grep -m1 "model name" /proc/cpuinfo || true
-          fi
-
       - name: Run unit tests
         timeout-minutes: ${{ matrix.settings.timeout }}
         run: |
           CONCURRENCY=""
           if [ "$RUNNER_OS" = "Windows" ]; then CONCURRENCY="--concurrency=1"; fi
-          # Per-test timings (junit) + a 1s-resolution host/sample trace, so a
-          # timeout can be attributed to a stalled test process, a slow child,
-          # or a saturated runner instead of guessed at (#117).
-          # Relative to packages/opencode (turbo runs the script there), which
-          # keeps the flags free of Windows path quoting.
-          DIAG="../../ci-diag"
-          mkdir -p "$DIAG"
-          DIAG_FLAGS="--preload=./test/ci-diag-preload.ts --reporter=junit --reporter-outfile=$DIAG/junit-$RUNNER_OS-${{ matrix.shard }}.xml"
-          echo "diag dir: $DIAG"
 
           # Everything but opencode is roughly forty seconds in total, so it is
           # not worth splitting and it runs once rather than three times.
@@ -137,19 +121,9 @@ jobs:
 
           # bun splits by test file, and turbo hashes the passed-through argument,
           # so a later shard cannot collect an earlier one's cached result.
-          GITHUB_ACTIONS=false bun turbo test $CONCURRENCY --filter=opencode -- --shard=${{ matrix.shard }}/3 $DIAG_FLAGS
+          GITHUB_ACTIONS=false bun turbo test $CONCURRENCY --filter=opencode -- --shard=${{ matrix.shard }}/3
         env:
           OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: ${{ runner.os == 'Windows' && 'true' || 'false' }}
-          OPENCODE_CI_DIAG_DIR: ${{ github.workspace }}/ci-diag
-
-      - name: Upload unit diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: unit-diag-${{ runner.os }}-${{ matrix.shard }}
-          if-no-files-found: ignore
-          retention-days: 14
-          path: ci-diag
 
       - name: Check generated client
         if: runner.os == 'Linux' && matrix.shard == 1
