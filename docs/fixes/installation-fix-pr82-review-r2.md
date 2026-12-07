@@ -542,7 +542,7 @@ R-1/R-2/R-3 的复现即审查方式本身：R-1 用 `fs.promises.mkdtemp` 钩�
 | 回归 | R-15：快照显式断言（`not.toContain("opencode.local")`、usage 行名 `fcode`、serve/web 无 `--mdns-domain` default）；`resolveNetworkOptionsNoConfig` 四例 | 已加（falsify：恢复 yargs `default` → 显式断言 RED） |
 | 回归 | R-16：解压非零退出文案含 stderr 片段；`replacement failed` 文案含 fs 原因片段（fixture：binDir 内以 `rg` 名字占位的**目录**）；`order>0`、显式 target、`beta.10>beta.9`；chmod 用例 root 守卫 | 已加（`a failed rename reports the filesystem reason`——断言 `not.toContain("UnknownError")` + fs 原因正则；`upgrade-cmd` +2；`version-compare` +1；chmod 用例 `getuid()===0` 时 skip 并断言文案） |
 | 回归 | D-L：L1 锁键大小写（纯函数）；L2 stable 遇 `/latest` 返回 beta tag → 不装；L3 `--mdns-domain ""` → 视为未设（resolver 返回 `undefined`，发布时回落 `fcode.local`）；L4 sums 重复条目 → `ambiguous checksum`；L8 body 停滞 > 空闲超时 → `download failed`、live 未动、staging 已清 | 已加（L1 `upgradeLockKey folds case on win32 and nowhere else`；L2 `upgrade.test` +2（stable 不跨渠道 / beta 不跨渠道）；L3 `network-resolver.test` 空串例；L4 `refuses an ambiguous sha256sums.txt`；L8 `a stalled download body fails on the idle timeout`——TestClock 驱动，三层嵌套 Exit 剥两层；各自 falsify RED） |
-
+| 回归 | CI `unit (windows 2/3)` @ `87402638ae`：L1 给产品加了 `upgradeLockKey`（win32 小写化）后，锁用例预持的仍是 `upgrade:${path.resolve(binDir)}`——runner 临时目录 `C:\Users\RUNNER~1\…` 含大写，两把不同的锁，升级没等、「无 staging」断言失败（Linux 不折叠，本地不可复现）。用例改经 `Installation.upgradeLockKey`；加源码契约「本文件每个 `Flock.acquire` 都经 `upgradeLockKey`」 | 已加（`cf662bb321`；falsify：换回旧派生 → 契约用例 RED）。教训：改 key 派生必须沿**所有** `acquire` 调用点同步，测试侧的预持也是调用点 |
 ## 7'. 代码更新清单（第 5 批）
 
 | 文件 | 改动 | 状态 |
