@@ -108,6 +108,11 @@ head `87402638ae`：10 绿 2 红。
 - `unit (windows 2/3)`：**本批引入**。L1 让产品在 win32 上把锁键小写化，但锁用例预持的仍是 `path.resolve(binDir)`；runner 临时目录含大写（`C:\Users\RUNNER~1\…`），测试持 A 锁、产品拿 B 锁，升级没等。修复 `cf662bb321`：用例经 `Installation.upgradeLockKey` + 源码契约（falsify RED）。
 - `unit (linux 2/3)`：`test/cli/tui/plugin-add.test.ts`（upstream 文件，本 PR 未触碰）首用例 61.7s 超时，同文件第二个用例被 `init()` 的 cwd 守卫连带。链路：用例不传 `plugin_origins` → 裸 `TuiConfig.pluginOrigins()` → 构建真实 TuiConfig layer → 向上走到 `<repo>/.opencode`（tracked `tui.json` 声明 `./plugins/tui-smoke.tsx`）→ 门禁为真 → **在单元测试里向仓库自己的 `.opencode` 真实 `npm install`**（冷 runner 无 node_modules）。dev 对每个走过的目录无条件装、同样触发；本 PR 没有新增安装目标。本分支此前 6 次 run 无此失败，本地单跑/整目录/冷缓存 shard 2 均绿 → timing flake。处置（用户裁决）：只重跑，不改 upstream 测试；`test/cli/tui/` 家族共 10 处 `init()` 不传 `plugin_origins`，整体隔离见 #119（调用点表、链路、冷/热安装实测 79.6s / 17.1s）。
 
+### 发出（2026-12-07）
+
+- PR 描述 PATCH 与 reviewer 回复在用户逐段审过草稿后发出（回复：`pull/82#issuecomment-7471066889`），并请求 lihaokun 复审。按用户意见，回复里不提 `pr-standards`。
+- 回复「流程与验证」节如实写了两条 CI 红：Windows 锁键（本批引入，`cf662bb321` 已修）与 linux `tui/plugin-add` 超时（upstream 预存 flake，重跑即绿，隔离见 #119）。
+
 ### 第 5 批踩到的坑
 
 - **falsify 不红就是 oracle 错了**：seam 测试第一版「加回 seam」仍绿——seam 在模块求值期读 env，测试在 body 里事后设 env 根本观察不到。补了源码契约才可证伪。同理 `afterAll` 的泄漏检查对「用了 staging 但清理成功」的无隔离用例不红，真正钉住 R-1 的是源码契约。

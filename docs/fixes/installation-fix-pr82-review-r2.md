@@ -434,7 +434,7 @@ trivial 或单点：P1-3（组合器语义，§1 已实测）、P1-4/P1-5（默�
 | `docs/fixes/issues-65-68-analysis.md` | #67 门禁定义改为 I-gate（文件 ∈ dir 子树）；#65 加并发不变量与 Windows 回滚 | 已改（#67 I-gate 定义随第 1 批 `87d2595202`；#65 并发/Windows 回滚不变量补入，随第 3 批提交） |
 | `docs/devlog/2026-12-01-pr82-review-round.md` | 「已回写 CLAUDE.md」措辞 | 已改（两处改为「本地规则文件 `CLAUDE.md`（经 `.git/info/exclude` 排除、不入库）；仓库内规则文件是 `AGENTS.md`」） |
 | `docs/devlog/2026-12-03-pr82-review-round-2.md` | 新建（含度量表） | 已改（`967bf157c1`） |
-| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 待改（PR 描述 PATCH 与 reviewer 回复都在用户审过草稿后发出；草稿见会话） |
+| PR #82 描述 | E2E seams 段改写（seam 已删，D-5）；`67 keys` → 63；`Closes`/`Refs` 核实后保持 `Closes #68 #67` + `Refs #66 #65`（#66 的步骤 2/3 是后续子计划，不能 Closes）；补第二轮评审修复摘要与 CI 说明 | 已改（2026-12-07 用户审过草稿后 PATCH；与 reviewer 回复 `issuecomment-7471066889` 同批发出，并已请求复审） |
 | 本地 `CLAUDE.md`（不入库） | 填占位节；新增教训（见实施后） | 教训已回写 7 条（gh 默认 repo/日志端点、fork `pull_request_target` startup_failure 归因、TestClock `.live`/Flock 挂起/Die、字符串来源、门禁谓词与 first-wins 去重、PRNG 高位/lint 逐规则/宿主 path、Effect v4 API 形状）；占位节（项目名/结构/命令/风格）用户未裁决，**未填** |
 
 ---
@@ -573,7 +573,7 @@ R-1/R-2/R-3 的复现即审查方式本身：R-1 用 `fs.promises.mkdtemp` 钩�
 | `docs/fixes/issues-65-68-analysis.md` | `:25`「循环前汇总」改两遍扫描；#65「rg/package.json 窗口」改「仅 rg」 | 已改 |
 | 本文档 | §4.1 伪代码对齐代码；§5.2 乱句；§5.3 重复条；第六部分 T-12 行改真；T-19 行改「无独立测试，由既有 oracle 覆盖」；T-13 行「8 用例全 RED」改 5；第七部分补漏列文件 | 已改 |
 | `docs/devlog/2026-12-03-pr82-review-round-2.md` | 度量实测（30 / +7 / 60 文件）；「零新增告警」改口；`pr-standards` 措辞降级、删「两位作者」；「config 38」改 135；补第 5 批与独立审查一节 | 已改 |
-| PR 描述草稿 | #67 段「same scan as the loader」改 `pluginFileUnder` + 两遍扫描；删「Draft until reviewed」；「5 tests」→ 8；uninstall 规则改 D-C；补第 5 批（独立审查）摘要 | 待改（草稿含 `<BATCH5>` 占位，随回复一起给用户审；用户 2026-12-04 指示「先不要推」——审过之前不发 PATCH、不发回复） |
+| PR 描述草稿 | #67 段「same scan as the loader」改 `pluginFileUnder` + 两遍扫描；删「Draft until reviewed」；「5 tests」→ 8；uninstall 规则改 D-C；补第 5 批（独立审查）摘要；CI 一节如实写 Windows 锁键补修与 linux upstream flake（#119） | 已改（2026-12-07，同上） |
 
 ## 决策项（2026-12-04 用户已拍板，第 5 批）
 
