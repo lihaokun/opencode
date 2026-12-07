@@ -8,6 +8,11 @@ import { NpmConfig } from "@opencode-ai/core/npm-config"
 // per CLI child); with npm's default audit that is 60-90s of main-thread CPU
 // on a cold cache, which is what made the CLI-subprocess tests time out at
 // random (#117).
+//
+// The first two tests see the preload's effect only because nothing else in the
+// unit job sets the variable: a job-level NPM_CONFIG_AUDIT made them pass with
+// the preload line deleted. The third strips the variable from its child for
+// the same reason.
 
 test("disables public npm security audits", () => {
   expect(process.env.NPM_CONFIG_AUDIT).toBe("false")

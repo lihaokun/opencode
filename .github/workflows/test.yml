@@ -44,13 +44,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      # Every fresh config dir triggers `npm install @opencode-ai/plugin` in the
-      # config loader; npm's audit then burns 60-90s of main-thread CPU on a
-      # cold cache (#117). Off for the whole job: bun test gets it from the
-      # test preload, the HttpApi exerciser and other plain `bun run` steps
-      # only get it from here.
-      NPM_CONFIG_AUDIT: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -72,8 +65,11 @@ jobs:
 
       # npm's cacache. The config loader installs @opencode-ai/plugin into every
       # fresh config dir (one per test process, one per CLI child), and on a
-      # cold cache that fetch is ~55s per dir (#117). Audit is off job-wide
-      # (see env); a warm cache keeps the remaining IO under the test budgets.
+      # cold cache that fetch is ~55s per dir (#117). Audit is switched off where
+      # it is consumed, not here: bun test gets it from the test preload and the
+      # HttpApi exerciser from its environment module, so the regression test in
+      # test/preload.test.ts can still see a reverted preload line. A warm cache
+      # keeps the remaining IO under the test budgets.
       - name: Locate npm cache
         id: npm-cache-dir
         # NPM_CONFIG_CACHE goes into the job env as well: the CLI test harness
