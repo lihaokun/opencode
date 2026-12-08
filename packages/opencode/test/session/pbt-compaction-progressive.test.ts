@@ -174,6 +174,37 @@ test("PBT: serializeUnits omits failed reasoning, preserves tools, and collapses
 function unit(text: string, index: number): SerializedUnit {
   return { text, index, messageID: id(index) }
 }
+test("a consumed partial unit resumes at the next unit, including an offset beyond its end", () => {
+  const units = ["first", "second"].map(unit)
+  for (const offset of [units[0]!.text.length, units[0]!.text.length + 1]) {
+    const plan = Effect.runSync(
+      planProgressiveChunk({
+        units,
+        cursor: { unitIndex: 0, charOffset: offset },
+        effectiveBudget: MIN_CHUNK_BUDGET_TOKENS,
+        prepareChunk: (_, context) => Effect.succeed({ stream: context, size: context.join("").length }),
+      }),
+    )
+    expect(plan).toMatchObject({
+      status: "ready",
+      stream: ["second"],
+      lastMessageID: units[1]!.messageID,
+      nextCursor: { unitIndex: 2, charOffset: 0 },
+      isFinal: true,
+    })
+  }
+})
+
+test("one unused UTF-16 code unit cannot produce an empty assistant label", () => {
+  const failed = row("length", 1, FAILED_ASSISTANT_TEXT_MAX_CHARS - 1, 0, 0)
+  failed.parts.push({ type: "text", text: "😀", id: PartID.ascending(), messageID: failed.info.id, sessionID: sid })
+  const text = serializeUnits([failed])[0]!.text
+  expect(text.split("\n").filter((line) => line.startsWith("[Assistant]: "))).toEqual([
+    "[Assistant]: " + "x".repeat(FAILED_ASSISTANT_TEXT_MAX_CHARS - 1),
+  ])
+  expect(text).toContain("...[truncated]")
+})
+
 test("PBT: planProgressiveChunk strictly advances within budget and covers all units", () => {
   FastCheck.assert(
     FastCheck.property(
@@ -202,9 +233,10 @@ test("PBT: planProgressiveChunk strictly advances within budget and covers all u
             return
           }
           expect(plan.size).toBeLessThanOrEqual(effectiveBudget)
-          expect(plan.nextCursor.unitIndex > cursor.unitIndex || plan.nextCursor.charOffset > cursor.charOffset).toBe(
-            true,
-          )
+          expect(
+            plan.nextCursor.unitIndex > cursor.unitIndex ||
+              (plan.nextCursor.unitIndex === cursor.unitIndex && plan.nextCursor.charOffset > cursor.charOffset),
+          ).toBe(true)
           fed.push(...plan.stream.map((s) => s.replace(/^\[Continuation of [^\n]+\]\n/, "")))
           cursor = plan.nextCursor
         }
@@ -221,8 +253,14 @@ test("PBT: adaptive overflow shrink always terminates and recovers whenever feas
       FastCheck.integer({ min: 0, max: 5000 }),
       FastCheck.integer({ min: MIN_CHUNK_BUDGET_TOKENS, max: 20000 }),
       FastCheck.integer({ min: 1, max: 50000 }),
-      (trueLimit, initBudget, total) => {
-        const units = [unit("z".repeat(total), 0)]
+      FastCheck.integer({ min: 1, max: MIN_CHUNK_CONTENT_TOKENS }),
+      (trueLimit, initBudget, total, overhead) => {
+        // Even at the smallest budget one whole unit fits with this framing.
+        // This keeps the generated feasible workloads within the separate 256-chunk limit.
+        const width = 2 * MIN_CHUNK_CONTENT_TOKENS
+        const units = Array.from({ length: Math.ceil(total / width) }, (_, i) =>
+          unit("z".repeat(Math.min(width, total - i * width)), i),
+        )
         let budget = initBudget,
           shrinks = 0,
           calls = 0,
@@ -237,14 +275,16 @@ test("PBT: adaptive overflow shrink always terminates and recovers whenever feas
               prepareChunk: (_, context) =>
                 Effect.succeed({
                   stream: context,
-                  size: context.length ? Math.max(MIN_CHUNK_BUDGET_TOKENS, Math.ceil(context.join("").length / 3)) : 0,
+                  size: overhead + Math.ceil(context.join("").length / 3),
                 }),
             }),
           )
           expect(p.status).toBe("ready")
           if (p.status !== "ready") throw new Error("unexpected overhead")
           calls++
-          if (p.size > trueLimit) {
+          // The provider charges its fixed framing plus at least one minimum-size content block.
+          const wireSize = overhead + Math.max(MIN_CHUNK_BUDGET_TOKENS, Math.ceil(p.stream.join("").length / 3))
+          if (wireSize > trueLimit) {
             const next = shrinkChunkBudget(Math.min(budget, p.size), shrinks)
             if (next === undefined) break
             expect(next).toBeLessThan(budget)
@@ -258,14 +298,15 @@ test("PBT: adaptive overflow shrink always terminates and recovers whenever feas
           shrinks = 0
         }
         expect(calls).toBeLessThanOrEqual(MAX_TOTAL_CHUNKS_PER_MARKER * (MAX_OVERFLOW_SHRINKS_PER_CHUNK + 1))
-        expect(cursor.unitIndex === units.length).toBe(trueLimit >= MIN_CHUNK_BUDGET_TOKENS)
+        expect(cursor.unitIndex === units.length).toBe(trueLimit >= MIN_CHUNK_BUDGET_TOKENS + overhead)
       },
     ),
     {
       ...options,
       examples: [
-        [0, 16000, 50000],
-        [MIN_CHUNK_BUDGET_TOKENS, 20000, 50000],
+        [0, 16000, 50000, 12],
+        [MIN_CHUNK_BUDGET_TOKENS + 64, 20000, 50000, 64],
+        [MIN_CHUNK_BUDGET_TOKENS + 63, 20000, 50000, 64],
       ],
     },
   )

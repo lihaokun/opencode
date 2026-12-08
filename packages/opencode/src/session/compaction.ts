@@ -112,7 +112,7 @@ function serializeMessage(message: SessionV1.WithParts): { text: string; collaps
       const text = truncateUtf16Safe(part.text, remaining)
       clipped ||= text.length !== part.text.length
       remaining = clipped ? 0 : remaining - text.length
-      return [`[Assistant]: ${text}`]
+      return text ? [`[Assistant]: ${text}`] : []
     }
     if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
     if (part.type !== "tool") return []
@@ -758,16 +758,20 @@ const layer = Layer.effect(
         const result = yield* processor.process(stream)
         return { result, error: processor.summaryOverflow }
       })
+      let mode: (typeof COMPACTION_RECOVERY_MODES)[number] = singleShotMode
+      let chunksCompleted = 0
       const success = yield* Effect.gen(function* () {
         let lastRejectedSize: number | undefined
         if (!resumed) {
           // # Step P3: measure the complete request after failed-turn projection and plugins.
           const original = yield* prepare(head)
-          const preflight = budget > 0 && original.size > budget
+          const hardLimit = model.limit.input || model.limit.context
+          const preflight = hardLimit > 0 && original.size > hardLimit
           yield* Effect.logInfo("summary preflight", {
             markerID: input.parentID,
             mode: singleShotMode,
             budget,
+            hardLimit,
             originalSize: original.size,
             preflight,
           })
@@ -822,7 +826,7 @@ const layer = Layer.effect(
           if (end <= 1) yield* verdict(end, retained, 0, singleMessage)
           for (
             let i = groups.length - 1;
-            budget > 0 && i >= Math.max(0, groups.length - (cfg.compaction?.tail_turns ?? Infinity));
+            cap > 0 && budget > 0 && i >= Math.max(0, groups.length - (cfg.compaction?.tail_turns ?? Infinity));
             i--
           ) {
             const start = groups[i]!.start
@@ -842,7 +846,7 @@ const layer = Layer.effect(
           let step = plan.next()
           let sent = 0
           let best = original.size
-          const tryCandidate = Effect.fnUntraced(function* (start: number, target: number) {
+          const tryCandidate = Effect.fnUntraced(function* (start: number, target: number, deferRejectedLog = false) {
             const candidate = historyForSummary.slice(0, start)
             const prepared = yield* prepare(candidate)
             const reduction = original.size - prepared.size
@@ -855,15 +859,17 @@ const layer = Layer.effect(
                   : reduction < target || (preflight && prepared.size > budget)
                     ? belowTarget
                     : selectedVerdict
-            yield* verdict(start, cost, reduction, result)
+            if (!deferRejectedLog || result === selectedVerdict) yield* verdict(start, cost, reduction, result)
             if (result !== selectedVerdict) return { reduction: undefined }
             best = prepared.size
             sent++
             head = candidate
+            mode = tailShiftMode
             const attempt = yield* summarize(prepared.stream)
             if (attempt.result === "compact") lastRejectedSize = prepared.size
             return { reduction, attempt }
           })
+          const shortest = candidates.at(-1)
           let inspected = 0
           while (!step.done) {
             // The stage generator skips groups whose estimated reduction is too small.
@@ -872,12 +878,20 @@ const layer = Layer.effect(
               yield* verdict(skipped.start, skipped.retained, skipped.reduction, belowTarget)
             }
             inspected++
-            const trial = yield* tryCandidate(step.value.start, step.value.target)
+            // A rejected shortest candidate can still be tried by the below-target fallback.
+            const trial = yield* tryCandidate(
+              step.value.start,
+              step.value.target,
+              !sent && shortest?.start === step.value.start,
+            )
             if (trial.attempt && trial.attempt.result !== "compact")
               return trial.attempt.result === "continue" && !msg.error
             step = plan.next(trial.reduction)
           }
-          const shortest = candidates.at(-1)
+          for (const candidate of candidates.slice(inspected)) {
+            if (sent || candidate !== shortest)
+              yield* verdict(candidate.start, candidate.retained, candidate.reduction, belowTarget)
+          }
           if (!sent && shortest) {
             const trial = yield* tryCandidate(shortest.start, exact ?? 1)
             if (trial.attempt && trial.attempt.result !== "compact")
@@ -886,9 +900,18 @@ const layer = Layer.effect(
         }
 
         // # Step P6: fold the locked head; retries never advance a cursor.
+        mode = progressiveMode
+        chunksCompleted = marker?.checkpoint?.chunks_completed ?? 0
+        yield* Effect.logInfo("summary progressive recovery", {
+          markerID: input.parentID,
+          mode,
+          chunksCompleted,
+          headCount: head.length,
+          retainedCount: mandatory.length + historyForSummary.length - head.length,
+          mandatoryCount: mandatory.length,
+        })
         const units = resumed ?? (yield* unitsFor(head))
         let prior = marker?.checkpoint?.summary ?? previousSummary
-        let completed = marker?.checkpoint?.chunks_completed ?? 0
         let effectiveBudget = Math.min(
           budget > 0 ? Math.floor(budget * PROGRESSIVE_CHUNK_SAFETY_RATIO) : UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS,
           marker?.checkpoint?.effective_budget ?? Infinity,
@@ -898,7 +921,7 @@ const layer = Layer.effect(
         )
         let shrinks = 0
         let condensed = false
-        while (cursor.unitIndex < units.length && completed < MAX_TOTAL_CHUNKS_PER_MARKER) {
+        while (cursor.unitIndex < units.length && chunksCompleted < MAX_TOTAL_CHUNKS_PER_MARKER) {
           const planned = yield* planProgressiveChunk({
             units,
             cursor,
@@ -932,7 +955,7 @@ const layer = Layer.effect(
             charOffset: cursor.charOffset,
             size: planned.size,
             effectiveBudget,
-            completed,
+            completed: chunksCompleted,
             shrinks,
             isFinal: planned.isFinal,
           })
@@ -942,7 +965,7 @@ const layer = Layer.effect(
             if (chunk.status === "error") return yield* fail(chunk.error)
             if (chunk.status === "ok") {
               prior = chunk.text
-              completed++
+              chunksCompleted++
               cursor = planned.nextCursor
               yield* save({
                 checkpoint: {
@@ -950,12 +973,13 @@ const layer = Layer.effect(
                   last_message_id: planned.lastMessageID,
                   last_char_offset: cursor.charOffset || undefined,
                   summary: prior,
-                  chunks_completed: completed,
+                  chunks_completed: chunksCompleted,
                   effective_budget: effectiveBudget,
                   updated: Date.now(),
                 },
               })
               shrinks = 0
+              condensed = false
               continue
             }
           }
@@ -970,7 +994,7 @@ const layer = Layer.effect(
           shrinks++
           condensed = false
         }
-        return yield* exhaust(completed >= MAX_TOTAL_CHUNKS_PER_MARKER ? chunkLimit : noProgress)
+        return yield* exhaust(chunksCompleted >= MAX_TOTAL_CHUNKS_PER_MARKER ? chunkLimit : noProgress)
       }).pipe(
         Effect.onExit((exit) => {
           if (Exit.isSuccess(exit) || msg.error || msg.finish) return Effect.void
@@ -995,6 +1019,14 @@ const layer = Layer.effect(
       // # Step P8: the terminal summary is already durable before clearing recovery state.
       if (marker?.checkpoint || marker?.exhausted) yield* save({ checkpoint: undefined, exhausted: undefined })
 
+      yield* Effect.logInfo("summary recovery complete", {
+        markerID: input.parentID,
+        mode,
+        chunksCompleted: chunksCompleted + 1,
+        retainedCount: msg.n,
+        headCount: head.length,
+        mandatoryCount: mandatory.length,
+      })
       if (input.auto) {
         const continuationUser = Effect.fnUntraced(function* () {
           const newest = yield* latestUser(input.sessionID)

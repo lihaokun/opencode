@@ -191,8 +191,10 @@ export function planProgressiveChunk<S>(input: {
   prepareChunk: (prior: string | undefined, context: readonly string[]) => Effect.Effect<{ stream: S; size: number }>
 }) {
   return Effect.gen(function* () {
-    const start = input.cursor.unitIndex
-    const offset = input.cursor.charOffset
+    const current = input.units[input.cursor.unitIndex]
+    const consumed = current && input.cursor.charOffset > 0 && input.cursor.charOffset >= current.text.length
+    const start = consumed ? input.cursor.unitIndex + 1 : input.cursor.unitIndex
+    const offset = consumed ? 0 : input.cursor.charOffset
     const overhead = (yield* input.prepareChunk(input.rollingSummary, [])).size
     const room = input.effectiveBudget - overhead
     const blocked = { status: "budget-unshrinkable" as const, overheadSize: overhead }
