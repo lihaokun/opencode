@@ -180,3 +180,11 @@ collect / materialize / render 均为纯或只读函数，可独立单元测试�
 - skill 目录定位 API（`skill.metadata.name/dir` → 正文文件路径）
 - synthetic text part 的准确 schema 形状（对齐 `reminders.ts` 既有写法）
 - `compaction.restoration` 配置项在 config schema 的注册位置
+
+## 渐进分段恢复扩展概述（子计划 `comprec-2-progressive-summary`）
+
+V1 在发摘要请求前投影 marker 之前的历史。隐藏失败回合的 reasoning 不进入摘要，工具调用、结果和有限的局部正文仍保留。完整请求超过已知预算时先沿用既有尾部搬移策略；仍放不下的前缀以滚动摘要分段折叠，超大字段按 UTF-16 安全偏移续切。
+
+`CompactionPart.checkpoint` 记录锁定的前缀边界、已消费游标、滚动摘要和预算。P1–P3 检查耗尽指纹和断点、准备并估算请求；P4–P5 处理单次摘要与受限尾部搬移；P6–P7a 仅在中间段成功后更新 marker，P7b 通过现有 processor 提交终段及保留条数。P8 结算后清理恢复状态，原会话循环只在此后执行一次材料恢复。P9 将确定性失败写入 `CompactionPart.exhausted`，同指纹只报告失败；模型或预算改变后可重新评估。瞬时失败和中断保留断点。fork 重映射可保留的游标，并重新评估耗尽状态。
+
+[设计与边界](../../fixes/session-fix-compaction-progressive-recovery.md) · [子计划索引](subplans/comprec-2-progressive-summary.md)
