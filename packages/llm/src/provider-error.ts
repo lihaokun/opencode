@@ -30,6 +30,7 @@ const patterns = [
   /model_context_window_exceeded/i,
   /too many tokens/i,
   /token limit exceeded/i,
+  /(?:too (?:long|large|many)|exceed|max(?:imum)?|limit|overflow)[^\n]{0,200}\bat least [\d,]+ input tokens?\b|\bat least [\d,]+ input tokens?\b[^\n]{0,200}(?:too (?:long|large|many)|exceed|max(?:imum)?|limit|overflow)/i,
 ]
 
 const exclusions = [/^(throttling error|service unavailable):/i, /rate limit/i, /too many requests/i]

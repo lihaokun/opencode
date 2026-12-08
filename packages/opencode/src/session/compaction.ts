@@ -6,7 +6,30 @@ import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
 import { LLM } from "./llm"
-import { estimatePayload, estimateMessages, calibratedInput, recoveryBoundaries, providerGap } from "./summary-budget"
+import {
+  estimatePayload,
+  estimateMessages,
+  calibratedInput,
+  recoveryBoundaries,
+  providerGap,
+  providerInputFloor,
+  truncateUtf16Safe,
+  FAILED_ASSISTANT_TEXT_MAX_CHARS,
+  compactionFingerprint,
+  splitsPair,
+  planProgressiveChunk,
+  PROGRESSIVE_CHUNK_SAFETY_RATIO,
+  UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS,
+  MIN_CHUNK_BUDGET_TOKENS,
+  MAX_TOTAL_CHUNKS_PER_MARKER,
+  shrinkChunkBudget,
+  CHUNK_SHRINK_FACTOR,
+  COMPACTION_EXHAUSTED_REASONS,
+  COMPACTION_RECOVERY_MODES,
+  COMPACTION_CANDIDATE_VERDICTS,
+  type SerializedUnit,
+} from "./summary-budget"
+import { isContextOverflowFailure, Usage } from "@opencode-ai/llm"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
 import { Agent } from "@/agent/agent"
@@ -14,7 +37,7 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 
-import { Effect, Layer, Context, Option, Cause, Exit } from "effect"
+import { Effect, Layer, Context, Option, Cause, Exit, Stream } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -35,6 +58,11 @@ import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-e
 
 export const Event = SessionCompactionEvent
 
+const [mandatoryOverflow, missingAnchor, noProgress, budgetUnshrinkable, chunkLimit] = COMPACTION_EXHAUSTED_REASONS
+const [singleShotMode, tailShiftMode, progressiveMode, exhaustedMode] = COMPACTION_RECOVERY_MODES
+const [selectedVerdict, belowTarget, replayOverCap, noShrink, tailDisabled, singleMessage] =
+  COMPACTION_CANDIDATE_VERDICTS
+
 export const PRUNE_MINIMUM = 20_000
 export const PRUNE_PROTECT = 40_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
@@ -51,7 +79,13 @@ type CompletedCompaction = {
   summary: string | undefined
 }
 
-const serialize = (message: SessionV1.WithParts) => {
+export const isHiddenFailedAssistant = (message: SessionV1.WithParts) =>
+  message.info.role === "assistant" &&
+  !message.info.summary &&
+  !!message.info.error &&
+  !MessageV2.assistantVisible(message)
+
+function serializeMessage(message: SessionV1.WithParts): { text: string; collapsedErrorName?: string } {
   if (message.info.role === "user") {
     const text = message.parts
       .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
@@ -61,35 +95,128 @@ const serialize = (message: SessionV1.WithParts) => {
     const files = message.parts.flatMap((part) =>
       part.type === "file" ? [`[Attached ${part.mime}: ${part.filename ?? "file"}]`] : [],
     )
-    return [...(text ? [`[User]: ${text}`] : []), ...files].join("\n")
+    return { text: [...(text ? [`[User]: ${text}`] : []), ...files].join("\n") }
   }
-  return message.parts
-    .flatMap((part) => {
-      if (part.type === "text") return part.text ? [`[Assistant]: ${part.text}`] : []
-      if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
-      if (part.type !== "tool") return []
-      const call = `[Assistant tool call]: ${part.tool}(${JSON.stringify(part.state.input)})`
-      if (part.state.status === "completed") {
-        const attachments = (part.state.attachments ?? []).map(
-          (item) => `[Attached ${item.mime}: ${item.filename ?? "file"}]`,
-        )
-        const raw = [part.state.output, ...attachments].join("\n")
-        const preview = part.state.time.compacted ? "[Old tool result content cleared]" : summarizeToolText(raw)
-        const saved = part.state.metadata?.outputPath
-        const paths = part.state.time.compacted
-          ? []
-          : [
-              ...(typeof saved === "string" && saved ? [saved] : []),
-              ...(preview !== raw ? savedOutputPaths(part.state.output) : []),
-            ]
-        const text = appendMissingOutputPaths(preview, paths)
-        const exit = part.state.time.compacted ? undefined : formatExitCodeLine(part.state.metadata)
-        return [call, `[Tool result]: ${exit ? `${text}\n${exit}` : text}`]
+  const hidden = isHiddenFailedAssistant(message)
+  let remaining = FAILED_ASSISTANT_TEXT_MAX_CHARS
+  let clipped = false
+  const lines = message.parts.flatMap((part) => {
+    if (part.type === "reasoning" && hidden) return []
+    if (part.type === "text") {
+      if (!part.text) return []
+      if (!hidden) return [`[Assistant]: ${part.text}`]
+      if (!remaining) {
+        clipped = true
+        return []
       }
-      if (part.state.status === "error") return [call, `[Tool error]: ${summarizeToolError(part.state.error)}`]
-      return [call]
+      const text = truncateUtf16Safe(part.text, remaining)
+      clipped ||= text.length !== part.text.length
+      remaining = clipped ? 0 : remaining - text.length
+      return [`[Assistant]: ${text}`]
+    }
+    if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
+    if (part.type !== "tool") return []
+    const call = `[Assistant tool call]: ${part.tool}(${JSON.stringify(part.state.input)})${hidden ? ` [call ID: ${part.callID}]` : ""}`
+    if (part.state.status === "completed") {
+      const attachments = (part.state.attachments ?? []).map(
+        (item) => `[Attached ${item.mime}: ${item.filename ?? "file"}]`,
+      )
+      const raw = [part.state.output, ...attachments].join("\n")
+      const preview = part.state.time.compacted ? "[Old tool result content cleared]" : summarizeToolText(raw)
+      const saved = part.state.metadata?.outputPath
+      const paths = part.state.time.compacted
+        ? []
+        : [
+            ...(typeof saved === "string" && saved ? [saved] : []),
+            ...(preview !== raw ? savedOutputPaths(part.state.output) : []),
+          ]
+      const text = appendMissingOutputPaths(preview, paths)
+      const exit = part.state.time.compacted ? undefined : formatExitCodeLine(part.state.metadata)
+      return [call, `[Tool result]: ${exit ? `${text}\n${exit}` : text}`]
+    }
+    if (part.state.status === "error") return [call, `[Tool error]: ${summarizeToolError(part.state.error)}`]
+    return [call]
+  })
+  if (hidden) {
+    const name = message.info.error?.name ?? "UnknownError"
+    if (!lines.length) return { text: "", collapsedErrorName: name }
+    if (clipped) lines.push("...[truncated]")
+    lines.push(
+      `[Assistant attempt failed (${name})${message.parts.some((p) => p.type === "reasoning") ? "; reasoning omitted" : ""}]`,
+    )
+  }
+  return { text: lines.join("\n") }
+}
+
+export function serializeUnits(messages: readonly SessionV1.WithParts[]) {
+  const units: SerializedUnit[] = []
+  const names = new Set<string>()
+  let count = 0
+  const flush = (index: number) => {
+    if (!count) return
+    units.push({
+      messageID: messages[index]!.info.id,
+      index,
+      text: `[${count} failed assistant attempt(s) (${[...names].join(", ")}) omitted]`,
     })
-    .join("\n")
+    count = 0
+    names.clear()
+  }
+  for (const [index, message] of messages.entries()) {
+    const part = serializeMessage(message)
+    if (part.collapsedErrorName) {
+      names.add(part.collapsedErrorName)
+      count++
+      continue
+    }
+    flush(index - 1)
+    if (part.text) units.push({ messageID: message.info.id, index, text: part.text })
+  }
+  flush(messages.length - 1)
+  return units
+}
+
+function runIntermediateChunk(llm: LLM.Interface, stream: LLM.StreamInput) {
+  return Effect.gen(function* () {
+    const chunks: string[] = []
+    let finished = false
+    let usage = Session.getUsage({ model: stream.model, usage: new Usage({}) })
+    const exit = yield* llm.stream(stream).pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          if (event.type === "text-delta") chunks.push(event.text)
+          if (event.type === "step-finish") {
+            finished = event.reason === "stop" || event.reason === "length"
+            usage = Session.getUsage({
+              model: stream.model,
+              usage: event.usage ?? new Usage({}),
+              metadata: event.providerMetadata,
+            })
+          }
+          if (event.type === "provider-error")
+            return yield* Effect.fail(
+              event.classification === "context-overflow"
+                ? new SessionV1.ContextOverflowError({ message: event.message }).toObject()
+                : new Error(event.message),
+            )
+        }),
+      ),
+      Effect.exit,
+    )
+    if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt
+    const text = chunks.join("").trim()
+    if (Exit.isSuccess(exit) && finished && text) return { status: "ok" as const, text, ...usage }
+    const cause = Exit.isFailure(exit)
+      ? Cause.squash(exit.cause)
+      : new Error(text ? "Incomplete intermediate compaction summary" : "Empty intermediate compaction summary")
+    if (isContextOverflowFailure(cause))
+      return { status: "overflow" as const, error: { message: "Provider rejected the intermediate summary input" } }
+    const error = SessionV1.ContextOverflowError.isInstance(cause)
+      ? cause
+      : MessageV2.fromError(cause, { providerID: stream.model.providerID })
+    if (SessionV1.ContextOverflowError.isInstance(error)) return { status: "overflow" as const, error: error.data }
+    return { status: "error" as const, error }
+  })
 }
 
 function summaryText(message: SessionV1.WithParts) {
@@ -346,7 +473,7 @@ const layer = Layer.effect(
         const msg = msgs[msgIndex]
         if (msg.info.role === "user") turns++
         if (turns < 2) continue
-        if (msg.info.role === "assistant" && msg.info.summary) break loop
+        if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish && !msg.info.error) break loop
         for (let partIndex = msg.parts.length - 1; partIndex >= 0; partIndex--) {
           const part = msg.parts[partIndex]
           if (part.type !== "tool") continue
@@ -389,6 +516,7 @@ const layer = Layer.effect(
       auto: boolean
       overflow?: boolean
     }) {
+      // # Step P1: resolve context and guard previously exhausted markers.
       const parent = input.messages.findLast((m) => m.info.id === input.parentID)
       if (!parent || parent.info.role !== "user") {
         throw new Error(`Compaction parent must be a user message: ${input.parentID}`)
@@ -439,31 +567,47 @@ const layer = Layer.effect(
       // not pack the resumed request right up against usablePrimary.
       const summaryReserve = budgeted ? Math.min(2_048, Math.floor(usablePrimary / 8)) : 0
       const optionalBudget = Math.max(0, Math.min(room - summaryReserve, Math.floor(usablePrimary / 4)))
-      let head = yield* select({
-        messages: historyForSummary,
-        cfg,
-        model: input.auto ? primary : model,
-        available: input.auto && primary.limit.context > 0 ? optionalBudget : undefined,
-      })
-      // Allow plugins to inject context or replace compaction prompt.
-      const compacting = yield* plugin.trigger(
-        "experimental.session.compacting",
-        { sessionID: input.sessionID },
-        { context: [], prompt: undefined },
+      const budget = usable({ cfg, model, outputTokenMax: flags.outputTokenMax })
+      const cap = Math.min(
+        primary.limit.context > 0 ? optionalBudget : Infinity,
+        cfg.compaction?.preserve_recent_tokens ?? Infinity,
       )
-      const summaryPrompt = Effect.fnUntraced(function* (head: SessionV1.WithParts[]) {
-        const msgs = structuredClone(head)
-        yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
-        const conversation = msgs.map(serialize).filter(Boolean).join("\n\n")
-        const prompt =
-          compacting.prompt ??
-          [buildPrompt({ previousSummary, context: [conversation] }), ...compacting.context]
-            .filter(Boolean)
-            .join("\n\n")
-        return compacting.prompt
-          ? [prompt, "The following is the conversation history:", conversation].filter(Boolean).join("\n\n")
-          : prompt
+      let marker = compactionPart
+      const save = Effect.fnUntraced(function* (
+        patch: Partial<Pick<SessionV1.CompactionPart, "checkpoint" | "exhausted">>,
+      ) {
+        if (!marker) return
+        const updated = { ...marker, ...patch }
+        yield* session.updatePart(updated)
+        marker = updated
       })
+      const fingerprint = () =>
+        compactionFingerprint({
+          markerID: input.parentID,
+          summaryModel: [model.providerID, model.id],
+          summaryBudget: budget,
+          primaryModel: [primary.providerID, primary.id],
+          usablePrimary,
+          tailTurns: cfg.compaction?.tail_turns,
+          preserveRecentTokens: cfg.compaction?.preserve_recent_tokens,
+          reserved: cfg.compaction?.reserved,
+          checkpoint: marker?.checkpoint,
+        })
+      const previous = marker?.exhausted
+      if (previous?.fingerprint === fingerprint()) {
+        yield* save({ exhausted: { ...previous, attempts: previous.attempts + 1, updated: Date.now() } })
+        yield* Effect.logInfo("summary recovery", {
+          mode: exhaustedMode,
+          reason: previous.reason,
+          attempts: previous.attempts + 1,
+        })
+        yield* events.publish(Session.Event.Error, {
+          sessionID: input.sessionID,
+          error: new SessionV1.ContextOverflowError({ message: previous.message }).toObject(),
+        })
+        return "stop"
+      }
+      if (previous) yield* save({ exhausted: undefined })
       const ctx = yield* InstanceState.context
       const msg: SessionV1.Assistant = {
         id: MessageID.ascending(),
@@ -491,8 +635,77 @@ const layer = Layer.effect(
           created: Date.now(),
         },
       }
-      const prepare = Effect.fnUntraced(function* (head: SessionV1.WithParts[]) {
-        const text = yield* summaryPrompt(head)
+      const fail = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>) {
+        msg.error = error
+        msg.finish = "error"
+        msg.time.completed = Date.now()
+        yield* session.updateMessage(msg)
+        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error })
+        return false
+      })
+      if (room <= 0 || (anchor && start < 0)) {
+        yield* exhaust(room <= 0 ? mandatoryOverflow : missingAnchor)
+        return "stop"
+      }
+      // # Step P2: select the head or lock the retained boundary of a valid checkpoint.
+      const replayCost = Effect.fnUntraced(function* (slice: SessionV1.WithParts[]) {
+        return estimateMessages(yield* MessageV2.toModelMessagesEffect(slice, primary))
+      })
+      let head = historyForSummary
+      const checkpoint = marker?.checkpoint
+      const compacting = yield* plugin.trigger(
+        "experimental.session.compacting",
+        { sessionID: input.sessionID },
+        { context: [], prompt: undefined },
+      )
+      const unitsFor = Effect.fnUntraced(function* (rows: SessionV1.WithParts[]) {
+        const msgs = structuredClone(rows)
+        yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
+        return serializeUnits(msgs)
+      })
+      let resumed: ReturnType<typeof serializeUnits> | undefined
+      let cursor = { unitIndex: 0, charOffset: 0 }
+      if (checkpoint) {
+        const end = historyForSummary.findIndex((m) => m.info.id === checkpoint.head_end_message_id)
+        const last = historyForSummary.findIndex((m) => m.info.id === checkpoint.last_message_id)
+        const tail = historyForSummary.slice(end + 1)
+        if (
+          end >= last &&
+          last >= 0 &&
+          checkpoint.chunks_completed >= 1 &&
+          (checkpoint.effective_budget === undefined || checkpoint.effective_budget > 0) &&
+          checkpoint.summary.trim() &&
+          (!tail.length ||
+            (cfg.compaction?.tail_turns !== 0 && turns(tail).length <= (cfg.compaction?.tail_turns ?? Infinity))) &&
+          (yield* replayCost(tail)) <= cap
+        ) {
+          head = historyForSummary.slice(0, end + 1)
+          const units = yield* unitsFor(head)
+          const idx = units.findIndex((u) => u.messageID === checkpoint.last_message_id)
+          const offset = checkpoint.last_char_offset
+          if (
+            idx >= 0 &&
+            (offset === undefined
+              ? idx + 1 < units.length
+              : offset > 0 && offset < units[idx]!.text.length && !splitsPair(units[idx]!.text, offset))
+          ) {
+            cursor = { unitIndex: offset === undefined ? idx + 1 : idx, charOffset: offset ?? 0 }
+            resumed = units
+          }
+        }
+        if (!resumed) {
+          yield* Effect.logWarning("invalid summary checkpoint", { markerID: input.parentID })
+          yield* save({ checkpoint: undefined })
+        }
+      }
+      if (!resumed)
+        head = yield* select({
+          messages: historyForSummary,
+          cfg,
+          model: input.auto ? primary : model,
+          available: input.auto && primary.limit.context > 0 ? optionalBudget : undefined,
+        })
+      const prepareText = Effect.fnUntraced(function* (text: string) {
         const stream: LLM.StreamInput = {
           user: userMessage,
           agent,
@@ -503,7 +716,30 @@ const layer = Layer.effect(
           model,
         }
         const preparedPayload = yield* llm.preparePayload(stream)
-        return { ...stream, preparedPayload }
+        const size = yield* Effect.promise(() => estimatePayload(preparedPayload))
+        return { stream: { ...stream, preparedPayload }, size }
+      })
+      const prepareChunk = (prior: string | undefined, context: readonly string[]) => {
+        const conversation = context.join("\n\n")
+        const text = compacting.prompt
+          ? [
+              compacting.prompt,
+              prior && `<prior-summary>\n${prior}\n</prior-summary>`,
+              "The following is the conversation history:",
+              conversation,
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+          : [buildPrompt({ previousSummary: prior, context: [conversation] }), ...compacting.context]
+              .filter(Boolean)
+              .join("\n\n")
+        return prepareText(text)
+      }
+      const prepare = Effect.fnUntraced(function* (rows: SessionV1.WithParts[]) {
+        return yield* prepareChunk(
+          compacting.prompt ? undefined : previousSummary,
+          (yield* unitsFor(rows)).map((unit) => unit.text),
+        )
       })
       const summarize = Effect.fnUntraced(function* (stream: LLM.StreamInput) {
         msg.n = mandatory.length + historyForSummary.length - head.length
@@ -512,92 +748,219 @@ const layer = Layer.effect(
         const result = yield* processor.process(stream)
         return { result, error: processor.summaryOverflow }
       })
-      if (room <= 0 || (anchor && start < 0)) {
-        msg.error = new SessionV1.ContextOverflowError({
-          message:
-            room <= 0
-              ? "Required user turn plus system and tools exceeds the available input budget"
-              : "Required user input is unavailable for compaction",
-        }).toObject()
-        msg.finish = "error"
-        msg.time.completed = Date.now()
-        yield* session.updateMessage(msg)
-        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: msg.error })
-        return "stop"
-      }
-      const original = yield* prepare(head)
-      const attempt = yield* Effect.gen(function* () {
-        let attempt = yield* summarize(original)
-        if (attempt.result === "compact" && compactionPart && head.length > 1 && cfg.compaction?.tail_turns !== 0) {
-          const budget = usable({ cfg, model, outputTokenMax: flags.outputTokenMax })
-          const cap =
-            primary.limit.context > 0
-              ? Math.min(optionalBudget, cfg.compaction?.preserve_recent_tokens ?? Infinity)
-              : (cfg.compaction?.preserve_recent_tokens ?? Infinity)
-          if (budget > 0 && cap > 0) {
-            const originalSize = yield* Effect.promise(() => estimatePayload(original.preparedPayload))
-            const sample = (yield* session.get(input.sessionID).pipe(Effect.orDie)).metadata?.summaryBudgetSample
-            const anchor = history.findLast((m) => m.info.id === sample?.messageID)?.info
-            const baseline =
-              anchor?.role === "assistant" &&
-              anchor.finish &&
-              !anchor.error &&
-              anchor.providerID === model.providerID &&
-              anchor.modelID === model.id &&
-              Number.isSafeInteger(sample?.estimate) &&
-              sample.estimate > 0
-                ? {
-                    actual: anchor.tokens.input + anchor.tokens.cache.read + anchor.tokens.cache.write,
-                    estimate: sample.estimate,
-                  }
-                : undefined
-            const gap =
-              providerGap(attempt.error?.message ?? "") ??
-              providerGap(attempt.error?.responseBody ?? "") ??
-              calibratedInput(originalSize, baseline) - budget
-            const groups = turns(historyForSummary)
-            const minGroup = Math.max(0, groups.length - (cfg.compaction?.tail_turns ?? Infinity))
-            // Work backwards once. Estimate the amount removed in summary form
-            // separately from the cost of replaying that group as model messages.
-            const candidates: { start: number; reduction: number }[] = []
-            let end = head.length
-            const replayCost = Effect.fnUntraced(function* (slice: SessionV1.WithParts[]) {
-              return estimateMessages(yield* MessageV2.toModelMessagesEffect(slice, primary))
-            })
-            let retained = yield* replayCost(historyForSummary.slice(end))
-            let removedChars = 0
-            for (let i = groups.length - 1; i >= minGroup; i--) {
-              const start = groups[i]!.start
-              if (start >= end) continue
-              if (start === 0) break
-              const group = historyForSummary.slice(start, end)
-              retained += yield* replayCost(group)
-              if (retained > cap) break
-              for (const message of group) {
-                const text = serialize(message)
-                if (text) removedChars += text.length + 2
-              }
-              candidates.push({ start, reduction: Math.ceil(removedChars / 3) })
-              end = start
+      const success = yield* Effect.gen(function* () {
+        let lastRejectedSize: number | undefined
+        if (!resumed) {
+          // # Step P3: measure the complete request after failed-turn projection and plugins.
+          const original = yield* prepare(head)
+          const preflight = budget > 0 && original.size > budget
+          yield* Effect.logInfo("summary preflight", {
+            markerID: input.parentID,
+            mode: singleShotMode,
+            budget,
+            originalSize: original.size,
+            preflight,
+          })
+          let refusal: { message: string; responseBody?: string } | undefined
+          if (!preflight) {
+            // # Step P4: one normal processor attempt settles the logical summary on success.
+            const attempt = yield* summarize(original.stream)
+            if (attempt.result !== "compact") return attempt.result === "continue" && !msg.error
+            refusal = attempt.error
+            lastRejectedSize = original.size
+          }
+          if (!marker) return yield* exhaust(noProgress)
+
+          // # Step P5: try progressively shorter heads within the original replay allowance.
+          const sample = (yield* session.get(input.sessionID).pipe(Effect.orDie)).metadata?.summaryBudgetSample
+          const measured = history.findLast((m) => m.info.id === sample?.messageID)?.info
+          const baseline =
+            measured?.role === "assistant" &&
+            measured.finish &&
+            !measured.error &&
+            measured.providerID === model.providerID &&
+            measured.modelID === model.id &&
+            Number.isSafeInteger(sample?.estimate) &&
+            sample.estimate > 0
+              ? {
+                  actual: measured.tokens.input + measured.tokens.cache.read + measured.tokens.cache.write,
+                  estimate: sample.estimate,
+                }
+              : undefined
+          const exact = providerGap(refusal?.message ?? "") ?? providerGap(refusal?.responseBody ?? "")
+          const floor = providerInputFloor(refusal?.message ?? "") ?? providerInputFloor(refusal?.responseBody ?? "")
+          const gap = exact ?? Math.max(calibratedInput(original.size, baseline) - budget, (floor ?? 0) - budget, 0)
+          yield* Effect.logInfo("summary recovery candidates", {
+            mode: tailShiftMode,
+            budget,
+            cap,
+            gap,
+            gapSource: exact !== undefined ? "provider" : floor !== undefined ? "floor-and-estimate" : "estimate",
+          })
+          const verdict = (
+            start: number,
+            retained: number,
+            reduction: number,
+            value: (typeof COMPACTION_CANDIDATE_VERDICTS)[number],
+          ) => Effect.logInfo("summary recovery candidate", { start, retained, cap, reduction, verdict: value })
+          const groups = turns(historyForSummary)
+          const candidates: { start: number; reduction: number; retained: number }[] = []
+          let end = head.length
+          let retained = yield* replayCost(historyForSummary.slice(end))
+          let removedChars = 0
+          if (cfg.compaction?.tail_turns === 0) yield* verdict(end, retained, 0, tailDisabled)
+          if (end <= 1) yield* verdict(end, retained, 0, singleMessage)
+          for (
+            let i = groups.length - 1;
+            budget > 0 && i >= Math.max(0, groups.length - (cfg.compaction?.tail_turns ?? Infinity));
+            i--
+          ) {
+            const start = groups[i]!.start
+            if (start >= end) continue
+            if (!start) break
+            const group = historyForSummary.slice(start, end)
+            retained += yield* replayCost(group)
+            if (retained > cap) {
+              yield* verdict(start, retained, 0, replayOverCap)
+              break
             }
-            const plan = recoveryBoundaries(budget, gap, candidates)
-            let cursor = plan.next()
-            while (!cursor.done && attempt.result === "compact") {
-              const candidate = historyForSummary.slice(0, cursor.value.start)
-              const stream = yield* prepare(candidate)
-              const reduction = originalSize - (yield* Effect.promise(() => estimatePayload(stream.preparedPayload)))
-              if (reduction < cursor.value.target) {
-                cursor = plan.next(undefined)
-                continue
-              }
-              if ((yield* replayCost(historyForSummary.slice(cursor.value.start))) > cap) break
-              head = candidate
-              attempt = yield* summarize(stream)
-              cursor = plan.next(reduction)
+            for (const unit of serializeUnits(group)) removedChars += unit.text.length + 2
+            candidates.push({ start, reduction: Math.ceil(removedChars / 3), retained })
+            end = start
+          }
+          const plan = recoveryBoundaries(budget, gap, candidates)
+          let step = plan.next()
+          let sent = 0
+          let best = original.size
+          const tryCandidate = Effect.fnUntraced(function* (start: number, target: number) {
+            const candidate = historyForSummary.slice(0, start)
+            const prepared = yield* prepare(candidate)
+            const reduction = original.size - prepared.size
+            const cost = yield* replayCost(historyForSummary.slice(start))
+            const result =
+              cost > cap
+                ? replayOverCap
+                : prepared.size >= best
+                  ? noShrink
+                  : reduction < target || (preflight && prepared.size > budget)
+                    ? belowTarget
+                    : selectedVerdict
+            yield* verdict(start, cost, reduction, result)
+            if (result !== selectedVerdict) return { reduction: undefined }
+            best = prepared.size
+            sent++
+            head = candidate
+            const attempt = yield* summarize(prepared.stream)
+            if (attempt.result === "compact") lastRejectedSize = prepared.size
+            return { reduction, attempt }
+          })
+          let inspected = 0
+          while (!step.done) {
+            // The stage generator skips groups whose estimated reduction is too small.
+            while (inspected < candidates.length && candidates[inspected]!.start !== step.value.start) {
+              const skipped = candidates[inspected++]!
+              yield* verdict(skipped.start, skipped.retained, skipped.reduction, belowTarget)
             }
+            inspected++
+            const trial = yield* tryCandidate(step.value.start, step.value.target)
+            if (trial.attempt && trial.attempt.result !== "compact")
+              return trial.attempt.result === "continue" && !msg.error
+            step = plan.next(trial.reduction)
+          }
+          const shortest = candidates.at(-1)
+          if (!sent && shortest) {
+            const trial = yield* tryCandidate(shortest.start, exact ?? 1)
+            if (trial.attempt && trial.attempt.result !== "compact")
+              return trial.attempt.result === "continue" && !msg.error
           }
         }
-        return attempt
+
+        // # Step P6: fold the locked head; retries never advance a cursor.
+        const units = resumed ?? (yield* unitsFor(head))
+        let prior = marker?.checkpoint?.summary ?? previousSummary
+        let completed = marker?.checkpoint?.chunks_completed ?? 0
+        let effectiveBudget = Math.min(
+          budget > 0 ? Math.floor(budget * PROGRESSIVE_CHUNK_SAFETY_RATIO) : UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS,
+          marker?.checkpoint?.effective_budget ?? Infinity,
+          lastRejectedSize === undefined
+            ? Infinity
+            : Math.max(MIN_CHUNK_BUDGET_TOKENS, Math.floor(lastRejectedSize * CHUNK_SHRINK_FACTOR)),
+        )
+        let shrinks = 0
+        let condensed = false
+        while (cursor.unitIndex < units.length && completed < MAX_TOTAL_CHUNKS_PER_MARKER) {
+          const planned = yield* planProgressiveChunk({
+            units,
+            cursor,
+            rollingSummary: prior,
+            effectiveBudget,
+            prepareChunk,
+          })
+          if (planned.status === "budget-unshrinkable") {
+            if (prior && !condensed) {
+              condensed = true
+              const compact = yield* prepareText(
+                "Condense this prior summary, preserving decisions and unfinished work:\n\n" + prior,
+              )
+              if (compact.size <= effectiveBudget) {
+                const reduced = yield* runIntermediateChunk(llm, compact.stream)
+                if (reduced.status === "error") return yield* fail(reduced.error)
+                if (reduced.status === "ok" && (yield* prepareChunk(reduced.text, [])).size < planned.overheadSize) {
+                  prior = reduced.text
+                  if (marker?.checkpoint)
+                    yield* save({ checkpoint: { ...marker.checkpoint, summary: prior, updated: Date.now() } })
+                  continue
+                }
+              }
+            }
+            return yield* exhaust(budgetUnshrinkable)
+          }
+          yield* Effect.logInfo("summary progressive chunk", {
+            markerID: input.parentID,
+            mode: progressiveMode,
+            unitIndex: cursor.unitIndex,
+            charOffset: cursor.charOffset,
+            size: planned.size,
+            effectiveBudget,
+            completed,
+            shrinks,
+            isFinal: planned.isFinal,
+          })
+          if (!planned.isFinal) {
+            // # Step P7a: intermediate streams settle only a checkpoint.
+            const chunk = yield* runIntermediateChunk(llm, planned.stream)
+            if (chunk.status === "error") return yield* fail(chunk.error)
+            if (chunk.status === "ok") {
+              prior = chunk.text
+              completed++
+              cursor = planned.nextCursor
+              yield* save({
+                checkpoint: {
+                  head_end_message_id: head[head.length - 1]!.info.id,
+                  last_message_id: planned.lastMessageID,
+                  last_char_offset: cursor.charOffset || undefined,
+                  summary: prior,
+                  chunks_completed: completed,
+                  effective_budget: effectiveBudget,
+                  updated: Date.now(),
+                },
+              })
+              shrinks = 0
+              continue
+            }
+          }
+          if (planned.isFinal) {
+            // # Step P7b: only the terminal physical request commits the retained count.
+            const attempt = yield* summarize(planned.stream)
+            if (attempt.result !== "compact") return attempt.result === "continue" && !msg.error
+          }
+          const next = shrinkChunkBudget(Math.min(effectiveBudget, planned.size), shrinks)
+          if (next === undefined) return yield* exhaust(noProgress)
+          effectiveBudget = next
+          shrinks++
+          condensed = false
+        }
+        return yield* exhaust(completed >= MAX_TOTAL_CHUNKS_PER_MARKER ? chunkLimit : noProgress)
       }).pipe(
         Effect.onExit((exit) => {
           if (Exit.isSuccess(exit) || msg.error || msg.finish) return Effect.void
@@ -618,19 +981,9 @@ const layer = Layer.effect(
             )
         }),
       )
-      if (attempt.result === "compact") {
-        msg.error = new SessionV1.ContextOverflowError({
-          message: mandatory.length
-            ? "Conversation history too large to compact - exceeds model context limit"
-            : "Session too large to compact - context exceeds model limit even after stripping media",
-        }).toObject()
-        msg.finish = "error"
-        msg.time.completed = Date.now()
-        yield* session.updateMessage(msg)
-        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: msg.error })
-        return "stop"
-      }
-      if (attempt.result !== "continue" || msg.error) return "stop"
+      if (!success) return "stop"
+      // # Step P8: the terminal summary is already durable before clearing recovery state.
+      if (marker?.checkpoint || marker?.exhausted) yield* save({ checkpoint: undefined, exhausted: undefined })
 
       if (input.auto) {
         const continuationUser = Effect.fnUntraced(function* () {
@@ -701,6 +1054,21 @@ const layer = Layer.effect(
 
       yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
       return "continue"
+
+      function exhaust(reason: (typeof COMPACTION_EXHAUSTED_REASONS)[number]) {
+        return Effect.gen(function* () {
+          // # Step P9: persist deterministic exhaustion; future retries consult it before calling the provider.
+          const message = `Session too large to compact (${reason}). Use a model with a larger input window or adjust the compaction settings.`
+          yield* save({ exhausted: { reason, attempts: 1, fingerprint: fingerprint(), updated: Date.now(), message } })
+          yield* Effect.logWarning("summary recovery exhausted", {
+            markerID: input.parentID,
+            mode: exhaustedMode,
+            reason,
+            budget,
+          })
+          return yield* fail(new SessionV1.ContextOverflowError({ message }).toObject())
+        })
+      }
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {
