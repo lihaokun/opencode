@@ -61,7 +61,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 | 文件                                        | 改动                                           | 状态  |
 | ------------------------------------------- | ---------------------------------------------- | ----- |
 | `packages/opencode/test/preload.ts`         | `NPM_CONFIG_AUDIT=false` + 注释                | 本 PR |
-| `.github/workflows/test.yml`                | job 级 `NPM_CONFIG_AUDIT=false`；`Locate npm cache`（含 `NPM_CONFIG_CACHE` → `$GITHUB_ENV`）+ `Cache npm`；`Run unit tests` 回到 dev 版本 | 本 PR |
+| `.github/workflows/test.yml`                | `Locate npm cache`（含 `NPM_CONFIG_CACHE` → `$GITHUB_ENV`）+ `Cache npm`；`Run unit tests` 与 job env 回到 dev 版本 | 本 PR |
 | `packages/opencode/test/ci-diag-preload.ts` | 已删除（评审轮；曾用于定位，见 §四.3）          | 本 PR |
 | `packages/opencode/test/server/httpapi-exercise/environment.ts` | `NPM_CONFIG_AUDIT=false`（脚本自包含）        | 本 PR |
 | `packages/opencode/test/preload.test.ts`     | 新增：env / `NpmConfig.load().audit` / exerciser 子进程 三条回归 | 本 PR |
@@ -114,7 +114,7 @@ PR #105（run [46797855789](https://github.com/lihaokun/opencode/actions/runs/46
 
 ### 正确性论证
 
-- **根因消除不变**：核心修复（`NPM_CONFIG_AUDIT=false` preload + job 级 + `Cache npm`）逐字节不动；移除的只是观测代码，不在任何被测路径上。
+- **根因消除不变**：核心修复（`NPM_CONFIG_AUDIT=false` 在 test preload 与 exerciser `environment.ts` 各设一次 + `Cache npm` + `NPM_CONFIG_CACHE` 透传）逐字节不动；移除的只是观测代码与冗余的 job 级 env，不在任何被测路径上。
 - **缓存命中扩大**：`NPM_CONFIG_CACHE` 只是 npm 的 cache 目录配置，不改安装结果；子进程从"每次冷缓存 reify"变成"命中 runner 缓存"，与测试进程一致。
 - **无回归**：删掉的 `--preload`/reporter 不影响用例集合与断言；`.gitignore` 一行只影响本地未跟踪目录。修后本机三个 shard 全量 + CI 全绿为准。
 
