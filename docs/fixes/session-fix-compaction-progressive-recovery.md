@@ -571,7 +571,7 @@ flowchart TD
 | T7 | **新增（#83 / #84 边缘）** | (a) 未知模型窗口 (`limit.context === 0`) 首发溢出后自动按 `UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS` 渐进分段并自适应收缩恢复；(b) 首次用户输入本身超必保窗口 (`room <= 0`) 落盘 `exhausted(mandatory-overflow)` 并在后续消息短路；(c) `prune()` 跨过失败摘要继续清理旧工具输出 | `packages/opencode/test/session/compaction.test.ts` | 已加并通过：T7 unknown model limit probes once then recovers through smaller chunks；an over-budget required tool result fails without summarizing away the current turn；T7 prune crosses failed and unfinished summaries to compact old completed tool output |
 | T8 | **新增（错误分类）** | `isContextOverflow` 正确识别 `at least 1048577 input tokens` 类溢出文案，同时**不误判** `"must contain at least 1 input token"` 等非溢出校验错误；`providerInputFloor` 正确解析正整数下界而 `providerGap` 不将其误作精确缺口 | `packages/llm/test/provider-error.test.ts` & `packages/opencode/test/session/summary-recovery-budget.test.ts` | 已加并通过：a gateway input floor needs overflow context and is never a rate-limit signal；PBT-6 |
 | T9 | **新增（Fork & 诊断安全）** | (a) `Session.fork` 在 checkpoint 之后 fork 正确重映射 `head_end_message_id`/`last_message_id` 并清除 `exhausted`，在 checkpoint 之前截断 fork 安全清空 `checkpoint`；(b) 捕获压缩诊断日志与 `exhausted.message`，断言包含预算/游标/verdict/原因且**零包含**测试植入的敏感用户正文或 `reasoning` 哨兵串 | `packages/opencode/test/session/compaction.test.ts` | 已加并通过：T5/T6b/T9、T5 dirty checkpoints 和 T6/T9；含 marker remap、截断 fork、耗尽清理及记录日志哨兵检查 |
-| T10 | **既有回归保护** | 既有 `recover`、`sample`、`foreign-sample`、`no-sample` 精确请求序列 `[15,13,12]`/`[15,13]`/`[15,14]`、`filterCompacted`、`restoration.test.ts`、`prompt.test.ts` 全套零退化 | 既有测试套件 | 部分通过：四组精确分档序列、恢复材料及投影回归已验证；冻结的 prompt 测试夹具与 B3 有冲突，见本节实施记录 |
+| T10 | **既有回归保护** | 既有 `recover`、`sample`、`foreign-sample`、`no-sample` 精确请求序列 `[15,13,12]`/`[15,13]`/`[15,14]`、`filterCompacted`、`restoration.test.ts`、`prompt.test.ts` 全套零退化 | 既有测试套件 | Round 2 已通过：原四组请求序列保持；原样 prompt 与 HTTP 回归全绿。实施提交 `f0173f2fb1`，实测见 §6.4 |
 
 ### 6.2 必选基于性质的测试（PBT，ccv-core §5.3 — 不可省略）
 
@@ -586,7 +586,7 @@ flowchart TD
 | **PBT-5** | **I5（耗尽指纹确定性与敏感性）** | 随机两份环境配置元组 `(markerID, summaryModel, summaryBudget, primaryModel, usablePrimary, tailConfig, checkpointCursor)` | (a) 同输入多次计算指纹严格相等（确定性）；(b) 任意一个字段变化（例如切换更大窗口模型或更新 checkpoint 游标）时指纹严格不同；(c) 仅新增 marker 之后的普通同模型用户消息不改变指纹 |
 | **PBT-6** | **G1/G6（`isContextOverflow` 与 `providerInputFloor` 精度）** | 随机正整数 `N ∈ [1, 10_000_000]`（含千分位逗号格式）分别嵌入溢出模板与非溢出下限校验模板（如 `"must provide at least N input tokens"`） | (a) 溢出模板恒被 `isContextOverflow` 判为 `true` 且 `providerInputFloor` 返回精确 `N`；(b) 非溢出最小长度校验模板恒被判为 `false`；(c) 限流排除词存在时恒返回 `false`；(d) `providerGap` 对纯 `at least N input tokens` 恒返回 `undefined` |
 
-### 6.3 实施记录（Step 1–3）
+### 6.3 Round 1 实施记录（Step 1–3，修订 B3 之前）
 
 代码与测试提交为 `41aac20100`、`0bedc994ee`，基线为 `e223c331e5`。已耗尽且环境指纹发生变化时，保留可续传的内容游标并重算旧物理预算。上一方案已经用完 256 段配额时，按新环境重新选区；同一指纹重入仍为零请求。重浓缩同样计入准备后的请求预算。
 
@@ -605,6 +605,23 @@ flowchart TD
 
 T10 的六项既有单请求断言受 B3 的新预检影响。其中五个使用 280,000 字符旧正文，另一个使用 120,000 字符旧正文。各自工作窗口也用于摘要；估算后的首次摘要已经超过该窗口，因此预检按契约跳过首发，原本期待单次摘要的脚本收到分段请求。另两个 HTTP 入口用例复用了同一形状。在临时副本中，仅改变填充文本，使普通请求在 JSON 转义后溢出而摘要正文仍可一次装下；六个用例（87 项断言）和两个 HTTP 用例（28 项断言）分别全部通过。冻结白名单下未将这些测试副本写入仓库。实际脚本和输出见交接记录。
 
+### 6.4 Round 2 返工与实测
+
+基线 `93b60e66b4`，实施提交 `f0173f2fb1`。P3 在完整首发估值超过摘要模型物理输入上限时才跳过首发；进入恢复后，尾部候选与每段折叠继续按 `usable` 计费。上述 Round 1 的八个旧失败均使用仓库原测试输入和断言复验通过。
+
+| 执行目录 | 实际命令（Bun 1.4.4） | 结果与实测耗时 |
+| --- | --- | --- |
+| 仓库根 | `./packages/sdk/js/script/build.ts` | 退出 0，0m9.292s；生成的 v2 JS SDK 类型中新增 checkpoint、exhausted |
+| packages/client | `bun run generate && bun typecheck` | 退出 0，0m3.960s；两个生成目录零漂移 |
+| packages/schema | `bun typecheck` | 退出 0，0m1.725s |
+| packages/llm | `bun typecheck && bun test` | 301 pass、30 skip、0 fail；合计 0m3.945s |
+| packages/opencode | `bun typecheck` | 退出 0，0m16.622s |
+| packages/opencode | `bun test test/session/summary-recovery-budget.test.ts test/session/compaction.test.ts test/session/restoration.test.ts test/session/pbt-render-materials.test.ts test/session/prompt.test.ts test/server/session-prompt-overflow.test.ts test/session/pbt-compaction-progressive.test.ts` | 354 pass、2 skip、0 fail；166.64s |
+
+六项 PBT 各运行 200 次，seed 为 `121084`。单独运行 `bun test test/session/pbt-compaction-progressive.test.ts` 得到 10 pass、0 fail，耗时 1.465 s。PBT-3 验证严格字典序。PBT-4 随机化正数固定开销，按隐藏窗口与「最小内容块 + 固定开销」独立判断能否接受；可成功样本的内容分组确保落在单 marker 段数上限内。巨型单单元另外由规划性质、T4 和持久段数上限回归覆盖。性能样本中，隐藏 reasoning 投影耗时 0.094 ms，Unicode 切分与拼接耗时 2.334 ms。
+
+T1/T2 从真实模型投影验证 replay 在窗口内，并比较同一含工具事实的组在 replay 与摘要中的开销；同时检查六行单次折叠与一行两次连续折叠。T3 检查各候选只有一条判定记录以及最终成功计数。T6/T9 检查 P6 转段日志与零正文约束。再浓缩用例验证同预算下推进游标后仍可为新滚动摘要再浓缩一次。新增边界单测覆盖游标恰好到达/超过单元末尾和一个剩余 UTF-16 码元遇到代理对。
+
 ---
 
 ## 第七部分：代码更新清单（ccv-core §7.1 第七部分）
@@ -615,13 +632,14 @@ T10 的六项既有单请求断言受 B3 的新预检影响。其中五个使用
 | --- | --- | --- | --- |
 | `packages/schema/src/v1/session.ts` | `CompactionPart` (`L195-205`) | 新增 `CompactionCheckpoint`、`CompactionExhausted` schema 并在 `CompactionPart` 添加可选字段 `checkpoint`、`exhausted` | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
 | `packages/client/src/generated/**` & `packages/client/src/generated-effect/**` | 自动生成物 | 在 `packages/client` 运行 `bun run generate` 同步（严禁手改） | 已运行生成器并通过类型检查；当前 ClientApi 不引用 V1 CompactionPart，两目录零差异 |
+| `packages/sdk/js/src/v2/gen/types.gen.ts` | legacy JS SDK 生成入口 | 通过官方脚本生成 CompactionCheckpoint、CompactionExhausted 以及两个可选字段 | Round 2 已生成（`f0173f2fb1`）；脚本只重新生成 `src/v2/gen`，对 `src/gen` 只运行格式化，后者零差异 |
 | `packages/llm/src/provider-error.ts` | `patterns` (`L4-33`) | 新增防误判的 `at least [\d,]+ input tokens` 溢出匹配规则 | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
-| `packages/opencode/src/session/summary-budget.ts` | 全文件 (`L1-83`) | 导出共享枚举/常量表、`providerInputFloor`、`splitOversizedText`、`truncateUtf16Safe`、`compactionFingerprint` 及纯分块规划辅助函数；保留既有导出签名 | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
-| `packages/opencode/src/session/compaction.ts` | `serialize` (`L54-93`), `prune` (`L349`), `processCompaction` (`L385-705`) | 实现 `isHiddenFailedAssistant`/`serializeUnits`、`prune` 跳过失败摘要、`runIntermediateChunk`、`planProgressiveChunk`、`# Step P1:`–`# Step P9:` 主控状态机与零内容结构化诊断日志 | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
+| `packages/opencode/src/session/summary-budget.ts` | 全文件 (`L1-83`) | 导出共享枚举/常量表、`providerInputFloor`、`splitOversizedText`、`truncateUtf16Safe`、`compactionFingerprint` 及纯分块规划辅助函数；保留既有导出签名 | Round 2 已改，越过脏偏移指向的已完成单元，见 `f0173f2fb1` |
+| `packages/opencode/src/session/compaction.ts` | `serialize` (`L54-93`), `prune` (`L349`), `processCompaction` (`L385-705`) | 实现 `isHiddenFailedAssistant`/`serializeUnits`、`prune` 跳过失败摘要、`runIntermediateChunk`、`planProgressiveChunk`、`# Step P1:`–`# Step P9:` 主控状态机与零内容结构化诊断日志 | Round 2 已改，P3/P5/P6/P7a/P8 与隐藏失败 text 边界见 `f0173f2fb1` |
 | `packages/opencode/src/session/session.ts` | `fork` (`L847-852`) | 重映射 `CompactionPart.checkpoint.{head_end_message_id,last_message_id}`（截断缺失时清空），清空 `exhausted` | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
 | `packages/llm/test/provider-error.test.ts`（或现有错误测试） | 新增用例 | 覆盖 T8 溢出识别与非溢出防误判 | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
-| `packages/opencode/test/session/summary-recovery-budget.test.ts` &/或 `pbt-compaction-progressive.test.ts` | 新增 PBT-1..PBT-6 + T8 | 落实 §6.2 全部 6 项必选 PBT（保留原有 `recoveryBoundaries` PBT） | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
-| `packages/opencode/test/session/compaction.test.ts` | `L1059-1171` + 新增用例 | 升级 `cap-below-target`/`retention-disabled`/`reject-again` 契约断言，补齐 T1–T7、T9 端到端回归测试 | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
+| `packages/opencode/test/session/summary-recovery-budget.test.ts` &/或 `pbt-compaction-progressive.test.ts` | 新增 PBT-1..PBT-6 + T8 | 落实 §6.2 全部 6 项必选 PBT（保留原有 `recoveryBoundaries` PBT） | Round 2 已改并通过；测试与实测记录见 §6.4、`f0173f2fb1` |
+| `packages/opencode/test/session/compaction.test.ts` | `L1059-1171` + 新增用例 | 升级 `cap-below-target`/`retention-disabled`/`reject-again` 契约断言，补齐 T1–T7、T9 端到端回归测试 | Round 2 已改并通过；测试与实测记录见 §6.4、`f0173f2fb1` |
 
 ### 7.2 明确禁区（零修改保护文件，Step 5 路径 A 机械检查）
 
@@ -641,7 +659,7 @@ T10 的六项既有单请求断言受 B3 的新预检影响。其中五个使用
 
 | 文档路径 | 要改什么 | 状态（修复后回填） |
 | --- | --- | --- |
-| `docs/fixes/session-fix-compaction-progressive-recovery.md` | 落盘本文档；实施完成后回填第六/七/八部分实际测试名、命令输出、PBT seed 与 commit hash | 已按 §6/§7/§8 回填实施结果与剩余验收边界 |
+| `docs/fixes/session-fix-compaction-progressive-recovery.md` | 落盘本文档；实施完成后回填第六/七/八部分实际测试名、命令输出、PBT seed 与 commit hash | Round 2 已回填 §6.4、§7.1 与本清单；独立复验由主 agent 执行 |
 | `docs/design/compaction-recovery/subplans/comprec-2-progressive-summary.md` | 新建子计划细化索引（指向并摘要本文第四部分的数据结构、P1–P9 流程与论证） | Step 0 已落盘 |
 | `docs/audits/comprec-2-progressive-summary/expectations.md` | Step 0 先行落盘 10 节契约清单；Step 5 回填实现位置与双验证结果 | Step 0 已落盘 / 待 Step 5 回填 |
 | `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | Round 1 已落盘 / 待 Round 2 复验 |
