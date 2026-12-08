@@ -4252,6 +4252,7 @@ itCompaction.instance("T5 dirty checkpoints restart from original content and fo
 
 for (const reduces of [true, false]) {
   itCompaction.instance(`rolling summary gets one bounded recondensation (shrinks: ${reduces})`, () => {
+    const model = createModel({ context: 12000, output: 2000 })
     let condensations = 0
     const stub = llm((req) => {
       const text = summaryInput(req)
@@ -4289,11 +4290,18 @@ for (const reduces of [true, false]) {
       }
       expect(saved.checkpoint?.chunks_completed).toBe(1)
       expect(saved.exhausted?.reason).toBe(COMPACTION_EXHAUSTED_REASONS[3])
-    }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
+      model.limit.context = 50_000
+      expect(yield* runProgressive(chat.id, mid)).toBe("continue")
+      expect(condensations).toBe(1)
+      expect((yield* progressiveMarker(chat.id, mid)).checkpoint).toBeUndefined()
+    }).pipe(
+      withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model }), config: cfg({ tail_turns: 0 }) }),
+    )
   })
 }
 
 itCompaction.instance("T6 a persisted chunk limit stops before another provider request", () => {
+  const model = createModel({ context: 12000, output: 2000 })
   let calls = 0
   const stub = llm((input) => {
     calls++
@@ -4320,5 +4328,37 @@ itCompaction.instance("T6 a persisted chunk limit stops before another provider 
     expect(yield* runProgressive(chat.id, mid)).toBe("stop")
     expect(calls).toBe(0)
     expect((yield* progressiveMarker(chat.id, mid)).exhausted?.reason).toBe(COMPACTION_EXHAUSTED_REASONS[4])
-  }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
+    expect(yield* runProgressive(chat.id, mid)).toBe("stop")
+    expect(calls).toBe(0)
+    model.limit.context = 50000
+    expect(yield* runProgressive(chat.id, mid)).toBe("continue")
+    expect(calls).toBe(1)
+  }).pipe(
+    withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model }), config: cfg({ tail_turns: 0 }) }),
+  )
+})
+
+itCompaction.instance("T3 one legal below-target candidate can settle without progressive folding", () => {
+  const groups: number[] = []
+  const stub = llm((input) => {
+    const n = Array.from(summaryInput(input).matchAll(/SMALL_GROUP_/g)).length
+    groups.push(n)
+    return n > 2 ? Stream.fail(new Error("Prompt exceeds max length")) : reply("shorter candidate accepted")(input)
+  })
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    for (let i = 0; i < 4; i++) yield* createUserMessage(chat.id, "SMALL_GROUP_" + i + "x".repeat(32000))
+    yield* createSummaryCompaction(chat.id)
+    const marker = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+    expect(yield* runProgressive(chat.id, marker.info.id)).toBe("continue")
+    expect(groups).toEqual([3, 2])
+    expect(yield* retainedCount(chat.id)).toBe(2)
+  }).pipe(
+    withCompaction({
+      llm: stub.llmLayer,
+      provider: ProviderTest.fake({ model: createModel({ context: 420000, output: 20000 }) }),
+      config: cfg({ tail_turns: 2 }),
+    }),
+  )
 })

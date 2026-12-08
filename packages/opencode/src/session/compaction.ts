@@ -607,7 +607,17 @@ const layer = Layer.effect(
         })
         return "stop"
       }
-      if (previous) yield* save({ exhausted: undefined })
+      if (previous) {
+        // The old physical budget was measured for a different environment.
+        // Reuse its cursor unless that plan already spent its entire chunk allowance.
+        yield* save({
+          exhausted: undefined,
+          checkpoint:
+            marker?.checkpoint && previous.reason !== chunkLimit
+              ? { ...marker.checkpoint, effective_budget: undefined }
+              : undefined,
+        })
+      }
       const ctx = yield* InstanceState.context
       const msg: SessionV1.Assistant = {
         id: MessageID.ascending(),
