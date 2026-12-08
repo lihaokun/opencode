@@ -230,8 +230,8 @@ flowchart TD
   P1 -->|"指纹变化 (清理旧 exhausted) 或正常进入"| P2["P2: 选初始 head / 校验并加载 checkpoint"]
   P2 -->|"存在有效 checkpoint"| P6["P6: 渐进分段折叠主循环"]
   P2 -->|"无 checkpoint"| P3["P3: 失败回合规则序列化 + 首发 payload 预检"]
-  P3 -->|"summaryBudget <= 0 或 originalSize <= summaryBudget"| P4["P4: 单次快路径 (SessionProcessor)"]
-  P3 -->|"summaryBudget > 0 且 originalSize > summaryBudget (跳过必败首发)"| P5["P5: 有界尾部搬移恢复 (5%-25% + 诊断)"]
+  P3 -->|"hardLimit <= 0 或 originalSize <= hardLimit"| P4["P4: 单次快路径 (SessionProcessor)"]
+  P3 -->|"hardLimit > 0 且 originalSize > hardLimit (跳过必败首发)"| P5["P5: 有界尾部搬移恢复 (5%-25% + 诊断)"]
   P4 -->|"成功"| P8["P8: 清理状态 + autocontinue + Compacted -> continue"]
   P4 -->|"非溢出错误"| STOP_ERR["保留状态 -> return stop"]
   P4 -->|"ContextOverflowError"| P5
@@ -480,7 +480,7 @@ flowchart TD
 - **完整步骤与分支覆盖**：
   - **`# Step P1: resolve-context-and-exhausted-guard`**：解析上下文、预算、计算 `fingerprint`。命中同指纹 `compactionPart.exhausted` → 递增 `attempts`（更新 part）、记零内容日志、发一次 `Session.Event.Error`、返回 `"stop"`（0 provider 调用、0 新 assistant 行）。指纹变化 → 清除 `compactionPart.exhausted`。`room <= 0 || (anchor && start < 0)` → 转 `# Step P9:`（`mandatory-overflow` / `missing-anchor`）。
   - **`# Step P2: select-initial-head-and-resume-checkpoint`**：若有 `compactionPart.checkpoint`，校验 `head_end_message_id` 与 `last_message_id` 在 `historyForSummary` 中的位置顺序、`summary.trim().length > 0` 及尾部 `replayCost <= cap`；有效则锁定 `head` 并构造 `resumeState` 直跳 `# Step P6:`；无效则记诊断告警并清除脏 checkpoint，再调用既有 `select(...)` 得初始 `head`。触发 `experimental.session.compacting`。
-  - **`# Step P3: serialize-and-preflight`**：构造经 `serializeUnits` 投影的 `original = yield* prepare(head)` 并测算 `originalSize`。若 `summaryBudget > 0 && originalSize > summaryBudget`：记预检超限日志，跳过 `# Step P4:`，置 `entryOverflow = { kind: "preflight", size: originalSize }` 直进 `# Step P5:`。否则进 `# Step P4:`。
+  - **`# Step P3: serialize-and-preflight`**：构造经 `serializeUnits` 投影的 `original = yield* prepare(head)` 并测算 `originalSize`。定义摘要模型的物理输入上限 `hardLimit = model.limit.input || model.limit.context`（不重复叠加 `usable()` 的主动触发预留余量与 `/3` 保守系数，避免把正常英文主动压缩误判为预检超窗并强行拆成多段）。若 `hardLimit > 0 && originalSize > hardLimit`：记预检超限日志，跳过 `# Step P4:`，置 `entryOverflow = { kind: "preflight", size: originalSize }` 直进 `# Step P5:`。否则进 `# Step P4:`（临界区间 `(summaryBudget, hardLimit]` 尝试单次快路径，若遇高密 tokenizer 真被 provider 溢出拒绝，仍由 `P4 -> P5 -> P6` 无缝兜底）。
   - **`# Step P4: single-shot-attempt`**：调用 `summarize(original)`。若 `continue && !msg.error` → `# Step P8:`；若非 `"compact"` → 返回 `"stop"`；若 `"compact"` → 置 `entryOverflow = { kind: "provider", size: originalSize, error: attempt.error }` 进 `# Step P5:`。
   - **`# Step P5: bounded-tail-shift-recovery`**：
     - 计算 `gap`（优先 `providerGap` 精确缺口；否则取 `calibratedInput(originalSize, baseline) - summaryBudget` 与 `providerInputFloor - summaryBudget` 之较大者）及 `gapSource`。
@@ -492,9 +492,9 @@ flowchart TD
     - 锁定 `head`（沿用当前最短合法 `head`，使 `msg.n` 恒定）；对 `head` 执行一次克隆 + `"experimental.chat.messages.transform"` + `serializeUnits`，若 `units.length === 0` 且无 `rollingSummary`，直接走单次空历史总结或结束。
     - 初始化 `effectiveBudget`（若有 `resumeState?.effectiveBudget` 取较小值；若有 `lastRejectedSize` 则封顶 `Math.max(MIN_CHUNK_BUDGET_TOKENS, Math.floor(lastRejectedSize * CHUNK_SHRINK_FACTOR))`）。
     - 主循环（当 `cursor.unitIndex < units.length`）：
-      - 调 `planProgressiveChunk`。若返回 `"budget-unshrinkable"`：若 `rollingSummary` 非空且本预算下尚未再浓缩过，调用 `runIntermediateChunk` 对 `rollingSummary` 做一次再浓缩；若成功且新开销严格下降则更新 `rollingSummary` 并持久化 checkpoint 后 `continue`；否则转 `# Step P9:` (`budget-unshrinkable`)。
+      - 调 `planProgressiveChunk`。若返回 `"budget-unshrinkable"`：若 `rollingSummary` 非空且当前游标与当前预算下尚未再浓缩过，调用 `runIntermediateChunk` 对 `rollingSummary` 做一次再浓缩；若成功且新开销严格下降则更新 `rollingSummary` 并持久化 checkpoint 后 `continue`；否则转 `# Step P9:` (`budget-unshrinkable`)。
       - 若 `!planned.isFinal` → 执行 **`# Step P7a: execute-intermediate-chunk-and-checkpoint`** (`runIntermediateChunk`)：
-        - `ok`：更新 `rollingSummary`、`chunksCompleted++`、`cursor = planned.nextCursor`、`shrinks = 0`；写 `CompactionPart.checkpoint`；若 `chunksCompleted >= MAX_TOTAL_CHUNKS_PER_MARKER && cursor.unitIndex < units.length` → `# Step P9:` (`chunk-limit`)。
+        - `ok`：更新 `rollingSummary`、`chunksCompleted++`、`cursor = planned.nextCursor`、`shrinks = 0`、`condensed = false`（允许后续新游标阶段再次触发至多一次再浓缩，总段数仍受 `MAX_TOTAL_CHUNKS_PER_MARKER` 封顶）；写 `CompactionPart.checkpoint`；若 `chunksCompleted >= MAX_TOTAL_CHUNKS_PER_MARKER && cursor.unitIndex < units.length` → `# Step P9:` (`chunk-limit`)。
         - `overflow`：检查 `shrinks + 1 > MAX_OVERFLOW_SHRINKS_PER_CHUNK` 或 `nextBudget < MIN_CHUNK_BUDGET_TOKENS` 或 `nextBudget >= effectiveBudget` → `# Step P9:` (`no-progress`)；否则 `shrinks++`、`effectiveBudget = nextBudget`，在原 `cursor` 重试。
         - `error`（非溢出瞬时失败）：保留已有 `checkpoint`、不写 `exhausted`、将当前 `msg` 结算为该错误、发 `Session.Event.Error` 并返回 `"stop"`。
       - 若 `planned.isFinal` → 执行 **`# Step P7b: execute-final-chunk-and-settle`**：
@@ -513,6 +513,9 @@ flowchart TD
 
 1. `packages/opencode/src/session/session.ts:847-852`：复制 `CompactionPart` 时，将 `checkpoint.head_end_message_id` 与 `checkpoint.last_message_id` 通过 `idMap` 重映射；任一缺失则将 `checkpoint` 置 `undefined`；并将 `exhausted` 置 `undefined`（允许新 fork 重新评估）。
 2. `packages/opencode/src/session/compaction.ts:349`：`prune()` 扫描停止条件由 `if (msg.info.role === "assistant" && msg.info.summary) break loop` 改为 `if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish && !msg.info.error) break loop`，防止失败摘要阻断工具输出清理（补齐 #83 遗留边界）。
+
+- **模型授权约束（#84-4）**：全流程绝不静默切换到未配置的外部模型或 provider；仅使用当前用户/agent 显式指定的模型与配置（用户主动切换模型后通过指纹变化恢复）。
+- **性能与有界上界约束**：100 轮各含 100 KB `reasoning`（~10 MB）的隐藏失败消息经 `serializeUnits` 耗时 `< 500ms`；1 MB 含 Unicode 代理对文本经 `splitOversizedText(text, 4096)` 耗时 `< 200ms`；恒拒 provider 下单次调用严格有界（无无限循环，同指纹二次进入严格 0 provider 调用）；6 项新增 PBT 总时长 `< 15s`。
 
 #### 4.4.8 细化完整性自检 Checklist（ccv-core §4.3.3 §6）
 
@@ -641,8 +644,8 @@ T10 的六项既有单请求断言受 B3 的新预检影响。其中五个使用
 | `docs/fixes/session-fix-compaction-progressive-recovery.md` | 落盘本文档；实施完成后回填第六/七/八部分实际测试名、命令输出、PBT seed 与 commit hash | 已按 §6/§7/§8 回填实施结果与剩余验收边界 |
 | `docs/design/compaction-recovery/subplans/comprec-2-progressive-summary.md` | 新建子计划细化索引（指向并摘要本文第四部分的数据结构、P1–P9 流程与论证） | Step 0 已落盘 |
 | `docs/audits/comprec-2-progressive-summary/expectations.md` | Step 0 先行落盘 10 节契约清单；Step 5 回填实现位置与双验证结果 | Step 0 已落盘 / 待 Step 5 回填 |
-| `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | 待 Step 5 |
-| `docs/audits/comprec-2-progressive-summary/decisions.md` | Step 5 主 agent 处置全部 ⚠️ 项记录 | 待 Step 5 |
+| `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | Round 1 已落盘 / 待 Round 2 复验 |
+| `docs/audits/comprec-2-progressive-summary/decisions.md` | Step 5 主 agent 处置全部 ⚠️ 项记录 | Round 1 已落盘 / 待 Round 2 复验 |
 | `docs/design/compaction-recovery/architecture.md` | 追加“渐进分段恢复扩展概述（子计划 `comprec-2-progressive-summary`）”小节，补充 `CompactionPart.{checkpoint,exhausted}` 与 `P1–P9` 跨子计划衔接点 | 已同步（与本文验收记录同一提交） |
 | `docs/fixes/session-fix-summary-overflow-tail.md` | 顶部补充演进注释（遵循 §8.3 不删除历史文档，标注“后续渐进分段恢复与失败回合治理见 `session-fix-compaction-progressive-recovery.md`”） | 已同步（与本文验收记录同一提交） |
 
@@ -662,13 +665,14 @@ T10 的六项既有单请求断言受 B3 的新预检影响。其中五个使用
    - **流程步骤注释**：在 `packages/opencode/src/session/compaction.ts` 的对应位置必须完整标注 `// # Step P1:` 至 `// # Step P9:`（包含 `// # Step P7a:` 与 `// # Step P7b:`，确保 grep 校验全覆盖）。
    - **严守禁区**：零改动 §7.2 列出的全部受保护文件；如需修改任一受保护文件，必须先停止并说明理由上报主 agent。
    - **严守 `AGENTS.md` 代码风格**：不用 `else`（用早返回/三元）、优先 `const`、不用 `any`、禁用 star import 与 aliased import、Effect generator 中先绑定 Service 再调方法。
-   - **必须重新生成客户端类型**：修改 `packages/schema/src/v1/session.ts` 后，必须在 `packages/client` 目录运行 `bun run generate` 并纳入 diff（禁止手动编辑生成目录）。
+   - **必须重新生成客户端与 SDK 类型**：修改 `packages/schema/src/v1/session.ts` 后，必须在 `packages/client` 目录运行 `bun run generate` 并检查 legacy JS SDK（`./packages/sdk/js/script/build.ts`，因 `packages/sdk/js/src/gen/types.gen.ts` 与 `src/v2/gen/types.gen.ts` 均导出 `CompactionPart`），生成物纳入 diff（禁止手动编辑生成目录）。
 3. **必跑验证命令（严禁在 repo 根目录直接跑 `bun test` 或 `tsc`）**：
+   - `./packages/sdk/js/script/build.ts`
    - `cd packages/client && bun run generate && bun typecheck`
    - `cd packages/schema && bun typecheck`
    - `cd packages/llm && bun typecheck && bun test`
    - `cd packages/opencode && bun typecheck`
-   - `cd packages/opencode && bun test test/session/summary-recovery-budget.test.ts test/session/compaction.test.ts test/session/restoration.test.ts test/session/pbt-render-materials.test.ts test/session/prompt.test.ts`（以及新增 PBT 测试文件，保留 seed 与耗时记录）
+   - `cd packages/opencode && bun test test/session/summary-recovery-budget.test.ts test/session/compaction.test.ts test/session/restoration.test.ts test/session/pbt-render-materials.test.ts test/session/prompt.test.ts test/server/session-prompt-overflow.test.ts test/session/pbt-compaction-progressive.test.ts`（保留 seed 与耗时记录）
 4. **交付证据清单**：
    - 修改文件列表与 `git diff --stat`（含零修改禁区自检 `git diff --quiet <protected-files>` 结果）。
    - 上述全部命令的真实执行结果（含通过数、PBT 运行次数与 seed、单测耗时）。
