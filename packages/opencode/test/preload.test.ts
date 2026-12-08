@@ -4,10 +4,11 @@ import { Effect } from "effect"
 import { NpmConfig } from "@opencode-ai/core/npm-config"
 
 // Mirrors packages/core/test/preload.test.ts. The config loader installs
-// @opencode-ai/plugin into every fresh config dir (one per test process, one
-// per CLI child); with npm's default audit that is 60-90s of main-thread CPU
-// on a cold cache, which is what made the CLI-subprocess tests time out at
-// random (#117).
+// @opencode-ai/plugin into every config dir that holds a plugin file (#67 gate;
+// when #117 was diagnosed there was no gate, so that was every fresh config
+// dir — one per test process, one per CLI child); with npm's default audit that
+// is 60-90s of main-thread CPU on a cold cache, which is what made the
+// CLI-subprocess tests time out at random (#117).
 //
 // The first two tests see the preload's effect only because nothing else in the
 // unit job sets the variable: a job-level NPM_CONFIG_AUDIT made them pass with
