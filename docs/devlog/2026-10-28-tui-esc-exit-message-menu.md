@@ -1,22 +1,22 @@
 # 开发日志 — TUI 三合一修复：esc 级联 / ctrl+c 双击退出 / 消息菜单（#87、#69）
 
-> 日期：2026-10-28。分支 `fix/tui-interrupt-exit-and-message-menu`，四个 commit（三份修正方案文档 + 三个修复各一个）。
+> 日期：2026-10-28，后续 review 修复轮次追加至 2026-12-02，rebase 与 CI 归因记录追加至 2026-12-08。分支 `fix/tui-interrupt-exit-and-message-menu`；起始四个 commit（一份修正方案文档 + 三个修复各一个），之后每轮 review 修复与文档回填各追加 commit。
 > 修正方案：`docs/fixes/session-fix-abort-cascade.md`、`docs/fixes/tui-fix-exit-confirm.md`、`docs/fixes/tui-fix-message-menu.md`（第六/七/八部分均已回填）。
 
 ## 做了什么
 
-### 1. `session.abort` 不再级联取消子 agent（#87 第 1 点，commit 7d8bfb06cd）
+### 1. `session.abort` 不再级联取消子 agent（#87 第 1 点，commit `fix(session): abort no longer cascades to descendant subagent jobs`；分支两次 rebase 后哈希已改写，以标题为准）
 
 - 根因：`SessionRunState.cancel` 无条件执行 `cancelBackgroundJobs`，其 transitive `parentSessionId` 扫描把整棵子树的 running job 取消；esc → `session.abort` 复用了这条 teardown 路径。
 - 修复：`cancel` 加 `options?: { cascade?: boolean }`（**默认 true**，teardown 语义不变）；HTTP abort handler 单点传 `{ cascade: false }`。`agent_stop`、`Session.remove`、workspace warp 三个调用方不动。
 
-### 2. ctrl+c 双击确认退出（#87 第 2 点，commit 316624afb5）
+### 2. ctrl+c 双击确认退出（#87 第 2 点，commit `fix(tui): app.exit requires a second press inside a 5s window`）
 
 - 根因：`app.exit` 命令单步实现（run 即 `exit()`），空输入时一次按键即销毁 renderer。
 - 修复：抽出 `util/confirm-exit.ts` 纯函数状态机（注入时钟、5 秒窗口、阈值 2，形状与 `session.interrupt` 双击一致）；首按 toast `Press ctrl+c again to exit`，窗口内二按才退出。ctrl+d、`<leader>q`、`/exit` 共享同一 run，keybind 定义零改动。
 - **修订（review 后，见 fix 文档第四部分修订节）**：用户实测反馈 `/exit` 完整输入不存在误触可能，不应要求二次确认。门控从命令 run 移到 keymap binding 层——`gather("app_exit", ["app.exit"])` 逐 binding 覆盖 `cmd` 内联 `confirmExit` 状态机，只对真实按键（ctrl+c/ctrl+d/`<leader>q`）生效；命令入口（`/exit`、`/quit`、`/q`、palette、`tui.command.execute`）直接 `exit()`。新增按键级测试：`mockInput.pressKey` 双击驱动真实 keymap。
 
-### 3. 消息菜单：左键不弹、右键开菜单、Revert 加确认（#69，commit 56b4866e3b）
+### 3. 消息菜单：左键不弹、右键开菜单、Revert 加确认（#69，commit `fix(tui): message menu needs right-click and confirms before revert`）
 
 - 根因两层：`onMouseUp` 不区分鼠标键；菜单把破坏性的 Revert 排首位且无确认。
 - 修复：`messageMouseAction` 纯函数决策器（左键 none / 右键有选中 copy / 右键无选中 menu）；菜单重排 Copy→Fork→Revert；Revert 经 `DialogConfirm`，文案含消息数（单复数）、`<leader>r`/`/redo` 恢复提示、超 7 天 snapshot 警告（口径引用 `Snapshot.prune = "7.days"`）。时间线（`<leader>g`）复用同一组件自动生效。
@@ -65,6 +65,9 @@ Maintainer 第二轮 review 六条全部成立，另有两处 rebase 连带项�
 2. **渲染测试 stub 缺字段会让整文件全红**：`revertedCount` 新读 `sync.session.get`，stub 只有 `data.*` → 13 个用例同时 TypeError。修 stub 不修产品（真实上下文里 `session` 恒存在，`?.` 只会把夹具缺口藏进产品代码）。
 3. **`cascade: false` 跳过 `includeRoot` 循环的副作用要单独讲清**：reviewer 的措辞只覆盖"不取消"，没有覆盖"会被唤醒"。"不杀 X" 和 "X 完成后会不会唤醒会话"是两个不变量维度，拆开核实后再让用户拍板，不能默认 maintainer 两者都想过。
 4. **`bun run typecheck` 走 turbo 缓存**：改 `app.tsx` 后首轮 28/30 cache hit，必须 `--force` 全量跑（CLAUDE.md 既有条目「本地 turbo typecheck 通过≠干净环境通过」同型）。
+5. **unit CI 红不一定是本分支的**：第二轮推送后 6 个 unit shard 全红，10 个失败全是 `test/cli/acp/*` 与 `test/cli/run/run-process.test.ts` 的子进程超时（`Timed out waiting for ACP initialize`、`events == []`、`Gave up waiting for agents`），本地同分支对应文件全绿、`cli/cmd/run.ts` 与 `acp/` 对 dev 零 diff；真实根因是 issue #117（配置加载器对每个配置目录 forkDetach 的 `npm install` 在冷 npm 缓存上跑 audit 占满主线程），修复在 PR #118。处置：2026-12-08 再次 rebase 到含 #118 的 dev（`0007397f88`），让 CI 带上修复，而不是在本 PR 里调预算或改测试——rebase 后同一分支 10/10 绿（unit 六分片 3–19 分钟，e2e 两平台通过）。
+6. **`packages/tui` 的测试不在 CI 里**：`turbo.json` 只给 opencode/core/app/ui/session-ui/function 定义了 test 任务，`bun turbo test --filter='!opencode' --dry` 的任务图里没有 tui；TUI 改动只能靠本地 `cd packages/tui && bun test` 背书（本轮 284：280 pass / 4 skip / 0 fail）。给 CI 接上 tui 是独立的基础设施改动。
+7. **run-state 的两个时序用例在本机会抖**：`run-state.test.ts` 的 "publishes idle status before a queued writer…" 与 "re-arming runs the work twice…" 在纯 dev（无本 PR）上同样 1–3 次中超时，指纹是只有外层 5000ms 超时、没有内层 `Timed out waiting for`（#117 同型：主线程被占满、timer 迟到）；与本 PR 的 `cancel` 改动无关（用例不调 cancel），归因用「纯 dev 同样复现」而不是「重跑绿了」。
 
 ## 度量
 
