@@ -113,6 +113,14 @@ head `87402638ae`：10 绿 2 红。
 - PR 描述 PATCH 与 reviewer 回复在用户逐段审过草稿后发出（回复：`pull/82#issuecomment-7471066889`），并请求 lihaokun 复审。按用户意见，回复里不提 `pr-standards`。
 - 回复「流程与验证」节如实写了两条 CI 红：Windows 锁键（本批引入，`cf662bb321` 已修）与 linux `tui/plugin-add` 超时（upstream 预存 flake，重跑即绿，隔离见 #119）。
 
+### 合并 dev（#118，2026-12-08）
+
+dev 合入 #118（`0007397f88`：测试 preload 与 HttpApi exerciser 环境关闭 npm audit、CI 共享 npm cache）之后，把 dev 合进本分支（`5bf8ff4e6c`，合并提交——本分支的 commit hash 已被回复与文档引用，不 rebase）。
+
+- **文本冲突 1 处**：`test/server/httpapi-exercise/environment.ts` 相邻行——本分支把 exerciser 的 XDG 子目录改成 `fcode`，dev 在其正上方插入 `NPM_CONFIG_AUDIT=false`。两侧原样保留。
+- **语义交叉（无产品行为交叉）**：#67 = 门禁为真才装 SDK（少装）；#118 = 装的时候不跑 audit。两者独立叠加。但 #118 的三处注释前提「config loader 对每个新 config dir 都装 SDK」在 #67 之后不再成立——改为「持有插件文件的 config dir（#67 门禁）」，回归测试头注释保留「#117 诊断时还没有门禁」的历史描述（`77e682d32b`，仅注释）。不改编码器会误导后来者以为触发条件已消失而删掉开关；#119 那条路径（仓库自己的 `.opencode`）仍然会装、只是不 audit。
+- **验证**（合并树 `77e682d32b`）：`turbo typecheck --force` 30/30；opencode 包三 shard **4397 pass / 0 fail / 28 skip / 1 todo**（292 文件；比合并前 +1 文件 +4 用例 = #118 的 `preload.test.ts` ×3 + 本分支 `cf662bb321` 的锁键契约 ×1）；`bun run test:httpapi` 3 模式 × 209 场景 0 fail（136s）；lint 在 #118 触及的 3 个文件上 1 条告警为合并前两侧共有的预存项（`preload.ts` 的 `rm` helper），零新增；依赖无变化（lock 未动）。
+
 ### 第 5 批踩到的坑
 
 - **falsify 不红就是 oracle 错了**：seam 测试第一版「加回 seam」仍绿——seam 在模块求值期读 env，测试在 body 里事后设 env 根本观察不到。补了源码契约才可证伪。同理 `afterAll` 的泄漏检查对「用了 staging 但清理成功」的无隔离用例不红，真正钉住 R-1 的是源码契约。
