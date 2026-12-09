@@ -183,3 +183,53 @@
 2. **⚠️ `LLMEvent` 中 `step-finish.reason` 联合类型与是否存在 `event.type === "error"`（对应 W-1）**：需主 agent 检查 `packages/opencode/src/session/llm.ts` 及 `packages/llm`，确认 `runIntermediateChunk` 的 `event.reason === "stop" || event.reason === "length"` 是否会误杀 Anthropic `"end_turn"` 或其他网关的 `"other"` / `"unknown"` 正常结束，以及所有流错误是否均已归约至 `provider-error` 或 `Stream.fail`。
 3. **⚠️ `packages/client` 生成物零漂移与 `packages/sdk/js` 是否暴露 `CompactionPart`（对应 W-2）**：需主 agent 实跑 `cd packages/client && bun run generate && git diff --exit-code src/generated src/generated-effect`，并检查 `packages/sdk/js` 是否导出 `CompactionPart` 而需运行 `./packages/sdk/js/script/build.ts`。
 4. **⚠️ `compaction.test.ts:3641` 既有测试改用 fallback `llm(reply("summary"))` 的原因（对应 W-3）**：需主 agent 查看 `"automatic compaction caps optional replay when there are no pending inputs"` 完整测试体，确认该改动未掩盖预期外的多次分段请求回归。
+
+
+---
+
+# Independent Contract Audit Report — `comprec-2-progressive-summary` (Round 2 Re-Audit)
+
+> **轮次**：Round 2（2026-12-09，全新独立盲审）
+> **审核者**：Independent Subagent (`research`, `7e2338e7-66f4-4039-9e92-a9ec986d24ee`, 仅读冻结契约 + diff，未读前轮审计报告/决策/提交信息/完整源码)
+> **冻结契约基线**：`93b60e66b4`（`docs/fixes/session-fix-compaction-progressive-recovery.md`、`docs/design/compaction-recovery/subplans/comprec-2-progressive-summary.md`、`AGENTS.md`）
+> **被审实现范围**：`origin/dev..e63273e920` 实施 diff + `93b60e66b4..e63273e920` 修复文档回填 diff
+
+## 总体结论
+
+**PASS（❌ 0 Critical / ⚠️ 5 Warnings / ✅ 48 Verified Expectations）**
+
+当前最终实现（`e63273e920`）与冻结契约高度一致：
+1. `CompactionPart.{checkpoint, exhausted}` 的 14 个 Schema 字段及 `packages/sdk/js/src/v2/gen/types.gen.ts` 生成类型逐字符一致；零 SQLite 迁移。
+2. 全部 11 项共享枚举/常量在 `summary-budget.ts` 单源导出（`COMPACTION_EXHAUSTED_REASONS` 直接派生自 `CompactionExhaustedReason.literals` 保证 Schema 同源），无重复硬编码。
+3. `# Step P1:` 至 `# Step P9:`（含 `P7a`/`P7b`）共 10 个步骤锚点齐全、顺序准确、状态转换完备。
+4. B1–B11 行为契约与 S1–S7 状态/时序契约（含 B3 物理上限 `hardLimit = model.limit.input || model.limit.context`、P5 全候选诊断与 `cap > 0`、P6 转段与 P8 完成日志、`planProgressiveChunk` 脏偏移越过已完成单元、隐藏失败 1 码元代理对不产出空 `[Assistant]: ` 标签、`P7a` 重置 `condensed = false`、中间段零 `summary: true` 写入、同指纹耗尽 0 调用短路、瞬时失败/中断保留断点）全部落地。
+5. 6 项必选 PBT（seed `121084`、`numRuns: 200`，独立预言；PBT-3 严格字典序、PBT-4 非零随机 overhead）与 T1–T10 覆盖完整；既有 `summary-recovery-budget.test.ts` 与全部 8 项零修改禁区/冻结测试路径 diff 严格为空。
+
+## ❌ Critical Issues
+
+无（0 项）。
+
+## ⚠️ Warnings (Round 2)
+
+1. **W-1**：P5 below-target 兜底在非预检路径未施加 `candidateSize <= summaryBudget`（与 `expectations.md` B5 一致，与 §4.4.6 原句轻微偏差；至多 1 次单次尝试，处于 §8 上界内）。
+2. **W-2**：`compaction.test.ts` `prune` 用例 6 处 `yield*\n` 断行格式噪声（语法合法，无运行影响）。
+3. **W-3**：共享枚举使用位置元组解构/下标索引；P1/P5 诊断日志未带 `markerID`（仍满足单源导入与零正文安全）。
+4. **W-4**：`docs/design/compaction-recovery/architecture.md` 对 P3 预检阈值仍写“超过已知预算”而非物理输入上限 `hardLimit`。
+5. **W-5**：`expectations.md` B3/B10 单元格内 `||` 未转义影响 Markdown 表格对齐，及几处细目简略。
+
+## ✅ Verified Expectations (48/48)
+
+- **§1–§2 Schema 与 SDK（6/6）**：V-01..V-06（`CompactionCheckpoint` 7 字段、`CompactionExhausted` 5 字段、`CompactionExhaustedReason` 5 枚举、`packages/sdk/js/src/v2/gen/types.gen.ts` 同步、零 DB 迁移）。
+- **§3 共享枚举与常量单源（4 组 / 11 项）**：V-07..V-10。
+- **§4 流程步骤锚点（10/10）**：V-11（`# Step P1:`–`# Step P9:` 含 `P7a`/`P7b`）。
+- **§5 行为契约 B1–B11（11/11）**：V-12..V-22。
+- **§6 时序与状态契约 S1–S7（7/7）**：V-23..V-29。
+- **§7 6 项必选 PBT 与既有保留（7/7）**：V-30..V-36。
+- **§8 性能契约（4/4）**：V-37..V-40。
+- **§9–§10 安全、禁区、跨实现一致性与风格（8/8）**：V-41..V-48（零 `else` / `any` / star import / aliased import / 嵌套 `yield*` / `globalThis` mock，全部禁区与冻结测试零 diff）。
+
+## ⚠️ 需主 agent 补充上下文（Round 2，已由主 agent Path A 核销）
+
+1. 实际命令执行证据（见 `expectations.md` Step 5 路径 A 独立复跑记录）。
+2. `./packages/sdk/js/script/build.ts` 仅生成 `./src/v2/gen`（`build.ts:47-53`）且 `packages/client` `bun run generate` 零漂移（已实核）。
+3. `compaction.ts` `Effect.onExit`（L999–L1016）中断仅写 `msg.finish = "error"`、不清除 `checkpoint` 且不写 `exhausted`（已实核）。

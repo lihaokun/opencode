@@ -83,3 +83,47 @@
 
 - **决策**：**补全 `expectations.md` 全部漏列项，并将 §8 性能阈值及无未授权回退显式回写权威修复方案**
 - **行动**：本轮同步修订 `docs/fixes/session-fix-compaction-progressive-recovery.md` 与 `docs/audits/comprec-2-progressive-summary/expectations.md`，消除两者之间的所有错位与伪 expectations。
+
+
+---
+
+# Round 2 独立盲审处置记录（2026-12-09）
+
+> 对应 [audit-report.md](audit-report.md) Round 2（**PASS：0 Critical / 5 Warnings / 48 Verified**，基线 `e63273e920`）。
+
+## ⚠️ R2-W-1 P5 非预检 below-target 兜底未限制 `candidateSize <= summaryBudget`
+
+- **subagent 报告**：`audit-report.md` Round 2 W-1
+- **决策**：**改契约对齐代码（保留现行实现，同步修订 §4.4.6 措辞与 `expectations.md` B5 一致）**
+- **理由**：当 `preflight === false`（即 `original.size ∈ (budget, hardLimit]`）且 P4 遭 provider 通用溢出拒绝且无 `exact` 缺口时，允许对最短 `cap` 合法候选做至多 1 次单次尝试可在真实窗口大于保守 `usable` 时单次成功，若仍拒绝则立即刷新 `lastRejectedSize` 并转入 P6；调用次数仍严格受 §8 上界约束。预检来源（`preflight === true`）仍严格要求 `prepared.size <= budget`。
+- **行动**：同步修订 `docs/fixes/session-fix-compaction-progressive-recovery.md` §4.4.6 P5。
+
+## ⚠️ R2-W-2 `compaction.test.ts` `prune` 用例 6 处 `yield*\n` 断行格式
+
+- **subagent 报告**：`audit-report.md` Round 2 W-2
+- **决策**：**接受偏离**
+- **理由**：合法 TS 语法、通过 `bun typecheck` 与全部 115 项测试，无行为与维护风险，避免审计收尾后再改代码引发新一轮无效变动。
+
+## ⚠️ R2-W-3 枚举位置元组解构与 P1/P5 日志缺 `markerID`
+
+- **subagent 报告**：`audit-report.md` Round 2 W-3
+- **决策**：**接受偏离（记录为可选后续微调项）**
+- **理由**：严格满足 §3 单源导出与零重复定义；V1 压缩在单会话串行执行，P1/P5 日志均满足零正文安全且具备完整判定字段。
+
+## ⚠️ R2-W-4 `docs/design/compaction-recovery/architecture.md` 对 P3 预检阈值措辞不精确
+
+- **subagent 报告**：`audit-report.md` Round 2 W-4
+- **决策**：**改文档对齐契约**
+- **行动**：修订 `docs/design/compaction-recovery/architecture.md` 区分 P3 物理输入上限 `hardLimit` 与恢复阶段 `usable` 预算。
+
+## ⚠️ R2-W-5 `expectations.md` 表格 `||` 转义与 SDK 路径说明
+
+- **subagent 报告**：`audit-report.md` Round 2 W-5
+- **决策**：**在 Step 5 回填 `expectations.md` 时一并修正**
+- **理由**：核查 [build.ts](../../../packages/sdk/js/script/build.ts#L47-L53) 确认官方脚本仅生成 `packages/sdk/js/src/v2/gen`（`src/gen` 为冻结历史 v1 快照）；修正 B3/B10 `||` 表格转义并完成 Step 5 全部列回填。
+
+## ✅ Round 2 盲审上下文补充核销（3/3）
+
+1. **Path A 实际命令独立复跑**：主 agent 已在 `e63273e920` 独立复跑全部 4 包 `bun typecheck`、`packages/llm` 全套（301 pass / 30 skip / 0 fail）、`packages/client` `bun run generate`（零 diff）、`compaction.test.ts`（115 pass / 1 skip / 0 fail）、`pbt-compaction-progressive.test.ts` + `summary-recovery-budget.test.ts` + `restoration.test.ts` + `pbt-render-materials.test.ts` + `session-prompt-overflow.test.ts`（49 pass / 0 fail，292,667 expect()，含 `serializeMs: 0.45ms < 500ms` / `splitMs: 3.19ms < 200ms`）以及先前失败的 6 项 `prompt.test.ts`（6/6 pass，文件零修改）。
+2. **SDK/Client 生成器核实**：[build.ts](../../../packages/sdk/js/script/build.ts#L47-L53) 确认仅输出 `./src/v2/gen`；`packages/client` `bun run generate` 实跑零 diff。
+3. **`Effect.onExit` 核实**：[compaction.ts](../../../packages/opencode/src/session/compaction.ts#L999-L1016) 确认中断仅写 `msg.finish = "error"`，保留 `marker.checkpoint` 且不写 `marker.exhausted`。

@@ -486,7 +486,7 @@ flowchart TD
     - 计算 `gap`（优先 `providerGap` 精确缺口；否则取 `calibratedInput(originalSize, baseline) - summaryBudget` 与 `providerInputFloor - summaryBudget` 之较大者）及 `gapSource`。
     - 当 `compactionPart && head.length > 1 && cfg.compaction?.tail_turns !== 0 && summaryBudget > 0 && cap > 0` 时，扫描 `turns(historyForSummary)` 构建 `candidates` 并记录每个候选的零内容诊断项（`start`, `retained`, `cap`, `estimatedReduction`, `verdict`）。
     - 先执行既有 `recoveryBoundaries(summaryBudget, gap, candidates)` 阶段循环（100% 兼容 `recover` / `sample` / `foreign-sample` / `no-sample`；若来自预检超限，仅对 `candidateSize <= summaryBudget` 的候选发起单次请求）。
-    - 若分档循环发出 0 次重试但存在至少一个 `cap` 内严格缩短候选（`0 < reduction < target`，且 `exactGap === undefined || reduction >= exactGap` 且 `candidateSize < bestTriedSize` 且 `summaryBudget <= 0 || candidateSize <= summaryBudget`），尝试其中最短候选一次。
+    - 若分档循环发出 0 次重试但存在至少一个 `cap` 内严格缩短候选（`0 < reduction < target`，且 `exactGap === undefined || reduction >= exactGap` 且 `candidateSize < bestTriedSize`；预检超窗来源同时要求 `candidateSize <= summaryBudget`），尝试其中最短候选一次。
     - 若任一候选成功 → `# Step P8:`；若遇非溢出错误 → 返回 `"stop"`；若全部未成功 → 记转段日志，进 `# Step P6:`。
   - **`# Step P6: progressive-chunk-fold`**：
     - 锁定 `head`（沿用当前最短合法 `head`，使 `msg.n` 恒定）；对 `head` 执行一次克隆 + `"experimental.chat.messages.transform"` + `serializeUnits`，若 `units.length === 0` 且无 `rollingSummary`，直接走单次空历史总结或结束。
@@ -661,9 +661,9 @@ T1/T2 从真实模型投影验证 replay 在窗口内，并比较同一含工具
 | --- | --- | --- |
 | `docs/fixes/session-fix-compaction-progressive-recovery.md` | 落盘本文档；实施完成后回填第六/七/八部分实际测试名、命令输出、PBT seed 与 commit hash | Round 2 已回填 §6.4、§7.1 与本清单；独立复验由主 agent 执行 |
 | `docs/design/compaction-recovery/subplans/comprec-2-progressive-summary.md` | 新建子计划细化索引（指向并摘要本文第四部分的数据结构、P1–P9 流程与论证） | Step 0 已落盘 |
-| `docs/audits/comprec-2-progressive-summary/expectations.md` | Step 0 先行落盘 10 节契约清单；Step 5 回填实现位置与双验证结果 | Step 0 已落盘 / 待 Step 5 回填 |
-| `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | Round 1 已落盘 / 待 Round 2 复验 |
-| `docs/audits/comprec-2-progressive-summary/decisions.md` | Step 5 主 agent 处置全部 ⚠️ 项记录 | Round 1 已落盘 / 待 Round 2 复验 |
+| `docs/audits/comprec-2-progressive-summary/expectations.md` | Step 0 先行落盘 10 节契约清单；Step 5 回填实现位置与双验证结果 | Step 5 已回填签收 |
+| `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | Round 1 + Round 2（0 Critical PASS）已落盘 |
+| `docs/audits/comprec-2-progressive-summary/decisions.md` | Step 5 主 agent 处置全部 ⚠️ 项记录 | Round 1 + Round 2 已落盘签收 |
 | `docs/design/compaction-recovery/architecture.md` | 追加“渐进分段恢复扩展概述（子计划 `comprec-2-progressive-summary`）”小节，补充 `CompactionPart.{checkpoint,exhausted}` 与 `P1–P9` 跨子计划衔接点 | 已同步（与本文验收记录同一提交） |
 | `docs/fixes/session-fix-summary-overflow-tail.md` | 顶部补充演进注释（遵循 §8.3 不删除历史文档，标注“后续渐进分段恢复与失败回合治理见 `session-fix-compaction-progressive-recovery.md`”） | 已同步（与本文验收记录同一提交） |
 
