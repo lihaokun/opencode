@@ -576,8 +576,8 @@ flowchart TD
 | T7 | **新增（#83 / #84 边缘）** | (a) 未知模型窗口 (`limit.context === 0`) 首发溢出后自动按 `UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS` 渐进分段并自适应收缩恢复；(b) 首次用户输入本身超必保窗口 (`room <= 0`) 落盘 `exhausted(mandatory-overflow)` 并在后续消息短路；(c) `prune()` 跨过失败摘要继续清理旧工具输出 | `packages/opencode/test/session/compaction.test.ts` | 已加并通过：T7 unknown model limit probes once then recovers through smaller chunks；an over-budget required tool result fails without summarizing away the current turn；T7 prune crosses failed and unfinished summaries to compact old completed tool output |
 | T8 | **新增（错误分类）** | `isContextOverflow` 正确识别 `at least 1048577 input tokens` 类溢出文案，同时**不误判** `"must contain at least 1 input token"` 等非溢出校验错误；`providerInputFloor` 正确解析正整数下界而 `providerGap` 不将其误作精确缺口 | `packages/llm/test/provider-error.test.ts` & `packages/opencode/test/session/summary-recovery-budget.test.ts` | 已加并通过：a gateway input floor needs overflow context and is never a rate-limit signal；PBT-6 |
 | T9 | **新增（Fork & 诊断安全）** | (a) `Session.fork` 在 checkpoint 之后 fork 正确重映射 `head_end_message_id`/`last_message_id` 并清除 `exhausted`，在 checkpoint 之前截断 fork 安全清空 `checkpoint`；(b) 捕获压缩诊断日志与 `exhausted.message`，断言包含预算/游标/verdict/原因且**零包含**测试植入的敏感用户正文或 `reasoning` 哨兵串 | `packages/opencode/test/session/compaction.test.ts` | 已加并通过：T5/T6b/T9、T5 dirty checkpoints 和 T6/T9；含 marker remap、截断 fork、耗尽清理及记录日志哨兵检查 |
-| T10 | **既有回归保护** | 既有 `recover`、`sample`、`foreign-sample`、`no-sample` 精确请求序列 `[15,13,12]`/`[15,13]`/`[15,14]`、`filterCompacted`、`restoration.test.ts`、`prompt.test.ts` 全套零退化 | 既有测试套件 | Round 2 已通过：原四组请求序列保持；原样 prompt 与 HTTP 回归全绿。实施提交 `f0173f2fb1`，实测见 §6.4 |
-| T11 | **新增（PR #123 Review：`tail_turns: 1` 失败回合留尾）** | 设置 `tail_turns: 1`，较早一轮进摘要，最近一轮 assistant 含 `status: "completed"` 工具调用（写入唯一结果标记）与长失败 `reasoning`，并以 `finish=length / OutputLengthError` 结束；断言该轮留在尾部（`msg.n` 包含且未进入摘要前缀），捕获**压缩后的第一条普通模型请求**，断言其中包含已完成工具调用与唯一结果标记、同时严格不含失败 `reasoning`；同步在 `message-v2.test.ts` 与 PBT-2 覆盖 `toModelMessagesEffect` 的 tool-only 投影与纯失败回合隐藏性 | `packages/opencode/test/session/compaction.test.ts` & `packages/opencode/test/session/message-v2.test.ts` & `packages/opencode/test/session/pbt-compaction-progressive.test.ts` | 已加，真实 HTTP 留尾回归修前失败、修后通过（`70a686effb`），见 §6.5 |
+| T10 | **既有回归保护** | 既有 `recover`、`sample`、`foreign-sample`、`no-sample` 精确请求序列 `[15,13,12]`/`[15,13]`/`[15,14]`、`filterCompacted`、`restoration.test.ts`、`prompt.test.ts` 全套零退化 | 既有测试套件 | Round 2 已通过（`f0173f2fb1`）；Round 3 按 B12 同步 `restoration.test.ts` 1 处过时 PBT 预言（`040c1cca1b`），8 文件全套 **409 pass、2 skip、0 fail**（`prompt.test.ts` 与 HTTP 回归零修改全绿），见 §6.4 / §6.5 |
+| T11 | **新增（PR #123 Review：`tail_turns: 1` 失败回合留尾）** | 设置 `tail_turns: 1`，较早一轮进摘要，最近一轮 assistant 含 `status: "completed"` 工具调用（写入唯一结果标记）与长失败 `reasoning`，并以 `finish=length / OutputLengthError` 结束；断言该轮留在尾部（`msg.n` 包含且未进入摘要前缀），捕获**压缩后的第一条普通模型请求**，断言其中包含已完成工具调用与唯一结果标记、同时严格不含失败 `reasoning`；同步在 `message-v2.test.ts` 与 PBT-2 覆盖 `toModelMessagesEffect` 的 tool-only 投影与纯失败回合隐藏性 | `packages/opencode/test/session/compaction.test.ts` & `packages/opencode/test/session/message-v2.test.ts` & `packages/opencode/test/session/pbt-compaction-progressive.test.ts` | 已加并通过：真实 HTTP 留尾回归修前失败、修后通过（`70a686effb`），主 agent 复跑与 Round 3 独立盲审均通过，见 §6.5 |
 
 ### 6.2 必选基于性质的测试（PBT，ccv-core §5.3 — 不可省略）
 
@@ -630,18 +630,21 @@ T1/T2 从真实模型投影验证 replay 在窗口内，并比较同一含工具
 
 ### 6.5 PR #123 失败回合留尾回放（Round 3）
 
-基线 `29d8acc65f`，实施提交 `70a686effb`。T11 通过真实 HTTP 入口在 `tail_turns: 1` 下执行压缩与下一条普通请求。旧实现已生成摘要并保留最近 user、失败 assistant 的两个原 ID，但下一请求缺少已完成的调用。修复后摘要前缀只含较早历史，`n = 2`；首条普通请求中同一 `call_t11_completed` 对应 assistant 工具调用和含 `T11_UNIQUE_RESULT` 的 tool 响应，且不含失败 reasoning。
+基线 `29d8acc65f`，核心实施提交 `70a686effb`，过期 PBT 预言同步提交 `040c1cca1b`。T11 通过真实 HTTP 入口在 `tail_turns: 1` 下执行压缩与下一条普通请求。旧实现已生成摘要并保留最近 user、失败 assistant 的两个原 ID，但下一请求缺少已完成的调用。修复后摘要前缀只含较早历史，`n = 2`；首条普通请求中同一 `call_t11_completed` 对应 assistant 工具调用和含 `T11_UNIQUE_RESULT` 的 tool 响应，且不含失败 reasoning。
 
-普通回放使用 `assistantVisible` 判断是否有可见证据，失败回合通过 `assistantFailed` 限定为仅回放工具。摘要复用相同失败谓词，仍保留有界局部正文。单测覆盖 OutputLengthError 和 APIError、completed/error 结果、同一回合中的 pending/running 中断占位以及缺少已执行工具时的空投影。T1/T2 的成本对照改用只有局部正文的失败组。PBT-2 使用 seed `121084`、200 次，按生成的错误类型和工具状态独立核对模型结果及 reasoning 哨兵。
+普通回放使用 `assistantVisible` 判断是否有可见证据，失败回合通过 `assistantFailed` 限定为仅回放工具。摘要复用相同失败谓词，仍保留有界局部正文。单测覆盖 OutputLengthError 和 APIError、completed/error 结果、同一回合中的 pending/running 中断占位以及缺少已执行工具时的空投影。T1/T2 的成本对照改用只有局部正文的失败组。PBT-2 使用 seed `121084`、200 次，按生成的错误类型和工具状态独立核对 `serializeUnits` 与 `MessageV2.toModelMessagesEffect` 结果及 reasoning 哨兵。
 
-在 `packages/opencode` 使用 Bun 1.4.4 执行：
+`restoration.test.ts` 中的 `retainedFileVersions` PBT（seed `600806`，300 次）原 `read_hidden_error_assistant` 分支按旧语义预期忽略带错 assistant 的已完成 `read`。在 B12 下该完整 `read` 结果真实回放给续行模型，由 `restoration.ts` 复用 `MessageV2.assistantVisible` 去重完全一致；经维护者批准后已于 `040c1cca1b` 同步该测试预言（`read_completed_on_failed_assistant`），原 seed 300 次全过。
+
+在 `packages/opencode` 主 agent 独立复跑（`040c1cca1b`，Bun 1.4.5）：
 
 | 实际命令 | 输出 |
 | --- | --- |
-| `bun typecheck` | 退出 0，30.049 s |
-| `bun test test/session/message-v2.test.ts test/session/summary-recovery-budget.test.ts test/session/compaction.test.ts test/session/restoration.test.ts test/session/pbt-render-materials.test.ts test/session/pbt-compaction-progressive.test.ts test/session/prompt.test.ts test/server/session-prompt-overflow.test.ts` | 408 pass、2 skip、1 fail，338.61s |
-
-尚待处置的回归是 `restoration.test.ts` 的 retainedFileVersions PBT（seed `600806`，最小反例为一次带错 assistant 的完整 read）。旧预期忽略该版本，新 B12 会把 read 的结果提供给模型，因此可以用于恢复去重。在临时副本中按新语义更新文件版本预期，并按最后一次可见 read 的顺序建表，300 次通过。此测试文件不在本轮实施白名单，原文件保持零差异。
+| `bun typecheck` | 退出 0（`tsgo --noEmit`） |
+| `bun test test/session/restoration.test.ts` | 24 pass、0 fail（370 expect()，3.14s，含 `retainedFileVersions` PBT seed `600806` 300 次） |
+| `bun test test/session/pbt-compaction-progressive.test.ts` | 10 pass、0 fail（289,099 expect()，2.23s；`serializeMs: 0.057ms`、`splitMs: 7.57ms`） |
+| `bun test test/session/message-v2.test.ts test/session/summary-recovery-budget.test.ts test/session/compaction.test.ts test/session/restoration.test.ts test/session/pbt-render-materials.test.ts test/session/pbt-compaction-progressive.test.ts test/session/prompt.test.ts test/server/session-prompt-overflow.test.ts` | **409 pass、2 skip、0 fail**（沙盒内 406 pass / 2 skip，另 3 项调用宿主 `ripgrep` 二进制的 `prompt.test.ts` 用例放行后 3/3 pass） |
+| 禁区零差异 + `git diff --check` + Round 3 独立盲审（`27644a72`） | 全通过；盲审结论 **PASS（0 Critical / 3 Warnings / 11 Verified）** |
 
 ---
 
@@ -662,7 +665,8 @@ T1/T2 从真实模型投影验证 replay 在窗口内，并比较同一含工具
 | `packages/opencode/test/session/summary-recovery-budget.test.ts` &/或 `pbt-compaction-progressive.test.ts` | 新增 PBT-1..PBT-6 + T8 | 落实 §6.2 全部 6 项必选 PBT（保留原有 `recoveryBoundaries` PBT） | Round 2 见 §6.4；Round 3 对齐失败判定与工具可见性，`70a686effb`，见 §6.5 |
 | `packages/opencode/src/session/message-v2.ts` | `assistantVisible` (`L137-144`), `toModelMessagesEffect` (`L259-388`) | PR #123 review 批准定点开放：新增 `assistantFailed` 单源谓词；`assistantVisible` 放行含已执行工具（`completed`/`error`）的带错 assistant；`toModelMessagesEffect` 对此类失败回合仅投影 `tool` parts（省略 `reasoning`/`text`/`step-start`）；`filterCompacted`/`isOriginal`/`latest` 零修改 | Round 3 已改并通过定向回归，`70a686effb`，见 §6.5 |
 | `packages/opencode/test/session/message-v2.test.ts` | 新增用例 | 验证带错 assistant 含已完成/出错工具时仅投影工具调用与结果、省略失败 reasoning 与残缺 text，无工具或仅 pending 工具时仍完全隐藏 | Round 3 已改并通过定向回归，`70a686effb`，见 §6.5 |
-| `packages/opencode/test/session/compaction.test.ts` | `L1059-1171` + 新增用例 | 升级 `cap-below-target`/`retention-disabled`/`reject-again` 契约断言，补齐 T1–T7、T9 及 T11（`tail_turns: 1` 失败回合留尾捕获压缩后首条普通模型请求）；调整 T1/T2 成本分离断言改用无工具失败回合组 | Round 3 已改并通过定向回归，`70a686effb`，见 §6.5 |
+| `packages/opencode/test/session/compaction.test.ts` | `L1059-1171` + 新增用例 | 升级 `cap-below-target`/`retention-disabled`/`reject-again` 契约断言，补齐 T1–T7、T9 及 T11（`tail_turns: 1` 失败回合留尾捕获压缩后首条普通模型请求）；调整 T1/T2 成本分离断言改用无工具失败回合组 | Round 3 已改并通过完整复验，`70a686effb`，见 §6.5 |
+| `packages/opencode/test/session/restoration.test.ts` | `retainedFileVersions` PBT (`L1128-1190`) | 经维护者批准同步 B12 过期预言：将 `read_hidden_error_assistant` 更新为 `read_completed_on_failed_assistant`，与 `restoration.ts` 复用 `MessageV2.assistantVisible` 去重语义保持一致 | Round 3 已改并通过原 seed `600806` 300 次复验，`040c1cca1b`，见 §6.5 |
 
 ### 7.2 明确禁区（零修改保护文件，Step 5 路径 A 机械检查）
 
@@ -682,11 +686,11 @@ T1/T2 从真实模型投影验证 replay 在窗口内，并比较同一含工具
 
 | 文档路径 | 要改什么 | 状态（修复后回填） |
 | --- | --- | --- |
-| `docs/fixes/session-fix-compaction-progressive-recovery.md` | 落盘本文档；实施完成后回填第六/七/八部分实际测试名、命令输出、PBT seed 与 commit hash | Round 2 已回填 §6.4、§7.1 与本清单；独立复验由主 agent 执行 |
+| `docs/fixes/session-fix-compaction-progressive-recovery.md` | 落盘本文档；实施完成后回填第六/七/八部分实际测试名、命令输出、PBT seed 与 commit hash | Round 2 & Round 3 已完整回填 §6.4/§6.5、§7.1 与本清单并经独立复验签收 |
 | `docs/design/compaction-recovery/subplans/comprec-2-progressive-summary.md` | 新建子计划细化索引（指向并摘要本文第四部分的数据结构、P1–P9 流程与论证） | Step 0 已落盘 |
-| `docs/audits/comprec-2-progressive-summary/expectations.md` | Step 0 先行落盘 10 节契约清单；Step 5 回填实现位置与双验证结果 | Step 5 已回填签收 |
-| `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | Round 1 + Round 2（0 Critical PASS）已落盘 |
-| `docs/audits/comprec-2-progressive-summary/decisions.md` | Step 5 主 agent 处置全部 ⚠️ 项记录 | Round 1 + Round 2 已落盘签收 |
+| `docs/audits/comprec-2-progressive-summary/expectations.md` | Step 0 先行落盘 10 节契约清单；Step 5 回填实现位置与双验证结果 | Round 2 & Round 3 已全部回填签收 |
+| `docs/audits/comprec-2-progressive-summary/audit-report.md` | Step 5 路径 B 独立盲审 subagent 产出（执行 agent 不写此文件） | Round 1 + Round 2（0 Critical PASS）+ Round 3（0 Critical PASS）已落盘 |
+| `docs/audits/comprec-2-progressive-summary/decisions.md` | Step 5 主 agent 处置全部 ⚠️ 项记录 | Round 1 + Round 2 + Round 3 全部处置已落盘签收 |
 | `docs/design/compaction-recovery/architecture.md` | 追加“渐进分段恢复扩展概述（子计划 `comprec-2-progressive-summary`）”小节，补充 `CompactionPart.{checkpoint,exhausted}` 与 `P1–P9` 跨子计划衔接点 | 已同步（与本文验收记录同一提交） |
 | `docs/fixes/session-fix-summary-overflow-tail.md` | 顶部补充演进注释（遵循 §8.3 不删除历史文档，标注“后续渐进分段恢复与失败回合治理见 `session-fix-compaction-progressive-recovery.md`”） | 已同步（与本文验收记录同一提交） |
 

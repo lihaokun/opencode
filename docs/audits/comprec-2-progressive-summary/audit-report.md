@@ -233,3 +233,41 @@
 1. 实际命令执行证据（见 `expectations.md` Step 5 路径 A 独立复跑记录）。
 2. `./packages/sdk/js/script/build.ts` 仅生成 `./src/v2/gen`（`build.ts:47-53`）且 `packages/client` `bun run generate` 零漂移（已实核）。
 3. `compaction.ts` `Effect.onExit`（L999–L1016）中断仅写 `msg.finish = "error"`、不清除 `checkpoint` 且不写 `exhausted`（已实核）。
+
+
+---
+
+# Independent Contract Audit Report — `comprec-2-progressive-summary` (Round 3 Re-Audit, PR #123 Follow-Up)
+
+> **轮次**：Round 3（2026-12-09，全新独立盲审）
+> **审核者**：Independent Subagent (`research`, `27644a72-1677-4858-bfb3-1d5463093aa4`, 仅读冻结契约 + Round 3 diff，未读前轮审计报告/决策/提交信息/完整源码)
+> **冻结契约基线**：`29d8acc65f`（`docs/fixes/session-fix-compaction-progressive-recovery.md` §4.4.1 / §6.2 / §7.1–§7.2、`docs/audits/comprec-2-progressive-summary/expectations.md`、`AGENTS.md`）
+> **被审实现范围**：`29d8acc65f..040c1cca1b`（PR #123 失败回合留尾工具回放 + `restoration.test.ts` PBT 预言同步）
+
+## 总体结论
+
+**PASS（❌ 0 Critical / ⚠️ 3 Warnings / ✅ 11 Verified）**
+
+## ❌ Critical Issues
+
+无（0 项）。
+
+## ⚠️ Warnings (Round 3)
+
+1. **R3-W-1（文档白名单与 §6.5 回填漂移）**：提交 `040c1cca1b` 同步了 `packages/opencode/test/session/restoration.test.ts:1128-1190`（不触犯 SEC-1 生产禁区且在 B12 下完全自洽），但提交当时 `docs/fixes/session-fix-compaction-progressive-recovery.md` 的 §6.1 T10、§6.5 与 §7.1 白名单尚未同步更新。
+2. **R3-W-2（`msg.info.summary` 防御性不对称提示，可选加固）**：`assistantFailed` 检查 `!msg.info.summary`，`assistantVisible` 的已执行工具放行分支未重复检查 `!msg.info.summary`；生产路径不可达（`filterCompacted` 的 `visibleSummary` 过滤带错摘要，且摘要请求传入 `tools: {}`），实现与 §4.4.1 逐字一致。
+3. **R3-W-3（PBT-2 可选增强提示）**：PBT-2 已完整验证 `serializeUnits` 与 `MessageV2.toModelMessagesEffect` 的失败 `reasoning` 零泄漏与 `completed`/`error` 工具结果回放，未在 PBT 内部重复断言草稿 `text` 省略与 `assistantVisible` 等价式（该语义已由 `message-v2.test.ts:1076-1108` 确定性覆盖）。
+
+## ✅ Verified Checklist (11/11)
+
+- **B1**（`compaction.ts:82` `isHiddenFailedAssistant = MessageV2.assistantFailed` 保持隐藏失败摘要投影完整）
+- **B12**（`message-v2.ts:137-158, 277-390` `abortedVisible` / `assistantFailed` / `assistantVisible` / `toModelMessagesEffect` `toolOnly` 投影与无工具失败隐藏）
+- **C3**（全仓仅 3 处生产引用：`compaction.ts:82`、`message-v2.ts:277-278`、`restoration.ts:107`，双口径一致）
+- **SEC-1**（全部保护文件零 diff；`message-v2.ts` 仅改动指定函数，`filterCompacted`/`isOriginal`/`latest` 零修改）
+- **SEC-2..SEC-5**（原 DB 行零变更、零正文日志泄漏、无未授权回退、依赖方向合规）
+- **T11**（`compaction.test.ts:4457-4554` 真实 `TestLLMServer` + `httpApiLayer` 在 `tail_turns: 1` 下验证留尾 `n: 2`、摘要前缀隔离、首条普通请求含匹配 `call_t11_completed` + `T11_UNIQUE_RESULT` 且无 `T11_PRIVATE_REASONING`）
+- **T1/T2 调整**（`compaction.test.ts:3873-3962` 按 B12 改用无工具局部文本失败组做低 replay/高 summary 缩减对照，未削弱覆盖）
+- **`message-v2.test.ts`**（`L1047-1110` 覆盖 `OutputLengthError`/`APIError`、`completed`/`error`、sibling `pending`/`running` 中断占位与无工具/仅 pending 隐藏）
+- **PBT-2**（`pbt-compaction-progressive.test.ts:104-189` 独立预言覆盖 `serializeUnits` 与 `MessageV2.toModelMessagesEffect`）
+- **`restoration.test.ts` 预言同步**（`040c1cca1b` `L1128-1190` 与 `restoration.ts:104-137` 去重语义完全自洽，无掩盖缺陷）
+- **`AGENTS.md` 风格**（新增生产与测试代码零 `else` / `any` / star import / aliased import / `let` / `globalThis` mock，Effect Service 规范绑定）

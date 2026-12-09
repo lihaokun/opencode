@@ -141,3 +141,27 @@
   - 当 `tail_turns: 1`（或默认尾部保留）将最近一轮含已完成 `tool` 调用的 `finish=length / OutputLengthError` assistant 留在尾部时，该工具结果既不在摘要中，又被原 `assistantVisible` 整条跳过，续行模型完全看不到已完成操作。
   - 在 `message-v2.ts` 中放行含已执行工具（`status: "completed" | "error"`）的带错 assistant，并在 `toModelMessagesEffect` 中对该类 `assistantFailed` 回合采用 tool-only 投影（仅输出 `tool` parts，严格省略 `reasoning`、`text`、`step-start`），同时 `compaction.ts` 的 `isHiddenFailedAssistant` 复用 `MessageV2.assistantFailed`，即可一次性消除压缩留尾与普通续行两处黑洞，且保持无工具失败回合（如 #121 的 95 轮纯 reasoning 失败回合、`message-v2.test.ts:1027`、`compaction.test.ts:3142`）100% 零回归。
 - **行动**：先更新 `session-fix-compaction-progressive-recovery.md` 与 `expectations.md`（B1/B12/C3/SEC-1），交 Codex 实施 Round 3 增补与 T11 端到端回归，再由独立盲审复验后推送至 PR #123。
+
+
+## ✅ 批准同步 `packages/opencode/test/session/restoration.test.ts` 过期 PBT 预言（`040c1cca1b`）
+
+- **来源**：Round 3 全套测试暴露 1 项旧预期失败（`restoration.test.ts:1128` `retainedFileVersions` PBT，seed `600806`）；经维护者明确确认后纳入提交 `040c1cca1b`。
+- **理由**：`restoration.ts:104-137` 通过 `MessageV2.assistantVisible` 判定模型在保留尾部中已经看到的完整 `read` 文件版本以避免重复恢复。在 B12 下，带 `status: "completed"` `read` 的失败 assistant 会由 `toModelMessagesEffect` 真实回放给续行模型，因此 `retainedFileVersions` 将其计入已保留版本是完全自洽的正确行为；旧分支 `read_hidden_error_assistant` 仅编码了改动前的旧语义。
+
+## ⚠️ R3-W-1 `restoration.test.ts` 白名单与 §6.5 回填同步
+
+- **subagent 报告**：`audit-report.md` Round 3 R3-W-1
+- **决策**：**立即同步文档**
+- **行动**：已将 `packages/opencode/test/session/restoration.test.ts` 补入 `docs/fixes/session-fix-compaction-progressive-recovery.md` §7.1 白名单，同步 §6.1 T10、§6.5 实测记录（409 pass / 2 skip / 0 fail）与 §8 文档清单。
+
+## ⚠️ R3-W-2 `assistantVisible` 对 `msg.info.summary` 的防御性不对称提示
+
+- **subagent 报告**：`audit-report.md` Round 3 R3-W-2
+- **决策**：**接受现状（不改动已审核代码）**
+- **理由**：生产路径不可达（`filterCompacted` 的 `visibleSummary` 已过滤带错摘要，且摘要调用显式传入 `tools: {}` 不产生工具 part），现有实现与 §4.4.1 契约逐字一致，无需为不可达合成边界引入未审计代码漂移。
+
+## ⚠️ R3-W-3 PBT-2 草稿文本与 `assistantVisible` 额外断言建议
+
+- **subagent 报告**：`audit-report.md` Round 3 R3-W-3
+- **决策**：**接受现状**
+- **理由**：失败回合草稿 `text`/`step-start` 省略与 `assistantVisible` 真值表已在 `packages/opencode/test/session/message-v2.test.ts:1076-1110` 确定性全覆盖，PBT-2 已同时检验 `serializeUnits` 与 `MessageV2.toModelMessagesEffect` 的核心不变量（seed `121084`、200 次全过）。
