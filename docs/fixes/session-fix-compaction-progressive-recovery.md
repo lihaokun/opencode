@@ -317,13 +317,18 @@ flowchart TD
 > 复用点：复用 `@opencode-ai/core/session/compaction` 的 `buildPrompt`（已含 `<prior-summary>` 与 `SUMMARY_UPDATE_INSTRUCTIONS`）、`@opencode-ai/core/session/tool-result-projection` 的 `summarizeToolText`/`summarizeToolError`/`appendMissingOutputPaths`/`formatExitCodeLine`、`MessageV2.assistantVisible`/`isOriginal`/`fromError`、`SessionCompaction` 既有 `select`/`preparePayload`/`SessionProcessor`。
 > 错误处理策略：溢出错误（`SessionV1.ContextOverflowError.isInstance`）转化为控制流状态（`"compact"` / `"overflow"`）驱动降级与收缩；非溢出错误保留既有 checkpoint、不写 `exhausted`、经 `Session.Event.Error` 报告后返回 `"stop"`；中断（`Cause.hasInterruptsOnly`）保留 checkpoint、结算当前 `msg` 为 aborted，不写 `exhausted`。
 
-#### 4.4.1 `isHiddenFailedAssistant` & `serializeMessages`（`packages/opencode/src/session/compaction.ts` 或 `summary-budget.ts`）
+#### 4.4.1 `assistantFailed` / `assistantVisible` / `toModelMessagesEffect` & `serializeUnits`（`packages/opencode/src/session/message-v2.ts` & `packages/opencode/src/session/compaction.ts`）
+
+> **PR #123 Review 补充（2026-12-09，经维护者确认开放 `message-v2.ts` 定点改动）**：当 `tail_turns >= 1`（或默认尾部保留）把最近一轮“含已完成工具调用、随后 `finish=length / OutputLengthError` 结束”的 assistant 留在尾部时，该工具结果既不进摘要前缀，又会被原 `assistantVisible` 整条跳过，导致续行模型看不到已完成工具结果而可能重复执行。须在 `message-v2.ts` 根治（不触碰 `filterCompacted`/`isOriginal`/`latest`）。
 
 - **签名**：
-  - `isHiddenFailedAssistant(message: SessionV1.WithParts): boolean`（`trivial`：单表达式纯谓词 `role === "assistant" && !summary && Boolean(error) && !MessageV2.assistantVisible(message)`）
+  - `MessageV2.assistantFailed(msg: WithParts): boolean`（`packages/opencode/src/session/message-v2.ts`）：`msg.info.role === "assistant" && !msg.info.summary && Boolean(msg.info.error) && !abortedVisible(msg)`，其中 `abortedVisible(msg)` 为既有 `AbortedError && parts.some(p => p.type !== "step-start" && p.type !== "reasoning")` 判定。
+  - `MessageV2.assistantVisible(msg: WithParts): boolean`（`packages/opencode/src/session/message-v2.ts`）：正常 assistant (`!error`)、或 `abortedVisible(msg)`、或含已执行工具证据的带错 assistant（`parts.some(p => p.type === "tool" && (p.state.status === "completed" || p.state.status === "error"))`）返回 `true`；其余（如纯 `reasoning`/残缺 `text` 的 `OutputLengthError` / `APIError`）保持返回 `false`。
+  - `MessageV2.toModelMessagesEffect`（`packages/opencode/src/session/message-v2.ts`）：对满足 `assistantVisible(msg) && assistantFailed(msg)` 的带错 assistant（即含已执行工具的非 `AbortedError` 失败回合），进入 `toolOnly` 投影模式——**仅输出 `part.type === "tool"` parts**（含已完成结果/错误及同条未完结工具的 interrupted 兜底，防悬空 `tool_use`），**严格省略 `reasoning`、`text` 与 `step-start`**；正常 assistant 与 `abortedVisible` 行为 100% 不变。
+  - `isHiddenFailedAssistant(message: SessionV1.WithParts): boolean`（`packages/opencode/src/session/compaction.ts`）：直接复用 `MessageV2.assistantFailed(message)`（单源判定；在摘要序列化中，无论带错失败回合是否含工具，仍一律省略其 `reasoning`、保留全部 `tool`、封顶局部 `text`）。
   - `serializeMessage(message: SessionV1.WithParts): { text: string; collapsedErrorName?: string }`
   - `serializeUnits(messages: readonly SessionV1.WithParts[]): SerializedUnit[]`（其中 `SerializedUnit = { messageID: MessageID; index: number; text: string }`）
-- **调用关系**：callers: `prepare` / `planProgressiveChunk` / 尾部搬移减量估算；callees: `MessageV2.assistantVisible`, `truncateUtf16Safe`, `summarizeToolText`, `summarizeToolError`, `appendMissingOutputPaths`, `formatExitCodeLine`。
+- **调用关系**：callers: `prepare` / `planProgressiveChunk` / 尾部搬移减量估算 / `prompt.ts` 普通 replay / `restoration.ts` `retainedFileVersions`；callees: `MessageV2.assistantFailed`, `MessageV2.assistantVisible`, `truncateUtf16Safe`, `summarizeToolText`, `summarizeToolError`, `appendMissingOutputPaths`, `formatExitCodeLine`。
 - **实现思路（满足 §4.3.1 6 条）**：
   1. 对 `user` 消息：与现行 `compaction.ts:55-65` 完全一致。
   2. 对 `assistant` 消息先判 `isHiddenFailedAssistant(message)`：
@@ -572,6 +577,7 @@ flowchart TD
 | T8 | **新增（错误分类）** | `isContextOverflow` 正确识别 `at least 1048577 input tokens` 类溢出文案，同时**不误判** `"must contain at least 1 input token"` 等非溢出校验错误；`providerInputFloor` 正确解析正整数下界而 `providerGap` 不将其误作精确缺口 | `packages/llm/test/provider-error.test.ts` & `packages/opencode/test/session/summary-recovery-budget.test.ts` | 已加并通过：a gateway input floor needs overflow context and is never a rate-limit signal；PBT-6 |
 | T9 | **新增（Fork & 诊断安全）** | (a) `Session.fork` 在 checkpoint 之后 fork 正确重映射 `head_end_message_id`/`last_message_id` 并清除 `exhausted`，在 checkpoint 之前截断 fork 安全清空 `checkpoint`；(b) 捕获压缩诊断日志与 `exhausted.message`，断言包含预算/游标/verdict/原因且**零包含**测试植入的敏感用户正文或 `reasoning` 哨兵串 | `packages/opencode/test/session/compaction.test.ts` | 已加并通过：T5/T6b/T9、T5 dirty checkpoints 和 T6/T9；含 marker remap、截断 fork、耗尽清理及记录日志哨兵检查 |
 | T10 | **既有回归保护** | 既有 `recover`、`sample`、`foreign-sample`、`no-sample` 精确请求序列 `[15,13,12]`/`[15,13]`/`[15,14]`、`filterCompacted`、`restoration.test.ts`、`prompt.test.ts` 全套零退化 | 既有测试套件 | Round 2 已通过：原四组请求序列保持；原样 prompt 与 HTTP 回归全绿。实施提交 `f0173f2fb1`，实测见 §6.4 |
+| T11 | **新增（PR #123 Review：`tail_turns: 1` 失败回合留尾）** | 设置 `tail_turns: 1`，较早一轮进摘要，最近一轮 assistant 含 `status: "completed"` 工具调用（写入唯一结果标记）与长失败 `reasoning`，并以 `finish=length / OutputLengthError` 结束；断言该轮留在尾部（`msg.n` 包含且未进入摘要前缀），捕获**压缩后的第一条普通模型请求**，断言其中包含已完成工具调用与唯一结果标记、同时严格不含失败 `reasoning`；同步在 `message-v2.test.ts` 与 PBT-2 覆盖 `toModelMessagesEffect` 的 tool-only 投影与纯失败回合隐藏性 | `packages/opencode/test/session/compaction.test.ts` & `packages/opencode/test/session/message-v2.test.ts` & `packages/opencode/test/session/pbt-compaction-progressive.test.ts` | 待加（Round 3） |
 
 ### 6.2 必选基于性质的测试（PBT，ccv-core §5.3 — 不可省略）
 
@@ -639,13 +645,15 @@ T1/T2 从真实模型投影验证 replay 在窗口内，并比较同一含工具
 | `packages/opencode/src/session/session.ts` | `fork` (`L847-852`) | 重映射 `CompactionPart.checkpoint.{head_end_message_id,last_message_id}`（截断缺失时清空），清空 `exhausted` | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
 | `packages/llm/test/provider-error.test.ts`（或现有错误测试） | 新增用例 | 覆盖 T8 溢出识别与非溢出防误判 | 已实施（41aac20100、0bedc994ee；见 §6 测试记录） |
 | `packages/opencode/test/session/summary-recovery-budget.test.ts` &/或 `pbt-compaction-progressive.test.ts` | 新增 PBT-1..PBT-6 + T8 | 落实 §6.2 全部 6 项必选 PBT（保留原有 `recoveryBoundaries` PBT） | Round 2 已改并通过；测试与实测记录见 §6.4、`f0173f2fb1` |
-| `packages/opencode/test/session/compaction.test.ts` | `L1059-1171` + 新增用例 | 升级 `cap-below-target`/`retention-disabled`/`reject-again` 契约断言，补齐 T1–T7、T9 端到端回归测试 | Round 2 已改并通过；测试与实测记录见 §6.4、`f0173f2fb1` |
+| `packages/opencode/src/session/message-v2.ts` | `assistantVisible` (`L137-144`), `toModelMessagesEffect` (`L259-388`) | PR #123 review 批准定点开放：新增 `assistantFailed` 单源谓词；`assistantVisible` 放行含已执行工具（`completed`/`error`）的带错 assistant；`toModelMessagesEffect` 对此类失败回合仅投影 `tool` parts（省略 `reasoning`/`text`/`step-start`）；`filterCompacted`/`isOriginal`/`latest` 零修改 | 待改（Round 3） |
+| `packages/opencode/test/session/message-v2.test.ts` | 新增用例 | 验证带错 assistant 含已完成/出错工具时仅投影工具调用与结果、省略失败 reasoning 与残缺 text，无工具或仅 pending 工具时仍完全隐藏 | 待改（Round 3） |
+| `packages/opencode/test/session/compaction.test.ts` | `L1059-1171` + 新增用例 | 升级 `cap-below-target`/`retention-disabled`/`reject-again` 契约断言，补齐 T1–T7、T9 及 T11（`tail_turns: 1` 失败回合留尾捕获压缩后首条普通模型请求）；调整 T1/T2 成本分离断言改用无工具失败回合组 | Round 2 已通过，待补 T11（Round 3） |
 
 ### 7.2 明确禁区（零修改保护文件，Step 5 路径 A 机械检查）
 
 以下模块**严禁在本子计划中修改**（任何触碰视为契约违例，除非先走 §1.1 向主 agent 报告并获书面批准）：
 - `packages/core/src/session/compaction.ts`（V2 压缩，与本项目无关，不在范围内）
-- `packages/opencode/src/session/message-v2.ts`（`filterCompacted` / `assistantVisible` / `isOriginal` / `latest` 既有投影语义保持不动）
+- `packages/opencode/src/session/message-v2.ts` 中的 `filterCompacted` / `isOriginal` / `latest`（PR #123 review 仅定点放行 `assistantFailed` / `assistantVisible` / `toModelMessagesEffect`）
 - `packages/opencode/src/session/restoration.ts`（`comprec-1-restoration` 已验收，不得回退或修改其去重/预算契约）
 - `packages/opencode/src/session/processor.ts`（既有 `summaryOverflow` 回滚与 `OutputLengthError` 语义保持不动）
 - `packages/opencode/src/session/prompt.ts`（既有 compaction task arm 与单次 `SessionRestoration.apply` 调用点保持不动）

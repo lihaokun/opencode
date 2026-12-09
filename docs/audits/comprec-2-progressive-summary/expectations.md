@@ -91,7 +91,7 @@
 
 | # | 行为契约 | 来源 | 验证依据（测试用例 / 审查项） | 一致 |
 | --- | --- | --- | --- | --- |
-| B1 | 隐藏失败 assistant（`role === "assistant" && !summary && error && !MessageV2.assistantVisible(m)`）在摘要序列化中**省略全部 `reasoning`**、**保留全部 `tool` 调用与结果/错误**、局部 `text` 封顶 `FAILED_ASSISTANT_TEXT_MAX_CHARS`（UTF-16 安全且不输出空前缀行）；连续纯空/纯 reasoning 隐藏失败折叠为 1 行 | 修复方案 §4.4.1，#121-1/2 | T1/T2、代理对截断边界单测、PBT-2 | ✅ |
+| B1 | 失败 assistant（`MessageV2.assistantFailed(m)`，即非摘要、带 `error` 且非 `AbortedError`-visible）在摘要序列化中**省略全部 `reasoning`**、**保留全部 `tool` 调用与结果/错误**、局部 `text` 封顶 `FAILED_ASSISTANT_TEXT_MAX_CHARS`（UTF-16 安全且不输出空前缀行）；连续纯空/纯 reasoning 隐藏失败折叠为 1 行 | 修复方案 §4.4.1，#121-1/2 | T1/T2、代理对截断边界单测、PBT-2 | `<待 Round 3 验收填>` |
 | B2 | 正常（无错）assistant 及可见 `AbortedError` assistant 的序列化行为保持不变 | 修复方案 §4.4.1 | T2、既有 `compaction.test.ts` | ✅ |
 | B3 | 首次发送前先计算准备后 payload 估值 `originalSize`；以摘要模型物理输入上限 `hardLimit = model.limit.input \|\| model.limit.context` 做硬跳过预检：当 `hardLimit > 0 && originalSize > hardLimit` 时跳过必败首发请求直接进入恢复；当 `originalSize <= hardLimit` 或 `hardLimit <= 0` 时保留单次快路径（临界正常压缩一次完成，真溢出仍由 P4→P5→P6 兜底；Round-1 决策 C-1 修订） | 修复方案 §4.4.6 (P3/P4)，decisions.md C-1，#121-3 | T1、T3、T10（含 `prompt.test.ts` 6 项与 `session-prompt-overflow.test.ts` 2 项零修改全绿） | ✅ |
 | B4 | 溢出识别：`packages/llm/src/provider-error.ts` 能识别含溢出上下文的 `at least [\d,]+ input tokens`，同时**绝不误判** `"must provide at least 1 input token"` 类非溢出错误；`providerGap` 不把 `at least N` 当精确缺口，仅通过 `providerInputFloor` 作为保守缺口下界 | 修复方案 §4.4.2，#121 仍待定位 | T8（`provider-error.test.ts`）、PBT-6 | ✅ |
@@ -102,6 +102,7 @@
 | B9 | 瞬时非溢出 provider 错误（如 503/超时/网络中断）、`runIntermediateChunk` 空摘要文本错误与用户中断（`Cause.Interrupt` 穿透不吞）均**不写 `exhausted`**、保留已有 `checkpoint`，待 provider 恢复或用户重试时直接从断点续传 | 修复方案 §4.1.1 / §4.4.5 / §4.4.6，#84-5 | T5、T6(b) | ✅ |
 | B10 | `SessionCompaction.prune` 扫描遇失败摘要（`!finish \|\| error`）不提前中断，仅在成功结算摘要处停止 | 修复方案 §4.4.7，#83 | T7(c) | ✅ |
 | B11 | **契约文档同步**：按修复方案第八部分同步更新 `docs/design/compaction-recovery/architecture.md`、`docs/fixes/session-fix-summary-overflow-tail.md` 并回填 `docs/fixes/session-fix-compaction-progressive-recovery.md` 第六/七/八部分 | 修复方案第八部分，ccv-core §7.1 | diff 核验 | ✅ |
+| B12 | **失败回合留尾的工具结果 Replay 保留（PR #123 Review）**：`MessageV2.assistantVisible` 放行含已执行工具（`status === "completed" \|\| "error"`）的带错 assistant，`toModelMessagesEffect` 对此类 `assistantFailed` 回合仅投影 `tool` parts（含同条未完结工具的 interrupted 兜底）、严格省略 `reasoning`/`text`/`step-start`；无已执行工具的带错回合仍完全隐藏；`tail_turns: 1` 下失败回合留在尾部时，压缩后首条普通模型请求能看到已完成工具调用与唯一结果标记且不含失败 `reasoning` | 修复方案 §4.4.1、PR #123 comment | T11（`tail_turns: 1` 端到端）、`message-v2.test.ts`、PBT-2 | `<待 Round 3 验收填>` |
 
 ---
 
@@ -148,7 +149,7 @@
 
 | # | 契约 | 来源 | 验证方式（机械化 / 人审） | 一致 |
 | --- | --- | --- | --- | --- |
-| SEC-1 | **零修改保护文件与冻结测试禁区**：`packages/core/src/session/compaction.ts`、`packages/opencode/src/session/message-v2.ts`、`packages/opencode/src/session/restoration.ts`、`packages/opencode/src/session/processor.ts`、`packages/opencode/src/session/prompt.ts`、`packages/opencode/test/session/prompt.test.ts`、`packages/opencode/test/server/session-prompt-overflow.test.ts`、`packages/core/migration/**` diff 严格为空 | 修复方案 §7.2，decisions.md C-1 | **机械化**：`git diff --quiet origin/dev..e63273e920 -- <上述路径>` exit 0 | ✅ |
+| SEC-1 | **零修改保护文件与冻结测试禁区**：`packages/core/src/session/compaction.ts`、`packages/opencode/src/session/restoration.ts`、`packages/opencode/src/session/processor.ts`、`packages/opencode/src/session/prompt.ts`、`packages/opencode/test/session/prompt.test.ts`、`packages/opencode/test/server/session-prompt-overflow.test.ts`、`packages/core/migration/**` diff 严格为空；`packages/opencode/src/session/message-v2.ts` 仅允许定点修改 `assistantFailed`/`assistantVisible`/`toModelMessagesEffect`（`filterCompacted`/`isOriginal`/`latest` 零修改） | 修复方案 §7.2，decisions.md C-1 & PR #123 Addendum | **机械化 + diff 人审**：`git diff --quiet origin/dev -- <上述保护路径>` | `<待 Round 3 验收填>` |
 | SEC-2 | **原 DB 历史零破坏**：压缩成功、失败、中断或耗尽后，原始 `user`/`assistant` 消息与所有 `reasoning`/`file`/`tool` part 在 SQLite 中逐字节保持不变 | 修复方案 §4.3 (I1)，#121-2，#84-3 | **人审 + 自动化**：T1/T2/T5/T6 与 PBT-2 前后全等断言 | ✅ |
 | SEC-3 | **诊断与错误零正文泄漏**：新增 `Effect.log*` 字段与 `CompactionExhausted.message` 仅记录 ID、枚举、数值与计数，严禁包含任何用户文本、工具输出或 assistant `reasoning` 原文 | 修复方案 §4.3 (I6)，#121 仍待定位 | **自动化 + 人审**：T6/T9 哨兵串 `DO_NOT_LOG_THIS` 零泄漏断言 | ✅ |
 | SEC-4 | **无未授权模型回退**：不静默切换到未配置的外部模型/provider；仅使用当前用户/agent 显式指定的模型与配置（用户主动切换模型后通过指纹变化恢复） | 修复方案 §4.4.7 / #84-4 | **人审 + T6**：校验请求模型始终来自显式配置 | ✅ |
@@ -162,7 +163,7 @@
 | --- | --- | --- | --- | --- |
 | C1 | `packages/schema/src/v1/session.ts` 的 `CompactionExhausted.reason` Literal 集合与 `packages/opencode/src/session/summary-budget.ts` 的 `COMPACTION_EXHAUSTED_REASONS` 逐元素完全一致 | 修复方案 §4.1.1 / §4.1.2 | 架构同源（直接引用 `CompactionExhaustedReason.literals`）+ 单测验证 | ✅ |
 | C2 | `packages/schema` ↔ `packages/client` 与 `packages/sdk/js`（`src/v2/gen/types.gen.ts`）生成物一致性 | `AGENTS.md` | `cd packages/client && bun run generate && bun typecheck`（零漂移）+ `./packages/sdk/js/script/build.ts`（`src/v2/gen/types.gen.ts` 已同步） | ✅ |
-| C3 | `isHiddenFailedAssistant` 与 `MessageV2.assistantVisible` 严格互补 | 修复方案 §4.4.1，#121 | PBT-2 覆盖全部 5 类消息验证互补 | ✅ |
+| C3 | `isHiddenFailedAssistant` 与 `MessageV2.assistantFailed` 单源一致；普通 replay 与摘要路径对同一带错失败回合达成双口径对齐：均**省略失败 `reasoning`**、均**保留已执行 `tool` 调用与结果**（无论该回合落在摘要前缀还是保留尾部） | 修复方案 §4.4.1，#121，PR #123 comment | PBT-2 + T11 + `message-v2.test.ts` | `<待 Round 3 验收填>` |
 | C4 | `runIntermediateChunk` 与 `SessionProcessor` 复用同一 `MessageV2.fromError` + `SessionV1.ContextOverflowError.isInstance` 溢出判定链路 | 修复方案 §4.4.5 | T6 / T8 + diff 人审 | ✅ |
 | C5 | V2 `packages/core/src/session/compaction.ts` 非范围边界：本项目仅维护 V1，V2 保持零修改 | 修复方案 §4.0 / §7.2 | `git diff --quiet origin/dev..e63273e920 -- packages/core/src/session/compaction.ts` exit 0 | ✅ |
 

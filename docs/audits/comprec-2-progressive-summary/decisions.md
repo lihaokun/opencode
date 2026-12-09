@@ -127,3 +127,17 @@
 1. **Path A 实际命令独立复跑**：主 agent 已在 `e63273e920` 独立复跑全部 4 包 `bun typecheck`、`packages/llm` 全套（301 pass / 30 skip / 0 fail）、`packages/client` `bun run generate`（零 diff）、`compaction.test.ts`（115 pass / 1 skip / 0 fail）、`pbt-compaction-progressive.test.ts` + `summary-recovery-budget.test.ts` + `restoration.test.ts` + `pbt-render-materials.test.ts` + `session-prompt-overflow.test.ts`（49 pass / 0 fail，292,667 expect()，含 `serializeMs: 0.45ms < 500ms` / `splitMs: 3.19ms < 200ms`）以及先前失败的 6 项 `prompt.test.ts`（6/6 pass，文件零修改）。
 2. **SDK/Client 生成器核实**：[build.ts](../../../packages/sdk/js/script/build.ts#L47-L53) 确认仅输出 `./src/v2/gen`；`packages/client` `bun run generate` 实跑零 diff。
 3. **`Effect.onExit` 核实**：[compaction.ts](../../../packages/opencode/src/session/compaction.ts#L999-L1016) 确认中断仅写 `msg.finish = "error"`，保留 `marker.checkpoint` 且不写 `marker.exhausted`。
+
+
+---
+
+# PR #123 Review 增补决策（2026-12-09，Round 3）
+
+## 🔓 批准定点开放 `packages/opencode/src/session/message-v2.ts`（修复失败回合留尾时的工具结果黑洞）
+
+- **来源**：[PR #123 Comment](https://github.com/lihaokun/opencode/pull/123#issuecomment-7543293814)（维护者明确确认按此方案推进）
+- **决策**：解除 `packages/opencode/src/session/message-v2.ts` 的整文件零修改限制，**仅定点开放** `assistantFailed`、`assistantVisible` 与 `toModelMessagesEffect`；`filterCompacted` / `isOriginal` / `latest` 保持零修改。
+- **理由**：
+  - 当 `tail_turns: 1`（或默认尾部保留）将最近一轮含已完成 `tool` 调用的 `finish=length / OutputLengthError` assistant 留在尾部时，该工具结果既不在摘要中，又被原 `assistantVisible` 整条跳过，续行模型完全看不到已完成操作。
+  - 在 `message-v2.ts` 中放行含已执行工具（`status: "completed" | "error"`）的带错 assistant，并在 `toModelMessagesEffect` 中对该类 `assistantFailed` 回合采用 tool-only 投影（仅输出 `tool` parts，严格省略 `reasoning`、`text`、`step-start`），同时 `compaction.ts` 的 `isHiddenFailedAssistant` 复用 `MessageV2.assistantFailed`，即可一次性消除压缩留尾与普通续行两处黑洞，且保持无工具失败回合（如 #121 的 95 轮纯 reasoning 失败回合、`message-v2.test.ts:1027`、`compaction.test.ts:3142`）100% 零回归。
+- **行动**：先更新 `session-fix-compaction-progressive-recovery.md` 与 `expectations.md`（B1/B12/C3/SEC-1），交 Codex 实施 Round 3 增补与 T11 端到端回归，再由独立盲审复验后推送至 PR #123。
