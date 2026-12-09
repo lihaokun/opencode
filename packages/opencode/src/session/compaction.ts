@@ -79,11 +79,7 @@ type CompletedCompaction = {
   summary: string | undefined
 }
 
-export const isHiddenFailedAssistant = (message: SessionV1.WithParts) =>
-  message.info.role === "assistant" &&
-  !message.info.summary &&
-  !!message.info.error &&
-  !MessageV2.assistantVisible(message)
+export const isHiddenFailedAssistant = MessageV2.assistantFailed
 
 function serializeMessage(message: SessionV1.WithParts): { text: string; collapsedErrorName?: string } {
   if (message.info.role === "user") {

@@ -3870,6 +3870,15 @@ itCompaction.instance("T1/T2 failed length attempts keep tool facts, omit failed
         })
         stored.push(empty.id)
       }
+      if (i === 3) {
+        yield* sessions.updatePart({
+          type: "text",
+          sessionID: chat.id,
+          messageID: a.id,
+          id: PartID.ascending(),
+          text: "PARTIAL_ONLY_" + "p".repeat(FAILED_ASSISTANT_TEXT_MAX_CHARS),
+        })
+      }
       if (i !== 2) continue
       yield* sessions.updatePart({
         type: "text",
@@ -3914,8 +3923,12 @@ itCompaction.instance("T1/T2 failed length attempts keep tool facts, omit failed
     const replay = yield* MessageV2.toModelMessagesEffect(history, model)
     expect(estimateMessages(replay)).toBeLessThan(usable({ cfg: {}, model }))
     expect(JSON.stringify(replay)).not.toContain("PRIVATE_REASONING")
-    const toolIndex = history.findIndex((m) => m.info.id === stored[2])
-    const group = history.slice(toolIndex - 1, toolIndex + 1)
+    expect(JSON.stringify(replay)).toContain("completed-tool-fact")
+    expect(JSON.stringify(replay)).not.toContain("PARTIAL_ONLY_")
+    const partialIndex = history.findIndex((row) =>
+      row.parts.some((part) => part.type === "text" && part.text.startsWith("PARTIAL_ONLY_")),
+    )
+    const group = history.slice(partialIndex - 1, partialIndex + 1)
     expect(group.map((m) => m.info.role)).toEqual(["user", "assistant"])
     const replayCost = estimateMessages(yield* MessageV2.toModelMessagesEffect(group, model))
     expect(replayCost).toBeLessThan(64)
@@ -3933,17 +3946,18 @@ itCompaction.instance("T1/T2 failed length attempts keep tool facts, omit failed
       "...[truncated]",
     ])
       expect(payload).toContain(text)
-    expect(payload.match(/\[1 failed assistant attempt\(s\) \(MessageOutputLengthError\) omitted\]/g)).toHaveLength(6)
+    expect(payload.match(/\[1 failed assistant attempt\(s\) \(MessageOutputLengthError\) omitted\]/g)).toHaveLength(5)
     expect(payload.match(/\[2 failed assistant attempt\(s\) \(MessageOutputLengthError\) omitted\]/g)).toHaveLength(1)
     expect(payload).toContain(toolArgument)
-    // This one retained tool argument alone removes far more summary tokens than replaying the whole group costs.
+    // The summary retains bounded partial text; replay omits this tool-free failed assistant.
     const serializedSize = (rows: SessionV1.WithParts[]) =>
       SessionCompaction.serializeUnits(rows)
         .map((unit) => unit.text)
         .join("\n\n").length
     const prefix = history.filter(MessageV2.isOriginal)
     const reduction = serializedSize(prefix) - serializedSize(prefix.filter((row) => !group.includes(row)))
-    expect(reduction).toBeGreaterThanOrEqual(toolArgument.length)
+    expect(payload).toContain("PARTIAL_ONLY_")
+    expect(reduction).toBeGreaterThanOrEqual(FAILED_ASSISTANT_TEXT_MAX_CHARS)
     expect(Math.ceil(reduction / 3)).toBeGreaterThan(10 * replayCost)
     expect(payload).not.toContain("PRIVATE_REASONING")
     expect(payload).not.toContain("t".repeat(FAILED_ASSISTANT_TEXT_MAX_CHARS + 1))
@@ -4439,3 +4453,102 @@ itCompaction.instance("T3 one legal below-target candidate can settle without pr
     ),
   )
 })
+
+itCompaction.instance(
+  "T11 first working request after compaction replays the failed tail's completed tool",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* TestLLMServer
+      const dir = (yield* TestInstance).directory
+      const sessions = yield* SessionNs.Service
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            ...testProviderConfig(server.url),
+            model: "test/test-model",
+            compaction: { tail_turns: 1 },
+          }),
+        ),
+      )
+      const chat = yield* sessions.create({ title: "Pinned" })
+      const older = yield* createUserMessage(chat.id, "T11_OLDER_PREFIX")
+      yield* createAssistantMessage(chat.id, older.id, dir)
+      const recent = yield* createUserMessage(chat.id, "T11_RECENT_TURN")
+      const failed = yield* createAssistantMessage(chat.id, recent.id, dir)
+      yield* sessions.updateMessage({
+        ...failed,
+        finish: "length",
+        error: new SessionV1.OutputLengthError({}).toObject(),
+      })
+      const ids = { sessionID: chat.id, messageID: failed.id }
+      yield* sessions.updatePart({
+        ...ids,
+        type: "tool",
+        id: PartID.ascending(),
+        tool: "bash",
+        callID: "call_t11_completed",
+        state: {
+          status: "completed",
+          input: { command: "echo evidence" },
+          output: "T11_UNIQUE_RESULT",
+          title: "evidence",
+          metadata: {},
+          time: { start: 1, end: 2 },
+        },
+      })
+      yield* sessions.updatePart({
+        ...ids,
+        type: "reasoning",
+        id: PartID.ascending(),
+        text: "T11_PRIVATE_REASONING".repeat(2000),
+        time: { start: 3, end: 4 },
+      })
+
+      yield* server.text("T11_SUMMARY")
+      const post = (endpoint: string, body: unknown) =>
+        requestInDirectory(`/session/${chat.id}/${endpoint}`, dir, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      const summary = yield* post("summarize", { ...ref, auto: false })
+      expect(summary.status).toBe(200)
+      expect(yield* summary.json).toBe(true)
+      const first = yield* server.hits
+      expect(first).toHaveLength(1)
+      const prefix = JSON.stringify(first[0]!.body)
+      expect(prefix).toContain("T11_OLDER_PREFIX")
+      for (const marker of ["T11_RECENT_TURN", "T11_UNIQUE_RESULT", "T11_PRIVATE_REASONING"])
+        expect(prefix).not.toContain(marker)
+      const active = yield* MessageV2.filterCompactedEffect(chat.id)
+      expect(active[1]?.info).toMatchObject({ role: "assistant", summary: true, n: 2 })
+      expect(active.slice(2).map((row) => row.info.id)).toEqual([recent.id, failed.id])
+
+      yield* server.text("work resumed")
+      const response = yield* post("message", {
+        agent: "build",
+        model: ref,
+        parts: [{ type: "text", text: "Continue T11" }],
+      })
+      expect(response.status).toBe(200)
+      expect(yield* response.json).toMatchObject({ info: { role: "assistant", finish: "stop" } })
+      const hits = yield* server.hits
+      expect(hits).toHaveLength(2)
+      const body = hits[1]!.body
+      expect(body.messages).toContainEqual(
+        expect.objectContaining({
+          role: "assistant",
+          tool_calls: expect.arrayContaining([
+            expect.objectContaining({ id: "call_t11_completed", function: expect.objectContaining({ name: "bash" }) }),
+          ]),
+        }),
+      )
+      expect(body.messages).toContainEqual(
+        expect.objectContaining({ role: "tool", tool_call_id: "call_t11_completed", content: "T11_UNIQUE_RESULT" }),
+      )
+      expect(JSON.stringify(body)).toContain("T11_SUMMARY")
+      expect(JSON.stringify(body)).not.toContain("T11_PRIVATE_REASONING")
+    }).pipe(Effect.provide(TestLLMServer.layer), Effect.provide(httpApiLayer)),
+  30_000,
+)

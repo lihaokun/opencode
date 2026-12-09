@@ -4,6 +4,7 @@ import { FastCheck } from "effect/testing"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { CompactionExhaustedReason } from "@opencode-ai/schema/session-v1"
 import { isContextOverflow } from "@opencode-ai/llm"
+import { ProviderTest } from "../fake/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -103,21 +104,30 @@ function row(
         type: "tool" as const,
         tool: `tool_${i}_${j}!`,
         callID: `call_${i}_${j}`,
-        state: {
-          status: "completed" as const,
-          input: { index: j },
-          output: `RESULT_${i}_${j}!`,
-          title: "ok",
-          metadata: {},
-          time: { start: 1, end: 2 },
-        },
+        state:
+          j % 2 === 1
+            ? {
+                status: "error" as const,
+                input: { index: j },
+                error: `RESULT_${i}_${j}!`,
+                time: { start: 1, end: 2 },
+              }
+            : {
+                status: "completed" as const,
+                input: { index: j },
+                output: `RESULT_${i}_${j}!`,
+                title: "ok",
+                metadata: {},
+                time: { start: 1, end: 2 },
+              },
       })),
     ],
   }
 }
-test("PBT: serializeUnits omits failed reasoning, preserves tools, and collapses empty failures", () => {
-  FastCheck.assert(
-    FastCheck.property(
+test("PBT: serializeUnits omits failed reasoning, preserves tools, and collapses empty failures", async () => {
+  const replayModel = ProviderTest.model()
+  await FastCheck.assert(
+    FastCheck.asyncProperty(
       FastCheck.array(
         FastCheck.tuple(
           FastCheck.constantFrom(
@@ -133,23 +143,34 @@ test("PBT: serializeUnits omits failed reasoning, preserves tools, and collapses
         ),
         { minLength: 1, maxLength: 40 },
       ),
-      (specs) => {
+      async (specs) => {
         const rows = specs.map(([kind, len, tools, r], i) => row(kind, i, len, tools, r))
         const before = JSON.stringify(rows)
         const units = serializeUnits(rows)
         const out = units.map((u) => u.text).join("\n")
+        const replay = await Effect.runPromise(MessageV2.toModelMessagesEffect(rows, replayModel))
+        const wire = JSON.stringify(replay)
+        const results = replay.flatMap((m) => (m.role === "tool" ? m.content : []))
         let empty = 0
         const runs: number[] = []
         for (const [i, m] of rows.entries()) {
-          const hidden = !MessageV2.assistantVisible(m)
-          expect(isHiddenFailedAssistant(m)).toBe(hidden)
           const [kind, len, tools] = specs[i]!
+          const hidden = kind === "length" || kind === "api" || (kind === "aborted" && !len && !tools)
+          expect(MessageV2.assistantFailed(m)).toBe(hidden)
+          expect(isHiddenFailedAssistant(m)).toBe(MessageV2.assistantFailed(m))
+          if (hidden) expect(wire).not.toContain(`REASON_${i}!`)
           if (kind !== "user") expect(out.includes(`REASON_${i}!`)).toBe(!hidden)
           if (kind !== "user")
             for (let j = 0; j < tools; j++) {
               expect(out).toContain(`tool_${i}_${j}!`)
               expect(out).toContain(`RESULT_${i}_${j}!`)
-              if (hidden) expect(out).toContain(`[call ID: call_${i}_${j}]`)
+              if (hidden) {
+                expect(out).toContain(`[call ID: call_${i}_${j}]`)
+                expect(results.find((r) => r.type === "tool-result" && r.toolCallId === `call_${i}_${j}`)).toMatchObject({
+                  toolName: `tool_${i}_${j}!`,
+                  output: { type: j % 2 === 0 ? "text" : "error-text", value: `RESULT_${i}_${j}!` },
+                })
+              }
             }
           if (hidden && len)
             expect(units.find((u) => u.index === i)?.text.match(/x+/)?.[0].length).toBe(
