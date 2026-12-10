@@ -246,7 +246,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
-      yield* promptSvc.cancel(ctx.params.sessionID)
+      // Abort means "interrupt this session's own run" only: neither descendant
+      // subagent jobs nor the session's own background shells are cancelled.
+      // Both report back through their completion notices, which wake this
+      // session again when they finish (see SessionRunState.CancelOptions).
+      // Stopping a subagent is agent_stop's job, stopping a shell is
+      // shell_kill's, and deleting the session cascades on its own.
+      yield* promptSvc.cancel(ctx.params.sessionID, { cascade: false })
       return true
     })
 
