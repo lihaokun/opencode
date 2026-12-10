@@ -618,6 +618,24 @@ export type RetryPart = {
   }
 }
 
+export type CompactionCheckpoint = {
+  head_end_message_id: string
+  last_message_id: string
+  last_char_offset?: number
+  summary: string
+  chunks_completed: number
+  effective_budget?: number
+  updated: number
+}
+
+export type CompactionExhausted = {
+  attempts: number
+  reason: "mandatory-overflow" | "missing-anchor" | "no-progress" | "budget-unshrinkable" | "chunk-limit"
+  fingerprint: string
+  message: string
+  updated: number
+}
+
 export type CompactionPart = {
   id: string
   sessionID: string
@@ -625,6 +643,8 @@ export type CompactionPart = {
   type: "compaction"
   auto: boolean
   overflow?: boolean
+  checkpoint?: CompactionCheckpoint
+  exhausted?: CompactionExhausted
   tail_start_id?: string
   fixed_input_tokens?: number
   protected_from?: string

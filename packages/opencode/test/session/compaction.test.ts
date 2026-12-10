@@ -3,10 +3,13 @@ import { afterEach, describe, expect, mock, test } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { TestLLMServer } from "../lib/llm-server"
+import { requestInDirectory, httpApiLayer } from "../server/httpapi-layer"
+import { testProviderConfig } from "../lib/test-provider"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { FastCheck } from "effect/testing"
 import { APICallError } from "ai"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schema } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, Schema } from "effect"
 import * as Stream from "effect/Stream"
 import { Skill } from "@/skill"
 import { Config } from "@/config/config"
@@ -40,6 +43,17 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+
+import {
+  COMPACTION_CANDIDATE_VERDICTS,
+  COMPACTION_RECOVERY_MODES,
+  COMPACTION_EXHAUSTED_REASONS,
+  FAILED_ASSISTANT_TEXT_MAX_CHARS,
+  estimateMessages,
+  MAX_OVERFLOW_SHRINKS_PER_CHUNK,
+  MAX_TOTAL_CHUNKS_PER_MARKER,
+  UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS,
+} from "../../src/session/summary-budget"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -306,12 +320,12 @@ function retainedCount(sessionID: SessionID) {
   )
 }
 
-function llm() {
+function llm(fallback?: (input: LLM.StreamInput) => Stream.Stream<LLMEvent, unknown>) {
   const queue: Array<
     Stream.Stream<LLMEvent, unknown> | ((input: LLM.StreamInput) => Stream.Stream<LLMEvent, unknown>)
   > = []
   const streamBatches: LLM.Interface["streamBatches"] = (input) => {
-    const item = queue.shift() ?? Stream.empty
+    const item = queue.shift() ?? fallback ?? Stream.empty
     const stream = typeof item === "function" ? item(input) : item
     return stream.pipe(Stream.mapEffect((event) => Effect.succeed([event])))
   }
@@ -791,28 +805,31 @@ describe("session.compaction.create", () => {
 
 describe("session.compaction.prune", () => {
   it.live(
-    "compacts old completed tool output",
+    "T7 prune crosses failed and unfinished summaries to compact old completed tool output",
     provideTmpdirInstance(
       (dir) =>
         Effect.gen(function* () {
           const compact = yield* SessionCompaction.Service
           const ssn = yield* SessionNs.Service
           const info = yield* ssn.create({})
-          const a = yield* ssn.updateMessage({
-            id: MessageID.ascending(),
-            role: "user",
-            sessionID: info.id,
-            agent: "build",
-            model: ref,
-            time: { created: Date.now() },
-          })
-          yield* ssn.updatePart({
-            id: PartID.ascending(),
-            messageID: a.id,
-            sessionID: info.id,
-            type: "text",
-            text: "first",
-          })
+          const a =
+            yield*
+            ssn.updateMessage({
+              id: MessageID.ascending(),
+              role: "user",
+              sessionID: info.id,
+              agent: "build",
+              model: ref,
+              time: { created: Date.now() },
+            })
+          yield*
+            ssn.updatePart({
+              id: PartID.ascending(),
+              messageID: a.id,
+              sessionID: info.id,
+              type: "text",
+              text: "first",
+            })
           const b: SessionV1.Assistant = {
             id: MessageID.ascending(),
             role: "assistant",
@@ -834,38 +851,48 @@ describe("session.compaction.prune", () => {
             finish: "end_turn",
           }
           yield* ssn.updateMessage(b)
-          yield* ssn.updatePart({
-            id: PartID.ascending(),
-            messageID: b.id,
-            sessionID: info.id,
-            type: "tool",
-            callID: crypto.randomUUID(),
-            tool: "bash",
-            state: {
-              status: "completed",
-              input: {},
-              output: "x".repeat(200_000),
-              title: "done",
-              metadata: {},
-              time: { start: Date.now(), end: Date.now() },
-            },
-          })
-          for (const text of ["second", "third"]) {
-            const msg = yield* ssn.updateMessage({
-              id: MessageID.ascending(),
-              role: "user",
-              sessionID: info.id,
-              agent: "build",
-              model: ref,
-              time: { created: Date.now() },
-            })
-            yield* ssn.updatePart({
+          yield*
+            ssn.updatePart({
               id: PartID.ascending(),
-              messageID: msg.id,
+              messageID: b.id,
               sessionID: info.id,
-              type: "text",
-              text,
+              type: "tool",
+              callID: crypto.randomUUID(),
+              tool: "bash",
+              state: {
+                status: "completed",
+                input: {},
+                output: "x".repeat(200_000),
+                title: "done",
+                metadata: {},
+                time: { start: Date.now(), end: Date.now() },
+              },
             })
+          // A failed or unfinished summary has not consumed any history.
+          const failed = yield* createSummaryAssistantMessage(info.id, a.id, dir, "partial")
+          yield*
+            ssn.updateMessage({ ...failed, finish: "error", error: new SessionV1.OutputLengthError({}).toObject() })
+          const pending = yield* createSummaryAssistantMessage(info.id, a.id, dir, "pending")
+          yield* ssn.updateMessage({ ...pending, finish: undefined })
+          for (const text of ["second", "third"]) {
+            const msg =
+              yield*
+              ssn.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID: info.id,
+                agent: "build",
+                model: ref,
+                time: { created: Date.now() },
+              })
+            yield*
+              ssn.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID: info.id,
+                type: "text",
+                text,
+              })
           }
 
           yield* compact.prune({ sessionID: info.id })
@@ -1068,7 +1095,7 @@ describe("session.compaction.process", () => {
     itCompaction.instance(`summary overflow advances by five-percent stages (${mode})`, () => {
       const stub = llm()
       const generic = mode === "sample" || mode === "foreign-sample" || mode === "no-sample"
-      const succeeds = mode === "recover" || generic
+      const succeeds = mode !== "reject-again"
       const requests: number[][] = []
       const capture = (input: LLM.StreamInput) => {
         requests.push(
@@ -1087,8 +1114,15 @@ describe("session.compaction.process", () => {
           }),
         )
       }
-      for (let i = 0; i < 6; i++)
-        stub.push(succeeds && i === (generic ? 1 : 2) ? reply("recovered-summary", capture) : reject)
+      for (let i = 0; i < 32; i++)
+        stub.push((input) => {
+          if (mode === "retention-disabled" || mode === "cap-below-target") {
+            return JSON.stringify(input.messages).length < 330000
+              ? reply("recovered-summary", capture)(input)
+              : reject(input)
+          }
+          return succeeds && i === (generic ? 1 : 2) ? reply("recovered-summary", capture)(input) : reject(input)
+        })
       return Effect.gen(function* () {
         const sessions = yield* SessionNs.Service
         const events = yield* EventV2Bridge.Service
@@ -1130,15 +1164,16 @@ describe("session.compaction.process", () => {
         // The next 15% stage moves 3 cumulatively. Five groups would exceed the
         // 50k total retained-token cap after wire framing.
         const nextHead = mode === "sample" ? 13 : 14
-        expect(lengths).toEqual(
-          mode === "retention-disabled"
-            ? [16]
-            : mode === "cap-below-target"
-              ? [15]
-              : generic
-                ? [15, nextHead]
-                : [15, 13, 12],
-        )
+        if (mode === "recover" || generic) expect(lengths).toEqual(generic ? [15, nextHead] : [15, 13, 12])
+        if (mode === "reject-again") {
+          expect(lengths.slice(0, 3)).toEqual([15, 13, 12])
+          expect(lengths.length).toBeGreaterThan(3)
+        }
+        if (mode === "retention-disabled" || mode === "cap-below-target") {
+          expect(lengths[0]).toBe(mode === "retention-disabled" ? 16 : 15)
+          expect(lengths.length).toBeGreaterThan(1)
+          expect(Math.max(...lengths.slice(-1))).toBeLessThan(lengths[0]!)
+        }
         expect(result).toBe(succeeds ? "continue" : "stop")
         expect(seen.filter((t) => t === SessionNs.Event.Error.type)).toHaveLength(succeeds ? 0 : 1)
         const stored = yield* sessions.messages({ sessionID: chat.id })
@@ -1151,7 +1186,12 @@ describe("session.compaction.process", () => {
               .slice(2)
               .filter((m) => m.info.role === "user")
               .map((m) => m.info.id),
-          ).toEqual([...users.slice(generic ? nextHead : 12).map((u) => u.id), late.id])
+          ).toEqual([
+            ...users
+              .slice(mode === "retention-disabled" ? 16 : mode === "cap-below-target" ? 15 : generic ? nextHead : 12)
+              .map((u) => u.id),
+            late.id,
+          ])
           return
         }
         expect(seen).not.toContain(SessionCompaction.Event.Compacted.type)
@@ -3578,6 +3618,11 @@ itCompaction.instance("an over-budget required tool result fails without summari
       }),
     ).toBe("stop")
     expect(calls).toBe(0)
+    const mid = rows.at(-1)!.info.id
+    expect((yield* progressiveMarker(chat.id, mid)).exhausted?.reason).toBe(COMPACTION_EXHAUSTED_REASONS[0])
+    expect(yield* runProgressive(chat.id, mid, true)).toBe("stop")
+    expect(calls).toBe(0)
+    expect((yield* progressiveMarker(chat.id, mid)).exhausted?.attempts).toBe(2)
     const view = yield* MessageV2.filterCompactedEffect(chat.id)
     expect(view.filter((m) => m.info.id === user.id || m.info.id === work.id).map((m) => m.info.id)).toEqual([
       user.id,
@@ -3596,7 +3641,7 @@ itCompaction.instance("an over-budget required tool result fails without summari
 })
 
 itCompaction.instance("automatic compaction caps optional replay when there are no pending inputs", () => {
-  const stub = llm()
+  const stub = llm(reply("summary"))
   return Effect.gen(function* () {
     const sessions = yield* SessionNs.Service
     const compact = yield* SessionCompaction.Service
@@ -3755,4 +3800,755 @@ itCompaction.instance(
       expect(captured).toContain(`Full output saved to: ${artifact}`)
     }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
   },
+)
+
+const progressiveMarker = Effect.fnUntraced(function* (sessionID: SessionID, markerID: MessageID) {
+  const row = yield* MessageV2.get({ sessionID, messageID: markerID })
+  const marker = row.parts.find((p) => p.type === "compaction")
+  if (!marker) throw new Error("missing compaction marker")
+  return marker
+})
+const runProgressive = Effect.fnUntraced(function* (sessionID: SessionID, parentID: MessageID, auto = false) {
+  const service = yield* SessionCompaction.Service
+  return yield* service.process({
+    sessionID,
+    parentID,
+    auto,
+    messages: yield* MessageV2.filterCompactedEffect(sessionID),
+  })
+})
+function summaryInput(input: LLM.StreamInput) {
+  const last = input.messages.at(-1)
+  if (!last) return ""
+  if (typeof last.content === "string") return last.content
+  return last.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("")
+}
+function refused() {
+  return Stream.fail(
+    new APICallError({
+      url: "https://example.test",
+      requestBodyValues: {},
+      statusCode: 400,
+      isRetryable: false,
+      message: "Request exceeds limit: at least 10001 input tokens",
+    }),
+  )
+}
+
+itCompaction.instance("T1/T2 failed length attempts keep tool facts, omit failed reasoning and preserve SQLite", () => {
+  const requests: string[] = []
+  const stub = llm(reply("new complete summary", (input) => requests.push(String(summaryInput(input)))))
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    yield* createUserMessage(chat.id, "first task")
+    yield* createCompactionMarker(chat.id)
+    const old = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!.info
+    yield* createSummaryAssistantMessage(chat.id, old.id, "/tmp", "prior stable summary")
+    const stored: MessageID[] = []
+    const model = createModel({ context: 12000, output: 2000 })
+    const toolArgument = "executed-input-".repeat(500)
+    for (let i = 0; i < 8; i++) {
+      const user = yield* createUserMessage(chat.id, "new input " + i)
+      const a = yield* createAssistantMessage(chat.id, user.id, "/tmp")
+      yield* sessions.updateMessage({ ...a, finish: "length", error: new SessionV1.OutputLengthError({}).toObject() })
+      stored.push(a.id)
+      yield* sessions.updatePart({
+        type: "reasoning",
+        sessionID: chat.id,
+        messageID: a.id,
+        id: PartID.ascending(),
+        text: "PRIVATE_REASONING" + "r".repeat(24_000),
+        time: { start: 0, end: 1 },
+      })
+      if (i === 7) {
+        const empty = yield* createAssistantMessage(chat.id, user.id, "/tmp")
+        yield* sessions.updateMessage({
+          ...empty,
+          finish: "length",
+          error: new SessionV1.OutputLengthError({}).toObject(),
+        })
+        stored.push(empty.id)
+      }
+      if (i === 3) {
+        yield* sessions.updatePart({
+          type: "text",
+          sessionID: chat.id,
+          messageID: a.id,
+          id: PartID.ascending(),
+          text: "PARTIAL_ONLY_" + "p".repeat(FAILED_ASSISTANT_TEXT_MAX_CHARS),
+        })
+      }
+      if (i !== 2) continue
+      yield* sessions.updatePart({
+        type: "text",
+        sessionID: chat.id,
+        messageID: a.id,
+        id: PartID.ascending(),
+        text: "t".repeat(9000),
+      })
+      yield* sessions.updatePart({
+        type: "tool",
+        sessionID: chat.id,
+        messageID: a.id,
+        id: PartID.ascending(),
+        tool: "read",
+        callID: "read-evidence",
+        state: {
+          status: "completed",
+          input: { filePath: "evidence.v" },
+          output: "completed-tool-fact",
+          title: "read",
+          metadata: {},
+          time: { start: 0, end: 1 },
+        },
+      })
+      yield* sessions.updatePart({
+        type: "tool",
+        sessionID: chat.id,
+        messageID: a.id,
+        id: PartID.ascending(),
+        tool: "bash",
+        callID: "failed-tool",
+        state: {
+          status: "error",
+          input: { command: toolArgument },
+          error: "failed-tool-fact",
+          time: { start: 0, end: 1 },
+        },
+      })
+    }
+    const before = yield* Effect.forEach(stored, (messageID) => MessageV2.get({ sessionID: chat.id, messageID }))
+    const history = yield* MessageV2.filterCompactedEffect(chat.id)
+    const replay = yield* MessageV2.toModelMessagesEffect(history, model)
+    expect(estimateMessages(replay)).toBeLessThan(usable({ cfg: {}, model }))
+    expect(JSON.stringify(replay)).not.toContain("PRIVATE_REASONING")
+    expect(JSON.stringify(replay)).toContain("completed-tool-fact")
+    expect(JSON.stringify(replay)).not.toContain("PARTIAL_ONLY_")
+    const partialIndex = history.findIndex((row) =>
+      row.parts.some((part) => part.type === "text" && part.text.startsWith("PARTIAL_ONLY_")),
+    )
+    const group = history.slice(partialIndex - 1, partialIndex + 1)
+    expect(group.map((m) => m.info.role)).toEqual(["user", "assistant"])
+    const replayCost = estimateMessages(yield* MessageV2.toModelMessagesEffect(group, model))
+    expect(replayCost).toBeLessThan(64)
+    yield* createSummaryCompaction(chat.id)
+    const marker = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+    const late = yield* createUserMessage(chat.id, "carry on")
+    expect(yield* runProgressive(chat.id, marker.info.id, true)).toBe("continue")
+    expect(requests).toHaveLength(1)
+    const payload = requests[0]!
+    for (const text of [
+      "prior stable summary",
+      "evidence.v",
+      "completed-tool-fact",
+      "failed-tool-fact",
+      "...[truncated]",
+    ])
+      expect(payload).toContain(text)
+    expect(payload.match(/\[1 failed assistant attempt\(s\) \(MessageOutputLengthError\) omitted\]/g)).toHaveLength(5)
+    expect(payload.match(/\[2 failed assistant attempt\(s\) \(MessageOutputLengthError\) omitted\]/g)).toHaveLength(1)
+    expect(payload).toContain(toolArgument)
+    // The summary retains bounded partial text; replay omits this tool-free failed assistant.
+    const serializedSize = (rows: SessionV1.WithParts[]) =>
+      SessionCompaction.serializeUnits(rows)
+        .map((unit) => unit.text)
+        .join("\n\n").length
+    const prefix = history.filter(MessageV2.isOriginal)
+    const reduction = serializedSize(prefix) - serializedSize(prefix.filter((row) => !group.includes(row)))
+    expect(payload).toContain("PARTIAL_ONLY_")
+    expect(reduction).toBeGreaterThanOrEqual(FAILED_ASSISTANT_TEXT_MAX_CHARS)
+    expect(Math.ceil(reduction / 3)).toBeGreaterThan(10 * replayCost)
+    expect(payload).not.toContain("PRIVATE_REASONING")
+    expect(payload).not.toContain("t".repeat(FAILED_ASSISTANT_TEXT_MAX_CHARS + 1))
+    expect(yield* Effect.forEach(stored, (messageID) => MessageV2.get({ sessionID: chat.id, messageID }))).toEqual(
+      before,
+    )
+    const active = yield* MessageV2.filterCompactedEffect(chat.id)
+    expect(active[1]?.info).toMatchObject({ finish: "stop", n: 0 })
+    expect(active[2]?.info.id).toBe(late.id)
+    expect(active.at(-1)?.parts.some((p) => p.type === "text" && p.metadata?.compaction_continue)).toBe(true)
+  }).pipe(
+    withCompaction({
+      llm: stub.llmLayer,
+      provider: ProviderTest.fake({ model: createModel({ context: 12000, output: 2000 }) }),
+      config: cfg({ tail_turns: 0 }),
+    }),
+  )
+})
+
+for (const field of ["user", "tool", "reasoning"] as const) {
+  itCompaction.instance(`T4 a single oversized ${field} field survives progressive folding`, () => {
+    const payloads: string[] = []
+    const stub = llm(reply("rolling result", (i) => payloads.push(String(summaryInput(i)))))
+    return Effect.gen(function* () {
+      const sessions = yield* SessionNs.Service
+      const chat = yield* sessions.create({})
+      const source = "始" + "x😀".repeat(25000) + "末"
+      const u = yield* createUserMessage(chat.id, field === "user" ? source : "context")
+      if (field !== "user") {
+        const a = yield* createAssistantMessage(chat.id, u.id, "/tmp")
+        const base = { sessionID: chat.id, messageID: a.id, id: PartID.ascending() }
+        if (field === "tool")
+          yield* sessions.updatePart({
+            ...base,
+            type: "tool",
+            tool: "bash",
+            callID: "big",
+            state: {
+              status: "completed",
+              input: { command: source },
+              output: "ok",
+              title: "ok",
+              metadata: {},
+              time: { start: 0, end: 1 },
+            },
+          })
+        if (field === "reasoning")
+          yield* sessions.updatePart({ ...base, type: "reasoning", text: source, time: { start: 0, end: 1 } })
+      }
+      yield* createSummaryCompaction(chat.id)
+      const m = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+      expect(yield* runProgressive(chat.id, m.info.id)).toBe("continue")
+      expect(payloads.length).toBeGreaterThan(2)
+      const context = payloads.map((p) => p.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)?.[1] ?? "")
+      expect(context.map((c) => c.replace(/\[Continuation of [^\n]+\]\n/g, "")).join("")).toContain(source)
+      for (const p of payloads) expect(Math.ceil(p.length / 3)).toBeLessThanOrEqual(10000)
+      expect(payloads.at(-1)).toContain("<prior-summary>")
+      expect((yield* progressiveMarker(chat.id, m.info.id)).checkpoint).toBeUndefined()
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        provider: ProviderTest.fake({ model: createModel({ context: 12000, output: 2000 }) }),
+        config: cfg({ tail_turns: 0 }),
+      }),
+    )
+  })
+}
+
+itCompaction.instance(
+  "T5/T6b/T9 checkpoint survives interruption, transient failure and fork before final settlement",
+  () => {
+    const reqs: string[] = []
+    const stub = llm(reply("rolled summary", (i) => reqs.push(String(summaryInput(i)))))
+    return Effect.gen(function* () {
+      const sessions = yield* SessionNs.Service
+      const chat = yield* sessions.create({})
+      const first = yield* createUserMessage(chat.id, "first old field " + "😀abc".repeat(30000))
+      const retained = yield* createUserMessage(chat.id, "recent")
+      yield* createSummaryCompaction(chat.id)
+      const m = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+      const gate = yield* Deferred.make<void>()
+      stub.push(reply("first saved chunk", (i) => reqs.push(String(summaryInput(i)))))
+      stub.push(() => Stream.fromEffect(Deferred.succeed(gate, undefined).pipe(Effect.andThen(Effect.never))))
+      const fiber = yield* runProgressive(chat.id, m.info.id).pipe(Effect.forkChild)
+      yield* Deferred.await(gate)
+      const late = yield* createUserMessage(chat.id, "arrived while folding")
+      const cp = (yield* progressiveMarker(chat.id, m.info.id)).checkpoint!
+      expect(cp).toMatchObject({
+        head_end_message_id: first.id,
+        last_message_id: first.id,
+        chunks_completed: 1,
+        summary: "first saved chunk",
+      })
+      expect(cp.last_char_offset).toBeGreaterThan(0)
+      expect(
+        (yield* sessions.messages({ sessionID: chat.id })).some(
+          (row) => row.info.role === "assistant" && row.info.summary,
+        ),
+      ).toBe(false)
+      yield* Fiber.interrupt(fiber)
+      let marker = yield* progressiveMarker(chat.id, m.info.id)
+      expect(marker.checkpoint).toEqual(cp)
+      expect(marker.exhausted).toBeUndefined()
+      const copy = yield* sessions.fork({ sessionID: chat.id })
+      const copied = yield* sessions.messages({ sessionID: copy.id })
+      const copiedPart = copied.flatMap((m) => m.parts).find((p) => p.type === "compaction")
+      expect(copiedPart?.checkpoint).toMatchObject({
+        last_message_id: copied[0]!.info.id,
+        head_end_message_id: copied[0]!.info.id,
+        summary: cp.summary,
+      })
+      expect(copied[0]?.info.id).not.toBe(first.id)
+      stub.push((input) => {
+        expect(String(summaryInput(input))).toContain(`UTF-16 ${cp.last_char_offset}..`)
+        return Stream.fail(
+          new APICallError({
+            url: "https://example.test",
+            requestBodyValues: {},
+            statusCode: 503,
+            message: "service unavailable",
+            isRetryable: true,
+          }),
+        )
+      })
+      expect(yield* runProgressive(chat.id, m.info.id)).toBe("stop")
+      marker = yield* progressiveMarker(chat.id, m.info.id)
+      expect(marker.checkpoint).toEqual(cp)
+      expect(marker.exhausted).toBeUndefined()
+      expect(yield* runProgressive(chat.id, m.info.id)).toBe("continue")
+      expect(reqs[1]).toContain(`UTF-16 ${cp.last_char_offset}..`)
+      expect(reqs.join("")).not.toContain("arrived while folding")
+      const view = yield* MessageV2.filterCompactedEffect(chat.id)
+      expect(view.map((m) => m.info.id)).toEqual([m.info.id, view[1]!.info.id, retained.id, late.id])
+      expect(view[1]?.info).toMatchObject({ finish: "stop", n: 1 })
+      expect((yield* progressiveMarker(chat.id, m.info.id)).checkpoint).toBeUndefined()
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        provider: ProviderTest.fake({ model: createModel({ context: 12000, output: 2000 }) }),
+        config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }),
+      }),
+    )
+  },
+)
+
+itCompaction.instance("T6/T9 exhausted markers short-circuit across arrivals and reopen on a budget change", () => {
+  const logs: unknown[] = []
+  let calls = 0
+  const model = createModel({ context: 12000, output: 2000 })
+  const stub = llm((i) => {
+    calls++
+    return model.limit.context === 12000 ? refused() : reply("complete")(i)
+  })
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    yield* createUserMessage(chat.id, "DO_NOT_LOG_THIS" + "u".repeat(11000))
+    yield* createSummaryCompaction(chat.id)
+    const m = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+    expect(yield* runProgressive(chat.id, m.info.id)).toBe("stop")
+    const failed = yield* progressiveMarker(chat.id, m.info.id)
+    expect(COMPACTION_EXHAUSTED_REASONS).toContain(failed.exhausted!.reason)
+    expect(failed.exhausted!.message).not.toContain("DO_NOT_LOG_THIS")
+    const count = calls
+    expect(count).toBeGreaterThan(1)
+    expect(count).toBeLessThanOrEqual(1 + 5 + MAX_OVERFLOW_SHRINKS_PER_CHUNK + 1)
+    const before = (yield* sessions.messages({ sessionID: chat.id })).filter((m) => m.info.role === "assistant")
+    yield* createUserMessage(chat.id, "same model")
+    expect(yield* runProgressive(chat.id, m.info.id)).toBe("stop")
+    expect(calls).toBe(count)
+    expect((yield* progressiveMarker(chat.id, m.info.id)).exhausted?.attempts).toBe(2)
+    expect((yield* sessions.messages({ sessionID: chat.id })).filter((m) => m.info.role === "assistant")).toEqual(
+      before,
+    )
+    const fork = yield* sessions.fork({ sessionID: chat.id })
+    expect(
+      (yield* sessions.messages({ sessionID: fork.id })).flatMap((m) => m.parts).find((p) => p.type === "compaction")
+        ?.exhausted,
+    ).toBeUndefined()
+    model.limit.context = 100000
+    expect(yield* runProgressive(chat.id, m.info.id)).toBe("continue")
+    expect((yield* progressiveMarker(chat.id, m.info.id)).exhausted).toBeUndefined()
+    const diagnostics = logs.filter((m) => Array.isArray(m) && typeof m[0] === "string" && m[0].startsWith("summary "))
+    expect(diagnostics).toContainEqual([
+      "summary progressive recovery",
+      {
+        markerID: m.info.id,
+        mode: COMPACTION_RECOVERY_MODES[2],
+        chunksCompleted: 0,
+        retainedCount: 0,
+        headCount: 1,
+        mandatoryCount: 0,
+      },
+    ])
+    const serialized = JSON.stringify(diagnostics)
+    for (const key of ["originalSize", "hardLimit", "gapSource", "verdict", "unitIndex", "reason"]) expect(serialized).toContain(key)
+    expect(serialized).not.toContain("DO_NOT_LOG_THIS")
+  }).pipe(
+    withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model }), config: cfg({ tail_turns: 0 }) }),
+    Effect.provide(
+      Logger.layer([
+        Logger.make((o) => {
+          logs.push(o.message)
+        }),
+      ]),
+    ),
+  )
+})
+
+itCompaction.instance("T7 unknown model limit probes once then recovers through smaller chunks", () => {
+  const sizes: number[] = []
+  const stub = llm((i) => {
+    const size = Math.ceil(String(summaryInput(i)).length / 3)
+    sizes.push(size)
+    return size > 6000 ? refused() : reply("folded")(i)
+  })
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    yield* createUserMessage(chat.id, "u".repeat(140000))
+    yield* createSummaryCompaction(chat.id)
+    const m = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+    expect(yield* runProgressive(chat.id, m.info.id)).toBe("continue")
+    expect(sizes[0]).toBeGreaterThan(UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS)
+    expect(sizes[1]).toBeLessThanOrEqual(UNKNOWN_BUDGET_INITIAL_CHUNK_TOKENS)
+    expect(sizes.at(-1)).toBeLessThanOrEqual(6000)
+  }).pipe(
+    withCompaction({
+      llm: stub.llmLayer,
+      provider: ProviderTest.fake({ model: createModel({ context: 0, output: 1000 }) }),
+      config: cfg({ tail_turns: 0 }),
+    }),
+  )
+})
+
+itCompaction.instance(
+  "T5 the real prompt loop restores and answers once after a multi-request summary",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* TestLLMServer
+      const dir = (yield* TestInstance).directory
+      const sessions = yield* SessionNs.Service
+      const config = testProviderConfig(server.url)
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            ...config,
+            model: "test/test-model",
+            compaction: { tail_turns: 0 },
+            provider: {
+              test: {
+                ...config.provider.test,
+                models: {
+                  "test-model": {
+                    ...config.provider.test.models["test-model"],
+                    limit: { context: 60000, output: 5000 },
+                  },
+                },
+              },
+            },
+          }),
+        ),
+      )
+      const chat = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const u = yield* createUserMessage(chat.id, "original-prefix " + "😀abc".repeat(90000))
+      const a = yield* createAssistantMessage(chat.id, u.id, dir)
+      const file = path.join(dir, "verified.txt")
+      yield* Effect.promise(() => Bun.write(file, "RESTORED_AFTER_ALL_CHUNKS"))
+      yield* sessions.updatePart({
+        type: "tool",
+        tool: "read",
+        callID: "prior-read",
+        sessionID: chat.id,
+        messageID: a.id,
+        id: PartID.ascending(),
+        state: {
+          status: "completed",
+          title: "read",
+          input: { filePath: file },
+          output: "previous file body",
+          metadata: { display: { path: file, type: "file" } },
+          time: { start: 0, end: 1 },
+        },
+      })
+
+      // The previous tool result was consumed by a separate, terminal working turn.
+      yield* createAssistantMessage(chat.id, u.id, dir)
+      const response = yield* requestInDirectory(`/session/${chat.id}/message`, dir, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          agent: "build",
+          model: ref,
+          parts: [{ type: "text", text: "Please continue my task" }],
+        }),
+      })
+      expect(response.status).toBe(200)
+      expect(yield* response.json).toMatchObject({
+        info: { role: "assistant", finish: "stop" },
+        parts: expect.arrayContaining([expect.objectContaining({ type: "text", text: "ok" })]),
+      })
+      const hits = (yield* server.hits).map((hit) => JSON.stringify(hit.body))
+      expect(hits.filter((text) => text.includes("<conversation>")).length).toBeGreaterThan(1)
+      expect(hits.filter((text) => text.includes("RESTORED_AFTER_ALL_CHUNKS"))).toHaveLength(1)
+      expect(hits.at(-1)).toContain("Please continue my task")
+      const rows = yield* sessions.messages({ sessionID: chat.id })
+      expect(
+        rows.filter((row) => row.info.role === "assistant" && row.info.summary && row.info.finish === "stop"),
+      ).toHaveLength(1)
+      expect(
+        rows
+          .flatMap((row) => row.parts)
+          .filter((p) => p.type === "text" && p.metadata?.kind === "compaction_restoration"),
+      ).toHaveLength(1)
+    }).pipe(Effect.provide(TestLLMServer.layer), Effect.provide(httpApiLayer)),
+  30_000,
+)
+
+itCompaction.instance("T5 dirty checkpoints restart from original content and fork drops excluded anchors", () => {
+  const calls: string[] = []
+  const stub = llm(reply("fresh summary", (i) => calls.push(summaryInput(i))))
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    const source = yield* createUserMessage(chat.id, "original prefix 😀")
+    yield* createSummaryCompaction(chat.id)
+    const m = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+    const late = yield* createUserMessage(chat.id, "new after marker")
+    const marker = yield* progressiveMarker(chat.id, m.info.id)
+    const cp = {
+      head_end_message_id: source.id,
+      last_message_id: late.id,
+      last_char_offset: 1,
+      summary: "STALE_CHECKPOINT",
+      chunks_completed: 1,
+      effective_budget: 4096,
+      updated: Date.now(),
+    }
+    yield* sessions.updatePart({ ...marker, checkpoint: cp })
+    const fork = yield* sessions.fork({ sessionID: chat.id, messageID: late.id })
+    const forkPart = (yield* sessions.messages({ sessionID: fork.id }))
+      .flatMap((r) => r.parts)
+      .find((p) => p.type === "compaction")
+    expect(forkPart?.type).toBe("compaction")
+    expect(forkPart?.checkpoint).toBeUndefined()
+    expect(yield* runProgressive(chat.id, m.info.id)).toBe("continue")
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain("original prefix")
+    expect(calls[0]).not.toContain("STALE_CHECKPOINT")
+    expect(calls[0]).not.toContain("new after marker")
+  }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
+})
+
+for (const reduces of [true, false]) {
+  itCompaction.instance(`rolling summary gets one bounded recondensation (shrinks: ${reduces})`, () => {
+    const model = createModel({ context: 12000, output: 2000 })
+    let condensations = 0
+    const stub = llm((req) => {
+      const text = summaryInput(req)
+      if (text.startsWith("Condense this prior summary")) {
+        condensations++
+        return reply(reduces ? "compact prior" : "x".repeat(10500))(req)
+      }
+      // In the shrinking case the next intermediate result fills the same budget again.
+      return reply(reduces && condensations === 1 ? "x".repeat(10500) : "ordinary chunk summary")(req)
+    })
+    return Effect.gen(function* () {
+      const sessions = yield* SessionNs.Service
+      const chat = yield* sessions.create({})
+      const first = yield* createUserMessage(chat.id, "already folded")
+      if (reduces) yield* createUserMessage(chat.id, "next fact ".repeat(730))
+      const last = yield* createUserMessage(chat.id, reduces ? "last fact ".repeat(730) : "remaining facts")
+      yield* createSummaryCompaction(chat.id)
+      const mid = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!.info.id
+      const marker = yield* progressiveMarker(chat.id, mid)
+      yield* sessions.updatePart({
+        ...marker,
+        checkpoint: {
+          head_end_message_id: last.id,
+          last_message_id: first.id,
+          summary: "x".repeat(10500),
+          chunks_completed: 1,
+          effective_budget: 3700,
+          updated: 0,
+        },
+      })
+      expect(yield* runProgressive(chat.id, mid)).toBe(reduces ? "continue" : "stop")
+      expect(condensations).toBe(reduces ? 2 : 1)
+      const saved = yield* progressiveMarker(chat.id, mid)
+      if (reduces) {
+        expect(saved.checkpoint).toBeUndefined()
+        return
+      }
+      expect(saved.checkpoint?.chunks_completed).toBe(1)
+      expect(saved.exhausted?.reason).toBe(COMPACTION_EXHAUSTED_REASONS[3])
+      model.limit.context = 50_000
+      expect(yield* runProgressive(chat.id, mid)).toBe("continue")
+      expect(condensations).toBe(1)
+      expect((yield* progressiveMarker(chat.id, mid)).checkpoint).toBeUndefined()
+    }).pipe(
+      withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model }), config: cfg({ tail_turns: 0 }) }),
+    )
+  })
+}
+
+itCompaction.instance("T6 a persisted chunk limit stops before another provider request", () => {
+  const model = createModel({ context: 12000, output: 2000 })
+  let calls = 0
+  const stub = llm((input) => {
+    calls++
+    return reply("unexpected")(input)
+  })
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    const first = yield* createUserMessage(chat.id, "folded")
+    const last = yield* createUserMessage(chat.id, "remaining")
+    yield* createSummaryCompaction(chat.id)
+    const mid = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!.info.id
+    const marker = yield* progressiveMarker(chat.id, mid)
+    yield* sessions.updatePart({
+      ...marker,
+      checkpoint: {
+        head_end_message_id: last.id,
+        last_message_id: first.id,
+        summary: "prior",
+        chunks_completed: MAX_TOTAL_CHUNKS_PER_MARKER,
+        updated: Date.now(),
+      },
+    })
+    expect(yield* runProgressive(chat.id, mid)).toBe("stop")
+    expect(calls).toBe(0)
+    expect((yield* progressiveMarker(chat.id, mid)).exhausted?.reason).toBe(COMPACTION_EXHAUSTED_REASONS[4])
+    expect(yield* runProgressive(chat.id, mid)).toBe("stop")
+    expect(calls).toBe(0)
+    model.limit.context = 50000
+    expect(yield* runProgressive(chat.id, mid)).toBe("continue")
+    expect(calls).toBe(1)
+  }).pipe(
+    withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model }), config: cfg({ tail_turns: 0 }) }),
+  )
+})
+
+itCompaction.instance("T3 one legal below-target candidate can settle without progressive folding", () => {
+  const groups: number[] = []
+  const diagnostics: unknown[] = []
+  const stub = llm((input) => {
+    const n = Array.from(summaryInput(input).matchAll(/SMALL_GROUP_/g)).length
+    groups.push(n)
+    return n > 2 ? Stream.fail(new Error("Prompt exceeds max length")) : reply("shorter candidate accepted")(input)
+  })
+  return Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const chat = yield* sessions.create({})
+    for (let i = 0; i < 5; i++) yield* createUserMessage(chat.id, "SMALL_GROUP_" + i + "x".repeat(32000))
+    yield* createSummaryCompaction(chat.id)
+    const marker = (yield* sessions.messages({ sessionID: chat.id })).at(-1)!
+    expect(yield* runProgressive(chat.id, marker.info.id)).toBe("continue")
+    expect(groups).toEqual([4, 2])
+    expect(yield* retainedCount(chat.id)).toBe(3)
+    const candidates = diagnostics.filter((entry) => Array.isArray(entry) && entry[0] === "summary recovery candidate")
+    expect(candidates).toEqual([
+      ["summary recovery candidate", expect.objectContaining({ start: 3, verdict: COMPACTION_CANDIDATE_VERDICTS[1] })],
+      ["summary recovery candidate", expect.objectContaining({ start: 2, verdict: COMPACTION_CANDIDATE_VERDICTS[0] })],
+    ])
+    expect(diagnostics).toContainEqual([
+      "summary recovery complete",
+      {
+        markerID: marker.info.id,
+        mode: COMPACTION_RECOVERY_MODES[1],
+        chunksCompleted: 1,
+        headCount: 2,
+        retainedCount: 3,
+        mandatoryCount: 0,
+      },
+    ])
+  }).pipe(
+    withCompaction({
+      llm: stub.llmLayer,
+      provider: ProviderTest.fake({ model: createModel({ context: 1000000, output: 20000 }) }),
+      config: cfg({ tail_turns: 3 }),
+    }),
+    Effect.provide(
+      Logger.layer([
+        Logger.make((entry) => {
+          diagnostics.push(entry.message)
+        }),
+      ]),
+    ),
+  )
+})
+
+itCompaction.instance(
+  "T11 first working request after compaction replays the failed tail's completed tool",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* TestLLMServer
+      const dir = (yield* TestInstance).directory
+      const sessions = yield* SessionNs.Service
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            ...testProviderConfig(server.url),
+            model: "test/test-model",
+            compaction: { tail_turns: 1 },
+          }),
+        ),
+      )
+      const chat = yield* sessions.create({ title: "Pinned" })
+      const older = yield* createUserMessage(chat.id, "T11_OLDER_PREFIX")
+      yield* createAssistantMessage(chat.id, older.id, dir)
+      const recent = yield* createUserMessage(chat.id, "T11_RECENT_TURN")
+      const failed = yield* createAssistantMessage(chat.id, recent.id, dir)
+      yield* sessions.updateMessage({
+        ...failed,
+        finish: "length",
+        error: new SessionV1.OutputLengthError({}).toObject(),
+      })
+      const ids = { sessionID: chat.id, messageID: failed.id }
+      yield* sessions.updatePart({
+        ...ids,
+        type: "tool",
+        id: PartID.ascending(),
+        tool: "bash",
+        callID: "call_t11_completed",
+        state: {
+          status: "completed",
+          input: { command: "echo evidence" },
+          output: "T11_UNIQUE_RESULT",
+          title: "evidence",
+          metadata: {},
+          time: { start: 1, end: 2 },
+        },
+      })
+      yield* sessions.updatePart({
+        ...ids,
+        type: "reasoning",
+        id: PartID.ascending(),
+        text: "T11_PRIVATE_REASONING".repeat(2000),
+        time: { start: 3, end: 4 },
+      })
+
+      yield* server.text("T11_SUMMARY")
+      const post = (endpoint: string, body: unknown) =>
+        requestInDirectory(`/session/${chat.id}/${endpoint}`, dir, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      const summary = yield* post("summarize", { ...ref, auto: false })
+      expect(summary.status).toBe(200)
+      expect(yield* summary.json).toBe(true)
+      const first = yield* server.hits
+      expect(first).toHaveLength(1)
+      const prefix = JSON.stringify(first[0]!.body)
+      expect(prefix).toContain("T11_OLDER_PREFIX")
+      for (const marker of ["T11_RECENT_TURN", "T11_UNIQUE_RESULT", "T11_PRIVATE_REASONING"])
+        expect(prefix).not.toContain(marker)
+      const active = yield* MessageV2.filterCompactedEffect(chat.id)
+      expect(active[1]?.info).toMatchObject({ role: "assistant", summary: true, n: 2 })
+      expect(active.slice(2).map((row) => row.info.id)).toEqual([recent.id, failed.id])
+
+      yield* server.text("work resumed")
+      const response = yield* post("message", {
+        agent: "build",
+        model: ref,
+        parts: [{ type: "text", text: "Continue T11" }],
+      })
+      expect(response.status).toBe(200)
+      expect(yield* response.json).toMatchObject({ info: { role: "assistant", finish: "stop" } })
+      const hits = yield* server.hits
+      expect(hits).toHaveLength(2)
+      const body = hits[1]!.body
+      expect(body.messages).toContainEqual(
+        expect.objectContaining({
+          role: "assistant",
+          tool_calls: expect.arrayContaining([
+            expect.objectContaining({ id: "call_t11_completed", function: expect.objectContaining({ name: "bash" }) }),
+          ]),
+        }),
+      )
+      expect(body.messages).toContainEqual(
+        expect.objectContaining({ role: "tool", tool_call_id: "call_t11_completed", content: "T11_UNIQUE_RESULT" }),
+      )
+      expect(JSON.stringify(body)).toContain("T11_SUMMARY")
+      expect(JSON.stringify(body)).not.toContain("T11_PRIVATE_REASONING")
+    }).pipe(Effect.provide(TestLLMServer.layer), Effect.provide(httpApiLayer)),
+  30_000,
 )

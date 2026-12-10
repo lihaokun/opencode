@@ -192,11 +192,38 @@ export const AgentPart = Schema.Struct({
 }).annotate({ identifier: "AgentPart" })
 export type AgentPart = Types.DeepMutable<Schema.Schema.Type<typeof AgentPart>>
 
+export const CompactionCheckpoint = Schema.Struct({
+  head_end_message_id: MessageID,
+  last_message_id: MessageID,
+  last_char_offset: Schema.optional(NonNegativeInt),
+  summary: Schema.String,
+  chunks_completed: NonNegativeInt,
+  effective_budget: Schema.optional(NonNegativeInt),
+  updated: NonNegativeInt,
+}).annotate({ identifier: "CompactionCheckpoint" })
+
+export const CompactionExhaustedReason = Schema.Literals([
+  "mandatory-overflow",
+  "missing-anchor",
+  "no-progress",
+  "budget-unshrinkable",
+  "chunk-limit",
+])
+export const CompactionExhausted = Schema.Struct({
+  attempts: NonNegativeInt,
+  reason: CompactionExhaustedReason,
+  fingerprint: Schema.String,
+  message: Schema.String,
+  updated: NonNegativeInt,
+}).annotate({ identifier: "CompactionExhausted" })
+
 export const CompactionPart = Schema.Struct({
   ...partBase,
   type: Schema.Literal("compaction"),
   auto: Schema.Boolean,
   overflow: Schema.optional(Schema.Boolean),
+  checkpoint: Schema.optional(CompactionCheckpoint),
+  exhausted: Schema.optional(CompactionExhausted),
   tail_start_id: Schema.optional(MessageID), // legacy marker boundary
   fixed_input_tokens: Schema.optional(NonNegativeInt), // system and tool overhead of the rejected request
   protected_from: Schema.optional(MessageID), // oldest original input retained for the unfinished request
