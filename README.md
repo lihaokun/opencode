@@ -31,9 +31,9 @@ python .\fm-install.py
 | 从最新 `dev` 源码构建 | `python3 fm-install.py --mode build`       |
 | 查看全部选项          | `python3 fm-install.py --help`             |
 
-下载模式会自动选择平台、验证 SHA-256、安装 `opencode` 和 `rg`，并配置用户 PATH。默认目录为 `~/.opencode/bin`。源码模式还需要 Git、ripgrep、源码要求的 Bun 版本及原生构建依赖，见[源码构建](FORK_INSTALL.md#源码构建)。
+下载模式会自动选择平台、验证 SHA-256、安装 `fcode` 和 `rg`，并配置用户 PATH。默认目录为 `~/.fcode/bin`。源码模式还需要 Git、ripgrep、源码要求的 Bun 版本及原生构建依赖，见[源码构建](FORK_INSTALL.md#源码构建)。
 
-**所有安装模式默认关闭官方自动更新和 `opencode` / `opencode-go` 官方模型 provider**，保留自定义 provider、密钥及其他配置。这是全局默认值，项目或环境配置仍可能覆盖它。
+**所有安装模式默认关闭自动更新和 `opencode` / `opencode-go` 官方模型 provider**，保留自定义 provider、密钥及其他配置。这是全局默认值，项目或环境配置仍可能覆盖它；`fcode` 的自动更新只读本 fork 的 release，想开启可把 `autoupdate` 改为 `true`。
 
 支持 macOS、Linux 的 x64 / arm64 和 Windows x64；Linux 要求 glibc，x64 发布包要求 AVX2。平台限制和手动安装见[完整安装说明](FORK_INSTALL.md)。
 
@@ -42,12 +42,14 @@ python .\fm-install.py
 安装完成后**重开终端**，确认版本并进入项目：
 
 ```bash
-opencode --version
+fcode --version
 cd /path/to/your/project
-opencode
+fcode
 ```
 
-首次使用可在 TUI 输入 `/connect` 连接自己的模型 provider；已有 provider 配置会保留。版本号应包含 `fmv`；源码构建显示 `0.0.0-source.g<提交>`。
+首次使用可在 TUI 输入 `/connect` 连接自己的模型 provider。版本号应包含 `fmv`；源码构建显示 `0.0.0-source.g<提交>`。
+
+从改名前的 fork 版本（二进制叫 `opencode`）升级：**不要**运行 `opencode upgrade`，直接用上面的安装器；迁移会话历史和配置的步骤见 [FORK_INSTALL.md](FORK_INSTALL.md)。
 
 **升级也使用同一安装脚本**：重新下载脚本，再按所需通道运行。不要用 `opencode upgrade`、官方安装脚本或 `npm i -g opencode-ai` 更新这个 fork，它们仍指向上游。
 

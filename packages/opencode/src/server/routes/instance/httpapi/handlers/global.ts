@@ -94,7 +94,9 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
           { status: 400 },
         )
       }
-      const target = ctx.payload.target
+      // Callers may send the tag with its leading v (the TUI shows "v<version>");
+      // the schema's semver check accepts both forms, the URL builder wants the bare version.
+      const target = ctx.payload.target.replace(/^v/, "")
       const result = yield* installation.upgrade(method, target).pipe(
         Effect.as({ success: true as const, version: target }),
         Effect.catch((err) =>

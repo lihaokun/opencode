@@ -19,10 +19,13 @@ const options = {
     describe: "enable mDNS service discovery (defaults hostname to 0.0.0.0)",
     default: false,
   },
+  // No yargs default: resolveNetworkOptionsNoConfig falls back to this
+  // option's value when neither flag nor config sets it, which used to pin
+  // the domain to opencode.local and make server/mdns.ts's own fallback
+  // unreachable (review round 2, P1-4).
   "mdns-domain": {
     type: "string" as const,
-    describe: "custom domain name for mDNS service (default: opencode.local)",
-    default: "opencode.local",
+    describe: "custom domain name for mDNS service (default: fcode.local)",
   },
   cors: {
     type: "string" as const,
@@ -65,7 +68,11 @@ export function resolveNetworkOptionsNoConfig(args: NetworkOptions, config?: Con
   const mdnsExplicitlySet = hasBooleanArg("--mdns")
   const mdnsDomainExplicitlySet = hasArg("--mdns-domain")
   const mdns = mdnsExplicitlySet ? args.mdns : (config?.server?.mdns ?? args.mdns)
-  const mdnsDomain = mdnsDomainExplicitlySet ? args["mdns-domain"] : (config?.server?.mdnsDomain ?? args["mdns-domain"])
+  // An explicitly empty --mdns-domain ("") is treated as unset so the default
+  // from server/mdns.ts applies; otherwise `""` would be advertised as the
+  // host while the banner prints an empty name (independent audit L3).
+  const mdnsDomainArg = args["mdns-domain"]?.trim() || undefined
+  const mdnsDomain = mdnsDomainExplicitlySet ? mdnsDomainArg : config?.server?.mdnsDomain || mdnsDomainArg
   const port = portExplicitlySet ? args.port : (config?.server?.port ?? args.port)
   const hostname = hostnameExplicitlySet
     ? args.hostname

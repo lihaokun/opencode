@@ -40,7 +40,7 @@ class InstallerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             with patch.object(installer.Path, "home", return_value=directory), patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "SHELL": "/usr/bin/fish"}):
-                self.assertEqual(installer.arguments([]).config_dir, directory / ".config/opencode")
+                self.assertEqual(installer.arguments([]).config_dir, directory / ".config/fcode")
                 if os.name != "nt":
                     installer.configure_path(directory / "bin")
                     self.assertTrue((directory / ".config/fish/config.fish").is_file())
@@ -143,7 +143,7 @@ class InstallerTest(unittest.TestCase):
             self.assertIs(json.loads(original.read_text())["autoupdate"], False)
 
     def test_archives_and_checksum(self):
-        for key in ("opencode-linux-x64", "opencode-darwin-arm64", "opencode-windows-x64"):
+        for key in ("fcode-linux-x64", "fcode-darwin-arm64", "fcode-windows-x64"):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 archive = self.archive(directory, key)
@@ -160,7 +160,7 @@ class InstallerTest(unittest.TestCase):
 
                 with patch.object(installer, "fetch", side_effect=fetch):
                     files = installer.download_release({"assets": assets}, key, directory)
-                    self.assertEqual([file.read_bytes() for file in files], [b"opencode binary", b"rg binary"])
+                    self.assertEqual([file.read_bytes() for file in files], [b"fcode binary", b"rg binary"])
                     digest = "0" * 64
                     with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
                         installer.download_release({"assets": assets}, key, directory)
@@ -171,20 +171,20 @@ class InstallerTest(unittest.TestCase):
         archive = directory / (key + (".zip" if windows else ".tar.gz"))
         if windows:
             with zipfile.ZipFile(archive, "w") as bundle:
-                for name in ("opencode", "rg"):
+                for name in ("fcode", "rg"):
                     item = zipfile.ZipInfo(f"{key}/bin/{name}.exe")
-                    if invalid == "link" and name == "opencode":
+                    if invalid == "link" and name == "fcode":
                         item.create_system = 3
                         item.external_attr = 0o120777 << 16
                     bundle.writestr(item, f"{name} binary")
                 bundle.writestr("../../escape", "must not extract")
         else:
             with tarfile.open(archive, "w:gz") as bundle:
-                for name in ("opencode", "rg"):
+                for name in ("fcode", "rg"):
                     data = f"{name} binary".encode()
                     item = tarfile.TarInfo(f"{key}/bin/{name}")
                     item.size = len(data)
-                    if invalid == "link" and name == "opencode":
+                    if invalid == "link" and name == "fcode":
                         item.type = tarfile.SYMTYPE
                         item.linkname = "../../escape"
                     bundle.addfile(item, io.BytesIO(data))
@@ -193,7 +193,7 @@ class InstallerTest(unittest.TestCase):
         return archive
 
     def test_reject_links_and_missing_members(self):
-        for key in ("opencode-linux-x64", "opencode-windows-x64"):
+        for key in ("fcode-linux-x64", "fcode-windows-x64"):
             with tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 archive = self.archive(directory, key, "link")
@@ -205,10 +205,10 @@ class InstallerTest(unittest.TestCase):
     def test_install_and_rollback(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            binary = directory / "staging" / "opencode"
+            binary = directory / "staging" / "fcode"
             binary.parent.mkdir()
             binary.write_bytes(b"new binary")
-            target = directory / "install" / "opencode"
+            target = directory / "install" / "fcode"
             target.parent.mkdir()
             target.write_bytes(b"old binary")
             config = directory / "config.json"
@@ -235,7 +235,7 @@ class InstallerTest(unittest.TestCase):
             source = directory / "checkout with spaces"
             source.mkdir()
             (source / "package.json").write_text('{"packageManager":"bun@1.4.4"}')
-            binary = source / "packages/opencode/dist/opencode-linux-x64/bin/opencode"
+            binary = source / "packages/opencode/dist/fcode-linux-x64/bin/fcode"
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b"compiled fork")
             rg = directory / "existing-rg"
@@ -260,7 +260,7 @@ class InstallerTest(unittest.TestCase):
         for mode in installer.MODES:
             with tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
-                binaries = [directory / "opencode", directory / "rg"]
+                binaries = [directory / "fcode", directory / "rg"]
                 for binary in binaries:
                     binary.write_bytes(b"staged")
                 args = ["--mode", mode, "--install-dir", str(directory / "bin"),
@@ -268,27 +268,27 @@ class InstallerTest(unittest.TestCase):
                 with patch.object(installer, "build_source", return_value=(binaries, "1.2.3-fmv2")), \
                      patch.object(installer, "get_release", return_value={"tag_name": "v1.2.3-fmv2"}), \
                      patch.object(installer, "download_release", return_value=binaries), \
-                     patch.object(installer, "platform_key", return_value="opencode-linux-x64"), \
+                     patch.object(installer, "platform_key", return_value="fcode-linux-x64"), \
                      patch.object(installer, "run", side_effect=["1.2.3-fmv2", "rg 15.1"]), \
                      patch.object(installer, "configure_path") as path, contextlib.redirect_stdout(io.StringIO()):
                     installer.main(args)
                     path.assert_not_called()
                 config = json.loads((directory / "config/opencode.json").read_text())
                 self.assertEqual(config, {"autoupdate": False, "disabled_providers": ["opencode", "opencode-go"]})
-                self.assertEqual((directory / "bin/opencode").read_bytes(), b"staged")
+                self.assertEqual((directory / "bin/fcode").read_bytes(), b"staged")
 
     def test_preparation_and_version_failures_leave_install_unchanged(self):
         for failure in ("download", "build", "version"):
             with tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
-                binary = directory / "bin/opencode"
+                binary = directory / "bin/fcode"
                 binary.parent.mkdir()
                 binary.write_bytes(b"old executable")
                 config = directory / "config/opencode.json"
                 config.parent.mkdir()
                 config.write_bytes(b'{"autoupdate":true}')
                 with patch.object(installer, "get_release", return_value={"tag_name": "v1.2.3-fmv2"}), \
-                     patch.object(installer, "platform_key", return_value="opencode-linux-x64"), \
+                     patch.object(installer, "platform_key", return_value="fcode-linux-x64"), \
                      patch.object(installer, "build_source", side_effect=ValueError("build failed")), \
                      patch.object(installer, "download_release", side_effect=ValueError("download failed") if failure == "download" else None,
                                   return_value=[binary, binary]), \

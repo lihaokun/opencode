@@ -35,7 +35,14 @@ describe("opencode acp initialize/auth subprocess", () => {
         const initialized = yield* initialize(acp)
 
         expect(initialized.authMethods?.[0]?.id).toBe("opencode-login")
-        expect(initialized.authMethods?.[0]?._meta?.["terminal-auth"]).toBeDefined()
+        // Independent audit R-11 (decision D-E): a client honouring terminal-auth
+        // runs this command — it must be this binary, not the official
+        // `opencode`. The agent name / auth method id stay the identity
+        // contract (pinned above and below).
+        expect(initialized.authMethods?.[0]?._meta?.["terminal-auth"]).toMatchObject({
+          command: "fcode",
+          args: ["auth", "login"],
+        })
         expect(yield* acp.request<AuthenticateResponse>("authenticate", { methodId: "opencode-login" })).toMatchObject({
           result: {},
         })

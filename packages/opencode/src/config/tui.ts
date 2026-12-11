@@ -16,7 +16,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CurrentWorkingDirectory } from "./tui-cwd"
 import { ConfigPlugin } from "@/config/plugin"
 import { TuiKeybind } from "@opencode-ai/tui/config/keybind"
-import { InstallationLocal, InstallationVersion } from "@opencode-ai/core/installation/version"
+import { InstallationLocal, PluginSdkVersion } from "@opencode-ai/core/installation/version"
 import { makeRuntime } from "@opencode-ai/core/effect/runtime"
 import { Filesystem } from "@/util/filesystem"
 import { ConfigVariable } from "@/config/variable"
@@ -221,7 +221,12 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
   return {
     config: result,
     pluginOrigins: acc.plugin_origins,
-    dirs: result.plugin?.length ? dirs : [],
+    // The global config dir is a plugin source too (step 1 above), so it is
+    // an install candidate like the project dirs — the server-side gate
+    // covers it, and without it a path plugin declared only in
+    // ~/.config/fcode/tui.json never got the SDK in a TUI process
+    // (independent audit R-7 / decision D-J). The gate still decides.
+    dirs: result.plugin?.length ? unique([Global.Path.config, ...dirs]) : [],
   }
 })
 
@@ -231,15 +236,21 @@ const layer = Layer.effect(
     const directory = yield* CurrentWorkingDirectory
     const npm = yield* Npm.Service
     const data = yield* loadState({ directory })
+    // The TUI loads only the plugins its tui.json files declare (never the
+    // files auto-discovered under `.opencode/plugin(s)` — those are the
+    // server's), so the SDK goes to exactly the directories a declared plugin
+    // FILE lives in (#67; review round 2, P2-2b). Same predicate as the
+    // server-side gate, ConfigPlugin.pluginFileUnder.
+    const installDirs = data.dirs.filter((dir) => ConfigPlugin.pluginFileUnder(dir, data.pluginOrigins))
     const deps = yield* Effect.forEach(
-      data.dirs,
+      installDirs,
       (dir) =>
         npm
           .install(dir, {
             add: [
               {
                 name: "@opencode-ai/plugin",
-                version: InstallationLocal ? undefined : InstallationVersion,
+                version: InstallationLocal ? undefined : PluginSdkVersion,
               },
             ],
           })
