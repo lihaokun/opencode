@@ -64,6 +64,7 @@ describe("fcode branding", () => {
     "component/error-component.tsx",
     "component/dialog-status.tsx",
     "routes/session/permission.tsx",
+    "routes/session/sidebar.tsx",
     "util/error.ts",
     "util/presentation.ts",
     "feature-plugins/home/tips-view.tsx",
@@ -71,9 +72,10 @@ describe("fcode branding", () => {
   ]) {
     test(`${file} keeps the fork name in user-facing text`, () => {
       const source = read("../../tui/src", file)
-      expect(source).toContain("fcode")
+      expect(source.includes("fcode") || /<b>f<\/b>[\s\S]*?<b>code<\/b>/.test(source)).toBe(true)
       // Provider names and the GitHub /opencode command belong to upstream.
       expect(source).not.toMatch(/\bOpenCode\b(?! (?:Zen|Go)\b)|(?<!\/)\bopencode\s|~\/\.config\/opencode|OC \| /)
+      expect(source).not.toMatch(/<b>\s*Open\s*<\/b>[\s\S]*?<b>\s*Code\s*<\/b>/i)
       expect(source).not.toContain('DEFAULT_TITLE = "opencode"')
     })
   }

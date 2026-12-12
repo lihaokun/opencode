@@ -600,10 +600,10 @@ R-1/R-2/R-3 的复现即审查方式本身：R-1 用 `fs.promises.mkdtemp` 钩�
 | 范围 | 修复与回归检查 |
 |---|---|
 | C1、C2、C7 · #67 | 自定义工具可独立触发 SDK 安装。组织配置、托管目录与 macOS 偏好全部合并后再检查插件来源。服务端和 TUI 按规范化路径去重，根目录也能正确匹配。两种构建均注入插件包版本。 |
-| C3、C8 · #66 | 本地 MCP 识别 `fcode` 和 `opencode` 的命令名与安装路径。卸载时整块移除缩进的 PATH 配置，保留相似目录、独立注释和原有换行。 |
+| C3、C8 · #66 | 本地 MCP 识别 `fcode` 和 `opencode` 的命令名与安装路径（且置于 `mcp.environment` 之前，保留显式用户覆盖优先）。卸载时整块移除缩进的 PATH 配置，保留相似目录、独立注释和原有换行。 |
 | C4、C6、C9、C10 · #65 | 指定目标跳过 `latest()`。稳定版响应校验标签和渠道，无参数升级拒绝跨渠道。先校验原始版本再移除一个 `v`，重复前缀在下载前被拒绝。HTTP 非法输入返回 400，成功返回规范化版本。 |
 | C5、P2 · #65 | 传输失败、停滞或中断时先关闭写入器再删除文件。Linux 测试核对文件描述符与 staging 清理。发布元数据和校验文件正文各限时 30 秒。macOS 与 Windows 锁键统一折叠大小写，Windows 替换窗口保护旧程序。 |
-| Part 2 · L1–L4 | CLI、TUI 和会话结束页共用四行 24 列 `fcode` 字标，`--mini` 进出均显示 F。更新终端标题、通知、错误、权限及命令提示。保留 ACP 身份、配置文件名、声音包 ID、上游服务和 Go 图案。 |
+| Part 2 · L1–L4 | CLI、TUI 和会话结束页共用四行 24 列 `fcode` 字标，`--mini` 进出均显示 F。更新终端标题、通知、错误、权限、命令提示以及侧边栏底部 `fcode` 双色标识（`sidebar/footer.tsx` 与 `routes/session/sidebar.tsx`）。保留 ACP 身份、配置文件名、声音包 ID、上游服务和 Go 图案。 |
 
 `./packages/sdk/js/script/build.ts` 成功，仅更新旧版 SDK 的 `ServerConfig` 描述。生成器报告 `@hey-api/sdk` 的 `instance` 选项已弃用。`packages/client` 中 `bun run generate` 成功且没有跟踪文件变化。client、core、tui、opencode 四个包的 `bun typecheck` 均以 0 退出。
 
