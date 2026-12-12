@@ -52,7 +52,6 @@ try {
 } catch (error) {
   uncaught = String(error)
 }
-// prompts' outro leaves a trailing blank line; the record must be the last
-// non-empty line the test parses, so write it on its own line after a flush.
+// Let both pipes flush on natural exit. process.exit() can discard the
+// prompts and the final JSON record when Bun is writing to a pipe.
 process.stdout.write(JSON.stringify({ calls, uncaught: uncaught ?? null }) + "\n")
-process.exit(0)

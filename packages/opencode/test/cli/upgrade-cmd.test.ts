@@ -26,7 +26,7 @@ async function run(options: { latestFails?: boolean; latest?: string; version?: 
       FCODE_PROBE_LATEST_FAILS: options.latestFails ? "1" : "",
       FCODE_PROBE_LATEST: options.latest ?? "1.18.31-fmv9",
       FCODE_PROBE_VERSION: options.version ?? "1.18.31-fmv8",
-      FCODE_PROBE_TARGET: options.target ?? "",
+      FCODE_PROBE_TARGET: options.target,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -70,7 +70,7 @@ describe("cli/cmd/upgrade (manual command)", () => {
 
   test("a running version newer than latest is not called 'already installed'", async () => {
     // A beta running version looks up the beta channel (the stub answers both).
-    const result = await run({ version: "1.18.31-fmv9-beta.1", latest: "1.18.31-fmv8" })
+    const result = await run({ version: "1.18.31-fmv9-beta.1", latest: "1.18.31-fmv8-beta.1" })
     expect(result.uncaught).toBeUndefined()
     expect(result.calls).toEqual(["method", "latest:beta"])
     expect(result.stderr + result.stdout).toContain("newer than the latest release")
@@ -86,9 +86,29 @@ describe("cli/cmd/upgrade (manual command)", () => {
   test("an explicit target is installed as given (downgrade allowed), its v prefix stripped", async () => {
     const result = await run({ version: "1.18.31-fmv9", latest: "1.18.31-fmv9", target: "v1.18.31-fmv2.1" })
     expect(result.uncaught).toBeUndefined()
-    // latest() is still consulted (the running version is a stable here, so
-    // the stable channel); the explicit target wins and is installed as given.
-    expect(result.calls).toEqual(["method", "latest:stable", "upgrade:curl:1.18.31-fmv2.1"])
+    expect(result.calls).toEqual(["method", "upgrade:curl:1.18.31-fmv2.1"])
+  })
+
+  test("an explicit channel switch succeeds with one outro even when latest would fail", async () => {
+    const result = await run({ target: "1.18.31-fmv3-beta.1", latestFails: true })
+    expect(result.uncaught).toBeUndefined()
+    expect(result.calls).toEqual(["method", "upgrade:curl:1.18.31-fmv3-beta.1"])
+    expect((result.stdout + result.stderr).match(/\bDone\b/g)).toHaveLength(1)
+  })
+
+  test("rejects a double v without looking up or downloading a release", async () => {
+    const result = await run({ target: "vv1.18.31-fmv2.1" })
+    expect(result.uncaught).toBeUndefined()
+    expect(result.calls).toEqual(["method"])
+    expect(result.stdout + result.stderr).toContain("unknown version format: vv1.18.31-fmv2.1")
+  })
+
+  test("skips a latest response from another channel", async () => {
+    const result = await run({ version: "1.18.31-fmv8", latest: "1.18.31-fmv9-beta.1" })
+    expect(result.uncaught).toBeUndefined()
+    expect(result.calls).toEqual(["method", "latest:stable"])
+    expect(result.stdout + result.stderr).toContain("expected a stable release, received beta")
+    expect((result.stdout + result.stderr).match(/\bDone\b/g)).toHaveLength(1)
   })
 
   test("the exact running version is skipped as already installed", async () => {

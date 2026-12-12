@@ -1,13 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
-import * as TestClock from "effect/testing/TestClock"
-import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
+import { TestClock } from "effect/testing"
 import { Installation } from "../../src/installation"
-import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { testEffect } from "../lib/effect"
 import { createHash } from "crypto"
 import { crc32, gzipSync } from "zlib"
@@ -16,38 +13,9 @@ import os from "os"
 import path from "path"
 import { Flock } from "@opencode-ai/core/util/flock"
 
-const encoder = new TextEncoder()
-
 function mockHttpClient(handler: (request: HttpClientRequest.HttpClientRequest) => Response) {
   const client = HttpClient.make((request) => Effect.succeed(HttpClientResponse.fromWeb(request, handler(request))))
   return Layer.succeed(HttpClient.HttpClient, client)
-}
-
-function mockSpawner(
-  handler: (cmd: string, args: readonly string[]) => string | { code: number; stdout?: string; stderr?: string } = () =>
-    "",
-) {
-  const spawner = ChildProcessSpawner.make((command) => {
-    const std = ChildProcess.isStandardCommand(command) ? command : undefined
-    const result = handler(std?.command ?? "", std?.args ?? [])
-    const output = typeof result === "string" ? { code: 0, stdout: result, stderr: "" } : result
-    return Effect.succeed(
-      ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(0),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(output.code)),
-        isRunning: Effect.succeed(false),
-        kill: () => Effect.void,
-        stdin: { [Symbol.for("effect/Sink/TypeId")]: Symbol.for("effect/Sink/TypeId") } as any,
-        stdout: output.stdout ? Stream.make(encoder.encode(output.stdout)) : Stream.empty,
-        stderr: output.stderr ? Stream.make(encoder.encode(output.stderr)) : Stream.empty,
-        all: Stream.empty,
-        getInputFd: () => ({ [Symbol.for("effect/Sink/TypeId")]: Symbol.for("effect/Sink/TypeId") }) as any,
-        getOutputFd: () => Stream.empty,
-        unref: Effect.succeed(Effect.void),
-      }),
-    )
-  })
-  return Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)
 }
 
 function jsonResponse(body: unknown) {
@@ -69,7 +37,6 @@ function fakeReleaseHandler(options: {
   extraTopDir?: string
   uppercaseHash?: boolean
   duplicateSums?: boolean
-  stallAfterChunk?: boolean
 }) {
   // Same mapping as the production assetName(): darwin / windows / linux.
   const platform = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux"
@@ -102,16 +69,6 @@ function fakeReleaseHandler(options: {
   return (request: HttpClientRequest.HttpClientRequest) => {
     const url = request.url
     if (url.endsWith(`/${name}`)) {
-      if (options.stallAfterChunk) {
-        // One chunk, then the body never ends: exercises the idle timeout.
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(body.slice(0, 64))
-            // never closed
-          },
-        })
-        return new Response(stream)
-      }
       return new Response(body)
     }
     if (url.endsWith("/sha256sums.txt")) {
@@ -200,15 +157,28 @@ function platformEffect<R, E>(layer: Layer.Layer<R, E>, run: boolean) {
 }
 
 function testLayer(httpHandler: (request: HttpClientRequest.HttpClientRequest) => Response) {
-  const spawnerNode = makeGlobalNode({
-    service: ChildProcessSpawner.ChildProcessSpawner,
-    layer: mockSpawner(),
-    deps: [],
-  })
-  return LayerNode.compile(Installation.node, [
-    [httpClient, mockHttpClient(httpHandler)],
-    [CrossSpawnSpawner.node, spawnerNode],
-  ])
+  return LayerNode.compile(Installation.node, [[httpClient, mockHttpClient(httpHandler)]])
+}
+
+// The next pull signals that the first chunk was consumed. No real-time
+// sleep is needed to synchronize the test clock with the download.
+function pendingBody() {
+  const ready = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+  const response = () =>
+    new Response(
+      new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            controller.enqueue(new Uint8Array(64 * 1024))
+          },
+          pull(controller) {
+            ready.resolve(controller)
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+    )
+  return { response, ready: Effect.promise(() => ready.promise) }
 }
 
 // Points process.execPath at <tmpdir>/fcode(.exe) so upgrade() treats the
@@ -219,9 +189,15 @@ function withBinDir() {
   fs.writeFileSync(live, "#!/bin/sh\necho old\n", { mode: 0o755 })
   const original = process.execPath
   Object.defineProperty(process, "execPath", { value: live, configurable: true })
+  const restore = () => Object.defineProperty(process, "execPath", { value: original, configurable: true })
   return {
     dir: binDir,
-    restore: () => Object.defineProperty(process, "execPath", { value: original, configurable: true }),
+    restore,
+    cleanup: () =>
+      Effect.sync(() => {
+        restore()
+        fs.rmSync(binDir, { recursive: true, force: true })
+      }),
   }
 }
 
@@ -263,6 +239,30 @@ describe("installation", () => {
         }),
     )
 
+    for (const tag of ["v1.18.31-fmv3-beta.1", "v1.2.3", "vv1.18.31-fmv2.1"]) {
+      testEffect(testLayer(() => jsonResponse({ tag_name: tag }))).effect(`stable rejects ${tag}`, () =>
+        Effect.gen(function* () {
+          const error = yield* Effect.flip(Installation.use.latest("stable"))
+          expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+          expect(error.stderr).toContain(`not a stable fork release: ${tag}`)
+        }),
+      )
+    }
+
+    for (const channel of ["stable", "beta"] as const) {
+      const body = pendingBody()
+      testEffect(testLayer(body.response)).effect(`times out stalled ${channel} metadata`, () =>
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkScoped(Effect.flip(Installation.use.latest(channel)))
+          yield* body.ready
+          yield* TestClock.adjust("31 seconds")
+          const error = yield* Fiber.join(fiber)
+          expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+          expect(error.stderr).toContain("cannot read releases")
+        }),
+      )
+    }
+
     const betaReleases = [
       { tag_name: "v1.18.31-fmv3-beta.16", prerelease: true, draft: false },
       // Legacy shape: prerelease flag missing but the tag is a beta — grammar wins.
@@ -291,6 +291,39 @@ describe("installation", () => {
   })
 
   describe("upgrade", () => {
+    const requests: string[] = []
+    testEffect(
+      testLayer((request) => {
+        requests.push(request.url)
+        return new Response("unexpected request", { status: 404 })
+      }),
+    ).effect("rejects a second leading v before any HTTP request", () =>
+      Effect.gen(function* () {
+        const bin = withBinDir()
+        yield* Effect.addFinalizer(bin.cleanup)
+        const error = yield* Effect.flip(Installation.use.upgrade("curl", "vv1.18.31-fmv2.1"))
+        expect(error.stderr).toContain("unknown version format: vv1.18.31-fmv2.1")
+        expect(requests).toEqual([])
+      }),
+    )
+
+    const sums = pendingBody()
+    testEffect(
+      testLayer((request) => (request.url.endsWith("/sha256sums.txt") ? sums.response() : new Response("asset"))),
+    ).effect("times out stalled checksums and releases staging", () =>
+      Effect.gen(function* () {
+        const bin = withBinDir()
+        yield* Effect.addFinalizer(bin.cleanup)
+        const fiber = yield* Effect.forkScoped(Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1")))
+        yield* sums.ready
+        yield* TestClock.adjust("31 seconds")
+        const error = yield* Fiber.join(fiber)
+        expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+        expect(error.stderr).toContain("cannot download sha256sums.txt")
+        expect(fs.readdirSync(bin.dir)).toEqual([path.basename(process.execPath)])
+      }),
+    )
+
     testEffect(
       testLayer((request) => {
         // 200 with no line for our asset: the sums file exists but the asset
@@ -489,8 +522,8 @@ describe("installation", () => {
 
     // The happy path: download → verify → extract → replace → chmod. This is
     // the most destructive chain in the module, so it gets a durable oracle:
-    // a live binary is replaced by the fake release's contents, rg and
-    // package.json land beside it, executability is (re)asserted, and the
+    // a live binary is replaced by the fake release's contents, rg lands
+    // beside it, executability is (re)asserted, and the
     // staging directory is gone. Runs on every platform CI covers (win32
     // included — the extract path differs there); the .old parking is
     // exercised on win32 and its residue asserted platform-conditionally below.
@@ -596,15 +629,16 @@ describe("installation (review round 2)", () => {
         // Batch 5 added the folding on the product side only — the windows
         // shard caught the test holding a different lock.
         const lease = yield* Effect.promise(() => Flock.acquire(`upgrade:${Installation.upgradeLockKey(binDir)}`))
-        // Fork inside the test runtime so the upgrade has the same context
-        // production code gets (Flock.effect carries a span).
-        const fiber = yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1").pipe(Effect.forkScoped)
-        // Give the upgrade plenty of time to reach (and block on) the lock.
-        yield* Effect.sleep("300 millis")
         const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
-        expect(fs.readFileSync(path.join(binDir, executable)).toString()).toContain("echo old")
-        expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
-        yield* Effect.promise(() => lease.release())
+        const fiber = yield* Installation.use.upgrade("curl", "1.18.31-fmv2.1").pipe(Effect.forkScoped)
+        try {
+          // Check that the lock excludes even staging during the hold.
+          yield* Effect.sleep("300 millis")
+          expect(fs.readFileSync(path.join(binDir, executable)).toString()).toContain("echo old")
+          expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
+        } finally {
+          yield* Effect.promise(() => lease.release())
+        }
         const joined = yield* Fiber.await(fiber).pipe(Effect.timeout("5 seconds"), Effect.exit)
         if (Exit.isFailure(joined)) throw new Error(`upgrade fiber did not finish: ${String(joined).slice(0, 200)}`)
         if (Exit.isFailure(joined.value)) throw new Error(`upgrade failed: ${String(joined.value).slice(0, 200)}`)
@@ -672,34 +706,47 @@ describe("installation (review round 2)", () => {
       }),
   )
 
-  // P1-7: a stream that breaks midway must report the stream error, delete the
-  // partial file, and not finalize the writer. The handler below serves a
-  // body that throws after the first chunk.
-  testEffect(
-    testLayer((request) => {
-      if (request.url.includes("sha256sums.txt")) return new Response(`${"ab".repeat(32)}  ${fakeAssetName()}\n`)
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new Uint8Array(64 * 1024))
-            controller.error(new Error("connection reset mid-body"))
-          },
-        }),
-      )
-    }),
-  ).effect("a broken download stream is reported and the partial file removed", () =>
-    Effect.gen(function* () {
-      const { dir: binDir, restore } = withBinDir()
-      try {
-        const error = yield* Effect.flip(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
-        expect(error.stderr).toContain("download failed")
-        expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
-      } finally {
-        restore()
-        fs.rmSync(binDir, { recursive: true, force: true })
-      }
-    }),
-  )
+  for (const mode of ["broken", "stalled", "interrupted"]) {
+    const body = pendingBody()
+    testEffect(testLayer(body.response)).effect(`closes the ${mode} download and removes staging`, () =>
+      Effect.gen(function* () {
+        const bin = withBinDir()
+        yield* Effect.addFinalizer(bin.cleanup)
+        const fiber = yield* Effect.forkScoped(Installation.use.upgrade("curl", "1.18.31-fmv2.1"))
+        const controller = yield* body.ready
+        const staging = fs.readdirSync(bin.dir).find((name) => name.startsWith(".staging-"))
+        if (!staging) throw new Error("missing staging directory")
+        const dest = path.join(bin.dir, staging, fakeAssetName())
+        const partial = fs.statSync(dest)
+        // Unix can unlink an open file. Compare the inode even after unlink
+        // so that a successful recursive rm cannot hide a leaked FileSink.
+        const open = () =>
+          fs.readdirSync("/proc/self/fd").some((fd) => {
+            const stat = fs.statSync(`/proc/self/fd/${fd}`, { throwIfNoEntry: false })
+            return stat?.dev === partial.dev && stat.ino === partial.ino
+          })
+        if (process.platform === "linux") expect(open()).toBe(true)
+        if (mode === "stalled") yield* TestClock.adjust("61 seconds")
+        if (mode === "broken") controller.error(new Error("connection reset mid-body"))
+        if (mode === "interrupted") yield* Fiber.interrupt(fiber)
+        const outcome = yield* Fiber.await(fiber)
+        if (Exit.isSuccess(outcome)) throw new Error("upgrade unexpectedly succeeded")
+        if (mode === "interrupted") expect(Cause.hasInterrupts(outcome.cause)).toBe(true)
+        if (mode !== "interrupted") {
+          const error = Cause.squash(outcome.cause)
+          expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
+          if (error instanceof Installation.UpgradeFailedError) {
+            expect(error.stderr).toContain("download failed")
+            if (mode === "stalled") expect(error.stderr).toContain("download stalled")
+          }
+        }
+        expect(fs.readFileSync(process.execPath, "utf8")).toContain("echo old")
+        expect(fs.existsSync(dest)).toBe(false)
+        expect(fs.readdirSync(bin.dir)).toEqual([path.basename(process.execPath)])
+        if (process.platform === "linux") expect(open()).toBe(false)
+      }),
+    )
+  }
 
   // D-4: start-up recovery. A previous upgrade parked the exe and could not
   // put the new one in place, so only the .old remains; the next upgrade
@@ -778,13 +825,16 @@ describe("installation (review round 2)", () => {
   // the park itself.
   test("D-4 rollback branch is guarded to win32 and the recovery restores .old first (unix: no park, .old untouched)", () => {
     const src = fs.readFileSync(path.join(import.meta.dir, "..", "..", "src", "installation", "index.ts"), "utf8")
-    expect(src).toContain('process.platform === "win32"')
-    // Independent audit R-3: pin the ORDER and the control flow, not just the
-    // presence of the recovery rename — the original P1-8a bug deleted .old
-    // unconditionally and every regex above still matched that version.
-    expect(src).toMatch(/if \(yield\* liveExists\(\)\) \{\s*yield\* attempt\(\(\) => fs\.rm\(parked/)
-    expect(src).toMatch(/\} else if \(yield\* parkedExists\(\)\) \{[\s\S]{0,300}fs\.rename\(parked, live\)/)
+    expect(src).toMatch(/process\.platform === "win32" && to === live\s*\? replaceWindowsExecutable\(live, replace\)/)
+    expect(src).toMatch(
+      /const present = yield\* exists\(live\)\s*if \(present\) yield\* attempt\(\(\) => fs\.rm\(parked/,
+    )
+    expect(src).toMatch(
+      /if \(!present && \(yield\* exists\(parked\)\)\) yield\* restore[\s\S]{0,200}fs\.rename\(live, parked\)/,
+    )
     expect(src).toMatch(/restore = Effect\.tryPromise\(\(\) => fs\.rename\(parked, live\)\)/)
+    expect(src).toMatch(/Effect\.exit\(replace\)[\s\S]{0,150}yield\* restore/)
+    expect(src).toMatch(/Effect\.uninterruptible,\s*Effect\.onInterrupt\([\s\S]{0,150}restore/)
     // The lock's timeout is a Die inside Flock.effect (a rejected promise in
     // Effect.promise); it is converted with Effect.exit + Cause.squash, not
     // mapError (which never sees defects). Not driven end-to-end here: the
@@ -812,56 +862,11 @@ describe("installation (review round 2)", () => {
     }),
   )
 
-  // Independent audit L8: the 30s request timeout covers the headers only; a
-  // body that stalls after the first chunk must fail on the idle timeout,
-  // report it, clean staging and leave the live binary alone. The idle
-  // timeout's clock is the suite's TestClock, so the 60s window is advanced
-  // rather than waited for.
-  testEffect(testLayer(fakeReleaseHandler({ stallAfterChunk: true }))).effect(
-    "a stalled download body fails on the idle timeout",
-    () =>
-      Effect.gen(function* () {
-        const { dir: binDir, restore } = withBinDir()
-        try {
-          const fiber = yield* Effect.forkScoped(Installation.use.upgrade("curl", "1.18.31-fmv2.1").pipe(Effect.exit))
-          // Let the first chunk land and the writer step run. This waits on a
-          // REAL timer: the suite's Effect.sleep runs on the TestClock.
-          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)))
-          yield* TestClock.adjust("61 seconds")
-          const joined = yield* Fiber.await(fiber).pipe(Effect.timeout("5 seconds"), Effect.exit)
-          if (Exit.isFailure(joined)) throw new Error(`upgrade fiber did not finish: ${String(joined).slice(0, 200)}`)
-          // Three layers: Effect.timeout+exit (joined) → Fiber.await's Exit
-          // (the fiber's outcome) → the upgrade's own Effect.exit. Peel both.
-          const outcome = joined.value
-          if (Exit.isFailure(outcome))
-            throw new Error(`upgrade fiber interrupted: ${String(outcome.cause).slice(0, 200)}`)
-          const inner = outcome.value
-          if (Exit.isSuccess(inner)) throw new Error("upgrade unexpectedly succeeded")
-          const error = Cause.squash(inner.cause)
-          expect(error).toBeInstanceOf(Installation.UpgradeFailedError)
-          if (error instanceof Installation.UpgradeFailedError) {
-            expect(error.stderr).toContain("download failed")
-            expect(error.stderr).toContain("download stalled")
-          }
-          const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
-          expect(fs.readFileSync(path.join(binDir, executable)).toString()).toContain("echo old")
-          expect(fs.readdirSync(binDir).some((entry) => entry.startsWith(".staging-"))).toBe(false)
-        } finally {
-          restore()
-          fs.rmSync(binDir, { recursive: true, force: true })
-        }
-      }),
-  )
-
-  // Independent audit L1: the lock key is case-folded on win32 only.
-  test("upgradeLockKey folds case on win32 and nowhere else", () => {
-    const key = Installation.upgradeLockKey(path.resolve("/home/u/.fcode/bin"))
-    const expected =
-      process.platform === "win32"
-        ? path.resolve("/home/u/.fcode/bin").toLowerCase()
-        : path.resolve("/home/u/.fcode/bin")
-    expect(key).toBe(expected)
-    expect(Installation.upgradeLockKey("/home/u/.fcode/bin/")).toBe(key)
+  test("upgradeLockKey folds case on win32 and darwin", () => {
+    const dir = path.resolve("/Users/Alice/.fcode/bin")
+    const key = Installation.upgradeLockKey(dir)
+    expect(key).toBe(process.platform === "win32" || process.platform === "darwin" ? dir.toLowerCase() : dir)
+    expect(Installation.upgradeLockKey(dir + path.sep)).toBe(key)
   })
 
   // unit (windows 2/3) on head 87402638ae: the lock test pre-held

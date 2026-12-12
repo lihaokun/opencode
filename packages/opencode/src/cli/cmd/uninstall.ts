@@ -1,6 +1,6 @@
 import type { Argv } from "yargs"
 import { UI } from "../ui"
-import * as prompts from "@clack/prompts"
+import { confirm, intro, isCancel, log, outro, spinner } from "@clack/prompts"
 import { Installation } from "../../installation"
 import { Global } from "@opencode-ai/core/global"
 import fs from "fs/promises"
@@ -54,35 +54,35 @@ export const UninstallCommand = {
     UI.empty()
     UI.println(UI.logo("  "))
     UI.empty()
-    prompts.intro("Uninstall fcode")
+    intro("Uninstall fcode")
 
     const method = await Installation.method()
-    prompts.log.info(`Installation method: ${method}`)
+    log.info(`Installation method: ${method}`)
 
     const targets = await collectRemovalTargets(args, method)
 
     await showRemovalSummary(targets, method)
 
     if (!args.force && !args.dryRun) {
-      const confirm = await prompts.confirm({
+      const confirmed = await confirm({
         message: "Are you sure you want to uninstall?",
         initialValue: false,
       })
-      if (!confirm || prompts.isCancel(confirm)) {
-        prompts.outro("Cancelled")
+      if (!confirmed || isCancel(confirmed)) {
+        outro("Cancelled")
         return
       }
     }
 
     if (args.dryRun) {
-      prompts.log.warn("Dry run - no changes made")
-      prompts.outro("Done")
+      log.warn("Dry run - no changes made")
+      outro("Done")
       return
     }
 
     await executeUninstall(method, targets)
 
-    prompts.outro("Done")
+    outro("Done")
   },
 }
 
@@ -101,7 +101,7 @@ async function collectRemovalTargets(args: UninstallArgs, method: Installation.M
 }
 
 async function showRemovalSummary(targets: RemovalTargets, method: Installation.Method) {
-  prompts.log.message("The following will be removed:")
+  log.message("The following will be removed:")
 
   for (const dir of targets.directories) {
     const exists = await fs
@@ -115,25 +115,25 @@ async function showRemovalSummary(targets: RemovalTargets, method: Installation.
     const status = dir.keep ? UI.Style.TEXT_DIM + "(keeping)" : ""
     const prefix = dir.keep ? "○" : "✓"
 
-    prompts.log.info(`  ${prefix} ${dir.label}: ${shortenPath(dir.path)} ${UI.Style.TEXT_DIM}(${sizeStr})${status}`)
+    log.info(`  ${prefix} ${dir.label}: ${shortenPath(dir.path)} ${UI.Style.TEXT_DIM}(${sizeStr})${status}`)
   }
 
   if (targets.binary) {
-    prompts.log.info(`  ✓ Binary: ${shortenPath(targets.binary)}`)
+    log.info(`  ✓ Binary: ${shortenPath(targets.binary)}`)
   }
 
   for (const file of targets.shellConfigs) {
-    prompts.log.info(`  ✓ Shell PATH in ${shortenPath(file)}`)
+    log.info(`  ✓ Shell PATH in ${shortenPath(file)}`)
   }
 }
 
 async function executeUninstall(method: Installation.Method, targets: RemovalTargets) {
-  const spinner = prompts.spinner()
+  const progress = spinner()
   const errors: string[] = []
 
   for (const dir of targets.directories) {
     if (dir.keep) {
-      prompts.log.step(`Skipping ${dir.label} (--keep-${dir.label.toLowerCase()})`)
+      log.step(`Skipping ${dir.label} (--keep-${dir.label.toLowerCase()})`)
       continue
     }
 
@@ -143,25 +143,25 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
       .catch(() => false)
     if (!exists) continue
 
-    spinner.start(`Removing ${dir.label}...`)
+    progress.start(`Removing ${dir.label}...`)
     const err = await fs.rm(dir.path, { recursive: true, force: true }).catch((e) => e)
     if (err) {
-      spinner.stop(`Failed to remove ${dir.label}`, 1)
+      progress.stop(`Failed to remove ${dir.label}`, 1)
       errors.push(`${dir.label}: ${err.message}`)
       continue
     }
-    spinner.stop(`Removed ${dir.label}`)
+    progress.stop(`Removed ${dir.label}`)
   }
 
   for (const file of targets.shellConfigs) {
-    spinner.start(`Cleaning ${shortenPath(file)}...`)
+    progress.start(`Cleaning ${shortenPath(file)}...`)
     const err = await cleanShellConfig(file).catch((e) => e)
     if (err) {
-      spinner.stop(`Failed to clean ${shortenPath(file)}`, 1)
+      progress.stop(`Failed to clean ${shortenPath(file)}`, 1)
       errors.push(`Shell config ${shortenPath(file)}: ${err.message}`)
-    } else {
-      spinner.stop(`Cleaned ${shortenPath(file)}`)
+      continue
     }
+    progress.stop(`Cleaned ${shortenPath(file)}`)
   }
 
   if (method === "curl" && targets.binary) {
@@ -170,26 +170,26 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
     // this command (a running executable cannot delete itself reliably), so
     // both are named (independent audit L5).
     const binDir = path.dirname(targets.binary)
-    prompts.log.message("To finish removing the binaries, run:")
-    prompts.log.info(`  rm "${targets.binary}"`)
-    prompts.log.info(`  rm "${path.join(binDir, process.platform === "win32" ? "rg.exe" : "rg")}" 2>/dev/null`)
+    log.message("To finish removing the binaries, run:")
+    log.info(`  rm "${targets.binary}"`)
+    log.info(`  rm "${path.join(binDir, process.platform === "win32" ? "rg.exe" : "rg")}" 2>/dev/null`)
     if (binDir.includes(".fcode")) {
       // Only succeeds once the directory is empty (LSP servers and other
       // tools installed under ~/.fcode/bin keep it alive).
-      prompts.log.info(`  rmdir "${binDir}" 2>/dev/null`)
+      log.info(`  rmdir "${binDir}" 2>/dev/null`)
     }
   }
 
   if (errors.length > 0) {
     UI.empty()
-    prompts.log.warn("Some operations failed:")
+    log.warn("Some operations failed:")
     for (const err of errors) {
-      prompts.log.error(`  ${err}`)
+      log.error(`  ${err}`)
     }
   }
 
   UI.empty()
-  prompts.log.success("Thank you for using fcode!")
+  log.success("Thank you for using fcode!")
 }
 
 // A profile "belongs to fcode" when it carries a PATH entry into fcode's own
@@ -202,13 +202,14 @@ async function executeUninstall(method: Installation.Method, targets: RemovalTar
 // with the command `export PATH=<dir>:"$PATH"` / `fish_add_path --prepend
 // <dir>`, <dir> defaulting to ~/.fcode/bin.
 const MARKER = "# fcode"
-const isPathCommand = (trimmed: string) => trimmed.startsWith("export PATH=") || trimmed.startsWith("fish_add_path")
+const isPathCommand = (trimmed: string) => trimmed.startsWith("export PATH=") || /^fish_add_path\s/.test(trimmed)
 // Only the default install directory is recognisable on its own; a
 // `--install-dir` line names a directory uninstall never knew (D-C).
-const isFcodePath = (trimmed: string) => isPathCommand(trimmed) && trimmed.includes("/.fcode/bin")
+const FCODE_BIN_PATH = /\/\.fcode\/bin(?:$|[:'"\s])/
+const isFcodePath = (trimmed: string) => isPathCommand(trimmed) && FCODE_BIN_PATH.test(trimmed)
 // The installer's block: the marker line, then its PATH command.
 const blockAt = (lines: string[], index: number) =>
-  lines[index]?.trim() === MARKER && isFcodePath(lines[index + 1] ?? "")
+  lines[index]?.trim() === MARKER && isFcodePath((lines[index + 1] ?? "").trim())
 const ownsProfile = (content: string) => {
   const lines = content.split("\n")
   return lines.some((line, index) => blockAt(lines, index) || isFcodePath(line.trim()))
@@ -265,33 +266,9 @@ export const getShellConfigFile = async () => (await getShellConfigFiles())[0] ?
 
 export async function cleanShellConfig(file: string) {
   const content = await Filesystem.readText(file)
-  const lines = content.split("\n")
-
-  const filtered: string[] = []
-  let skipNext = false
-
-  for (const [index, line] of lines.entries()) {
-    // The PATH command that belongs to the marker removed just above.
-    if (skipNext) {
-      skipNext = false
-      continue
-    }
-    // The installer's block: marker and its PATH line go together.
-    if (blockAt(lines, index)) {
-      skipNext = true
-      continue
-    }
-    // A standalone PATH entry into fcode's own bin directory.
-    if (isFcodePath(line.trim())) continue
-
-    filtered.push(line)
-  }
-
-  while (filtered.length > 0 && filtered[filtered.length - 1].trim() === "") {
-    filtered.pop()
-  }
-
-  const output = filtered.join("\n") + "\n"
+  // Keep the original line endings, including blank lines and a missing final newline.
+  const lines = content.split(/(?<=\n)/)
+  const output = lines.filter((line, index) => !blockAt(lines, index) && !isFcodePath(line.trim())).join("")
   await Filesystem.write(file, output)
 }
 

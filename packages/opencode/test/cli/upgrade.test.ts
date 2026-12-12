@@ -29,6 +29,8 @@ async function run(options: {
     cwd: packageRoot,
     env: {
       ...process.env,
+      OPENCODE_DISABLE_AUTOUPDATE: undefined,
+      FCODE_DISABLE_AUTOUPDATE: undefined,
       XDG_CONFIG_HOME: configDir,
       XDG_DATA_HOME: path.join(home, "data"),
       XDG_CACHE_HOME: path.join(home, "cache"),

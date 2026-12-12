@@ -71,6 +71,10 @@ describe("parseVersion", () => {
     expect(parseVersion("1.18.31-fmv2-beta.0")?.betaNumber).toBe(0)
   })
 
+  it("rejects a second leading v", () => {
+    expect(parseVersion("vv1.18.31-fmv2.1")).toBeUndefined()
+  })
+
   it("rejects non-fork versions", () => {
     expect(parseVersion("1.18.31")).toBeUndefined()
     expect(parseVersion("1.18.31-beta.1")).toBeUndefined()

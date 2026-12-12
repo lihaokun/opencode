@@ -5,6 +5,7 @@ import path from "path"
 import { pathToFileURL } from "url"
 import os from "os"
 import { mergeDeep } from "remeda"
+import { Glob } from "@opencode-ai/core/util/glob"
 import { Global } from "@opencode-ai/core/global"
 import fsNode from "fs/promises"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -326,23 +327,6 @@ const layer = Layer.effect(
       }
     })
 
-    // The @opencode-ai/plugin SDK is installed into a config directory when —
-    // and only when — a plugin FILE that will be loaded lives inside it: the
-    // plugin's `import "@opencode-ai/plugin"` resolves from the plugin file's
-    // own directory upward, so "file inside dir" is exactly "SDK resolvable
-    // from dir" (issue #67; review round 2, P1-1/P1-2). The plugin_origins
-    // passed here already include the files auto-discovered under
-    // `.opencode/plugin(s)` (merged just above the gate) and every config
-    // source — global config, project config, OPENCODE_CONFIG,
-    // OPENCODE_CONFIG_CONTENT — regardless of where the declaring file lives:
-    // the gate runs in a second pass after every merge, because
-    // `directories` is ordered (OPENCODE_CONFIG_DIR last) and a late-merged
-    // config may declare a plugin file into an earlier directory
-    // (independent audit R-4).
-    const needsPluginSdk = Effect.fn("Config.needsPluginSdk")(function* (dir: string, plugins: Info["plugin_origins"]) {
-      return ConfigPlugin.pluginFileUnder(dir, plugins ?? [])
-    })
-
     const loadInstanceState = Effect.fn("Config.loadInstanceState")(
       function* (ctx: InstanceContext) {
         const auth = yield* authSvc.all().pipe(Effect.orDie)
@@ -451,8 +435,6 @@ const layer = Layer.effect(
           yield* Effect.logDebug("loading config from OPENCODE_CONFIG_DIR", { path: Flag.OPENCODE_CONFIG_DIR })
         }
 
-        const deps: Fiber.Fiber<void>[] = []
-
         // Pass 1 — merge every config source first. The SDK gate needs the
         // COMPLETE plugin origin set: `directories` has a fixed order (global,
         // .opencode, OPENCODE_CONFIG_DIR last), so a config processed late
@@ -493,34 +475,6 @@ const layer = Layer.effect(
           })
           yield* merge("OPENCODE_CONFIG_CONTENT", next, "local")
           yield* Effect.logDebug("loaded custom config from OPENCODE_CONFIG_CONTENT")
-        }
-
-        // Pass 2 — install the SDK only where a plugin file that will be
-        // loaded lives inside the directory (issue #67). The origins are now
-        // the full set the loader will consume.
-        for (const dir of directories) {
-          if (yield* needsPluginSdk(dir, result.plugin_origins ?? [])) {
-            const dep = yield* npmSvc
-              .install(dir, {
-                add: [
-                  {
-                    name: "@opencode-ai/plugin",
-                    version: InstallationLocal ? undefined : PluginSdkVersion,
-                  },
-                ],
-              })
-              .pipe(
-                Effect.exit,
-                Effect.tap((exit) =>
-                  Exit.isFailure(exit)
-                    ? Effect.logWarning("background dependency install failed", { dir, error: String(exit.cause) })
-                    : Effect.void,
-                ),
-                Effect.asVoid,
-                Effect.forkDetach,
-              )
-            deps.push(dep)
-          }
         }
 
         const activeAccount = Option.getOrUndefined(
@@ -572,13 +526,40 @@ const layer = Layer.effect(
         // macOS managed preferences (.mobileconfig deployed via MDM) override everything
         const managed = yield* Effect.promise(() => ConfigManaged.readManagedPreferences())
         if (managed) {
-          result = mergeConfigConcatArrays(
-            result,
-            yield* loadConfig(managed.text, {
-              dir: path.dirname(managed.source),
-              source: managed.source,
-            }),
-          )
+          const next = yield* loadConfig(managed.text, { dir: path.dirname(managed.source), source: managed.source })
+          yield* merge(managed.source, next, "global")
+        }
+
+        // Pass 2 — plugins and custom tools resolve the SDK from their file's
+        // directory. Even the last managed source can target an earlier dir.
+        const deps: Fiber.Fiber<void>[] = []
+        for (const dir of ConfigPlugin.installDirectories(directories)) {
+          if (!ConfigPlugin.pluginFileUnder(dir, result.plugin_origins ?? [])) {
+            const tools = yield* Effect.tryPromise(() =>
+              Glob.scan("{tool,tools}/*.{js,ts}", { cwd: dir, absolute: true, dot: true, symlink: true }),
+            ).pipe(Effect.catch(() => Effect.succeed([] as string[])))
+            if (!tools.length) continue
+          }
+          const dep = yield* npmSvc
+            .install(dir, {
+              add: [
+                {
+                  name: "@opencode-ai/plugin",
+                  version: InstallationLocal ? undefined : PluginSdkVersion,
+                },
+              ],
+            })
+            .pipe(
+              Effect.exit,
+              Effect.tap((exit) =>
+                Exit.isFailure(exit)
+                  ? Effect.logWarning("background dependency install failed", { dir, error: String(exit.cause) })
+                  : Effect.void,
+              ),
+              Effect.asVoid,
+              Effect.forkDetach,
+            )
+          deps.push(dep)
         }
 
         for (const [name, mode] of Object.entries(result.mode ?? {})) {

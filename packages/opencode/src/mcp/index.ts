@@ -12,7 +12,7 @@ import {
   ListRootsRequestSchema,
   type LoggingMessageNotification,
   LoggingMessageNotificationSchema,
-  type Tool as MCPToolDef,
+  type Tool,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js"
 import { Config } from "@/config/config"
@@ -34,6 +34,12 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { McpCatalog } from "./catalog"
 import { McpEvent } from "@opencode-ai/schema/mcp-event"
 import { McpBrowser } from "./browser"
+
+export function localCommandEnv(cmd: string, platform = process.platform): Record<string, string> {
+  const base = path.win32.basename(cmd)
+  const name = (platform === "win32" ? base.toLowerCase() : base).replace(/\.exe$/, "")
+  return name === "fcode" || name === "opencode" ? { BUN_BE_BUN: "1" } : {}
+}
 
 const DEFAULT_TIMEOUT = 30_000
 const CLIENT_OPTIONS = {
@@ -127,7 +133,7 @@ function remoteURL(value: string) {
 interface CreateResult {
   mcpClient?: MCPClient
   status: Status
-  defs?: MCPToolDef[]
+  defs?: Tool[]
   instructions?: string
 }
 
@@ -143,7 +149,7 @@ interface State {
   config: Record<string, ConfigMCPV1.Info>
   status: Record<string, Status>
   clients: Record<string, MCPClient>
-  defs: Record<string, MCPToolDef[]>
+  defs: Record<string, Tool[]>
   instructions: Record<string, string>
 }
 
@@ -156,7 +162,7 @@ export interface ServerInstructions {
 /** An MCP tool in its native shape; consumers adapt it to their own tool format. */
 export interface McpTool {
   /** Shared cached definition; consumers must copy rather than mutate it. */
-  readonly def: MCPToolDef
+  readonly def: Tool
   readonly client: MCPClient
   readonly timeout?: number
 }
@@ -350,9 +356,11 @@ const layer = Layer.effect(
         args,
         cwd,
         env: {
-          ...process.env,
-          ...(cmd === "opencode" ? { BUN_BE_BUN: "1" } : {}),
+          ...Object.fromEntries(
+            Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+          ),
           ...mcp.environment,
+          ...localCommandEnv(cmd),
         },
       })
 
@@ -572,7 +580,7 @@ const layer = Layer.effect(
       s: State,
       name: string,
       client: MCPClient,
-      listed: MCPToolDef[],
+      listed: Tool[],
       instructions: string | undefined,
       timeout?: number,
     ) {

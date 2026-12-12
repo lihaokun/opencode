@@ -6,7 +6,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Context, Effect, Fiber, Layer } from "effect"
 import { ConfigParse } from "@/config/parse"
-import * as ConfigPaths from "@/config/paths"
+import { ConfigPaths } from "@/config/paths"
 import { migrateTuiConfig } from "./tui-migrate"
 import { resolveHostAttentionSoundPaths } from "./tui-host-attention"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -226,7 +226,7 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
     // covers it, and without it a path plugin declared only in
     // ~/.config/fcode/tui.json never got the SDK in a TUI process
     // (independent audit R-7 / decision D-J). The gate still decides.
-    dirs: result.plugin?.length ? unique([Global.Path.config, ...dirs]) : [],
+    dirs: result.plugin?.length ? ConfigPlugin.installDirectories([Global.Path.config, ...dirs]) : [],
   }
 })
 

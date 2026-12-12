@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import fc from "fast-check"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -43,6 +44,64 @@ const opencodeBlock = '# opencode\nexport PATH="$HOME/.opencode/bin:$PATH"\n'
 const other = "export PATH=\"$HOME/.local/bin:$PATH\"\nalias ll='ls -l'\n"
 
 describe("uninstall shell config cleaning", () => {
+  test("neither claims nor removes longer bin directory names", async () => {
+    const content = 'export PATH="$HOME/.fcode/bin-tools:$PATH"\nexport PATH="$HOME/.fcode/bin2:$PATH"\n'
+    await withProfile(content, async (file) => {
+      expect(await getShellConfigFiles()).toEqual([])
+      await cleanShellConfig(file)
+      expect(fs.readFileSync(file, "utf8")).toBe(content)
+    })
+  })
+
+  test("removes an indented installer block together with its marker", async () => {
+    await withProfile('  # fcode\n  export PATH="$HOME/.fcode/bin:$PATH"\n' + other, async (file) => {
+      expect(await getShellConfigFile()).toBe(file)
+      await cleanShellConfig(file)
+      expect(fs.readFileSync(file, "utf8")).toBe(other)
+    })
+  })
+
+  test("cleaning arbitrary rc sequences preserves unrelated lines verbatim and is idempotent", async () => {
+    const indent = fc.constantFrom("", "  ", "\t")
+    const installer = fc
+      .tuple(
+        indent,
+        indent,
+        fc.constantFrom(
+          'export PATH="$HOME/.fcode/bin:$PATH"',
+          'export PATH=/home/u/.fcode/bin:"$PATH"',
+          "fish_add_path --prepend /home/u/.fcode/bin",
+        ),
+      )
+      .map(([marker, pad, command]) => ({ text: `${marker}# fcode\n${pad}${command}\n`, owned: true }))
+    const user = fc
+      .oneof(
+        fc.constantFrom(other, opencodeBlock, "\n", "   \n", "# fcode\n" + other, "# fcode\n"),
+        fc
+          .constantFrom(".opencode/bin", ".fcode-tools/bin", ".fcode/bin-tools", ".fcode/bin2", ".fcode/bin/sub")
+          .map((dir) => `export PATH="$HOME/${dir}:$PATH"\n`),
+        fc.string().map((value) => `export NOTE=${JSON.stringify(value)}\r\n`),
+      )
+      .map((text) => ({ text, owned: false }))
+    await withProfile("", async (file) => {
+      await fc.assert(
+        fc.asyncProperty(fc.array(fc.oneof(user, installer), { maxLength: 40 }), async (parts) => {
+          const expected = parts
+            .filter((part) => !part.owned)
+            .map((part) => part.text)
+            .join("")
+          await Bun.write(file, parts.map((part) => part.text).join(""))
+          expect(await getShellConfigFiles()).toEqual(parts.some((part) => part.owned) ? [file] : [])
+          await cleanShellConfig(file)
+          expect(await Bun.file(file).text()).toBe(expected)
+          await cleanShellConfig(file)
+          expect(await Bun.file(file).text()).toBe(expected)
+        }),
+        { seed: 82066, numRuns: 200 },
+      )
+    })
+  })
+
   // Review P2-4: fcode uninstall must only remove fcode's own PATH lines.
   // The official opencode's lines belong to a separate install (directories
   // are isolated by design) and are not fcode's to remove.

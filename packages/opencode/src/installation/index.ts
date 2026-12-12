@@ -28,19 +28,19 @@ export type Method = "curl" | "unknown"
 const GITHUB_API = "https://api.github.com"
 const GITHUB_DOWNLOAD = "https://github.com"
 // A stalled connection must not hang the start-up update check forever. This
-// bounds the request (headers); the asset body is bounded separately.
+// bounds headers and small response bodies separately. Assets use an idle timeout.
 const HTTP_TIMEOUT = "30 seconds"
 // No chunk for this long aborts the asset download (a slow link that keeps
 // sending is fine; a stalled one is not).
 const BODY_IDLE_TIMEOUT = "60 seconds"
 // Cross-process upgrade lock; a holder that dies is evicted by Flock's heartbeat.
 const LOCK_TIMEOUT_MS = 60_000
-// NTFS is case-insensitive but path.resolve is not: two processes launched
+// NTFS and default APFS are case-insensitive. Two processes launched
 // with differently-cased paths to the same install must still contend on one
 // lock (independent audit L1). Exported for a platform-independent test.
 export function upgradeLockKey(binDir: string) {
   const resolved = path.resolve(binDir)
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved
+  return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved
 }
 
 export type ReleaseType = "patch" | "minor" | "major"
@@ -108,6 +108,37 @@ const assetName = () => {
   return `fcode-${platform}-${process.arch}${extension}`
 }
 
+// Windows cannot overwrite the running binary. Keep each rename
+// uninterruptible so a late fs completion cannot race the rollback.
+const replaceWindowsExecutable = Effect.fn("Installation.replaceWindowsExecutable")(function* (
+  live: string,
+  replace: Effect.Effect<void, unknown>,
+) {
+  const parked = `${live}.old`
+  const exists = (file: string) =>
+    Effect.tryPromise(() => fs.access(file)).pipe(Effect.exit, Effect.map(Exit.isSuccess))
+  const restore = Effect.tryPromise(() => fs.rename(parked, live)).pipe(Effect.exit, Effect.map(Exit.isSuccess))
+  const present = yield* exists(live)
+  if (present) yield* attempt(() => fs.rm(parked, { force: true }))
+  // A previous upgrade may have left the only executable in .old.
+  if (!present && (yield* exists(parked))) yield* restore
+
+  yield* Effect.gen(function* () {
+    yield* Effect.tryPromise(() => fs.rename(live, parked)).pipe(
+      Effect.mapError(() => fail("cannot park the running executable (is another fcode running?)")),
+    )
+    const replaced = yield* Effect.exit(replace)
+    if (Exit.isSuccess(replaced)) return
+    const remedy = (yield* restore)
+      ? ""
+      : `; the previous executable was kept as ${parked} (rename it back to ${path.basename(live)})`
+    return yield* fail(`replacement failed (${reason(Cause.squash(replaced.cause))}); rerun the upgrade${remedy}`)
+  }).pipe(
+    Effect.uninterruptible,
+    Effect.onInterrupt(() => exists(live).pipe(Effect.flatMap((ok) => (ok ? Effect.void : restore)))),
+  )
+})
+
 const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -116,52 +147,48 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
       HttpClient.transform((effect) => Effect.timeout(effect, HTTP_TIMEOUT)),
     )
 
-    // Streams the body to disk and hashes it on the way — release assets are
-    // tens of MB and must not be buffered in memory, and hashing the stream
-    // spares a second whole-file read. Every write is awaited: FileSink.write
-    // returns a Promise while a write is pending, and discarding it both drops
-    // the rejection and the backpressure (review round 2, P1-7). The writer is
-    // only ended after the stream succeeded, so a broken stream reports its
-    // own cause and never leaves a finalized partial file behind.
+    // Hash while streaming. Release runs uninterruptibly, even on a failed
+    // write or stalled body. Windows needs the sink closed before unlink.
     const downloadToFile = Effect.fn("Installation.downloadToFile")(function* (url: string, dest: string) {
       const response = yield* httpOk
         .execute(HttpClientRequest.get(url))
         .pipe(Effect.mapError((error) => fail(`download failed: ${errorMessage(error)}`)))
-      const writer = yield* Effect.try({
-        try: () => Bun.file(dest).writer(),
-        catch: (error) => fail(`cannot open ${dest} for writing: ${errorMessage(error)}`),
-      })
       const hasher = new Bun.CryptoHasher("sha256")
       let written = 0
-      // The 30s request timeout covers the headers only; the body is a lazy
-      // stream, so a server that stalls mid-download would otherwise hold
-      // the upgrade lock forever. An idle timeout between chunks kills a
-      // stalled transfer without capping a slow-but-progressing one
-      // (independent audit L8).
-      const pumped = response.stream.pipe(
-        // Per pull: a chunk must arrive within the idle timeout, else the
-        // stream fails (the download is reported like any other broken
-        // stream and the lock is released by the enclosing scope).
-        Stream.timeoutOrElse({ duration: BODY_IDLE_TIMEOUT, orElse: () => Stream.fail(new Error("download stalled")) }),
-        Stream.mapEffect((chunk: Uint8Array) =>
-          Effect.tryPromise({
-            try: async () => {
-              written += await writer.write(chunk)
-              hasher.update(chunk)
-            },
-            catch: (error) => fail(`cannot write ${dest}: ${errorMessage(error)}`),
-          }),
-        ),
-        Stream.runDrain,
+      yield* Effect.acquireUseRelease(
+        Effect.try({
+          try: () => Bun.file(dest).writer(),
+          catch: (error) => fail(`cannot open ${dest} for writing: ${errorMessage(error)}`),
+        }),
+        (writer) =>
+          response.stream.pipe(
+            Stream.timeoutOrElse({
+              duration: BODY_IDLE_TIMEOUT,
+              orElse: () => Stream.fail(new Error("download stalled")),
+            }),
+            Stream.mapEffect((chunk) =>
+              Effect.tryPromise({
+                try: async () => {
+                  written += await writer.write(chunk)
+                  hasher.update(chunk)
+                },
+                catch: (error) => fail(`cannot write ${dest}: ${errorMessage(error)}`),
+              }),
+            ),
+            Stream.runDrain,
+            Effect.mapError((error) => fail(`download failed: ${errorMessage(error)}`)),
+          ),
+        (writer, exit) => {
+          const close = Effect.tryPromise(async () => {
+            await writer.end()
+          })
+          if (Exit.isFailure(exit)) {
+            // Keep the original transfer error if closing the partial file also fails.
+            return close.pipe(Effect.ignore(), Effect.andThen(attempt(() => fs.rm(dest, { force: true }))))
+          }
+          return close.pipe(Effect.mapError((error) => fail(`cannot close ${dest}: ${reason(error)}`)))
+        },
       )
-      const drained = yield* Effect.exit(pumped)
-      if (Exit.isFailure(drained)) {
-        yield* attempt(() => fs.rm(dest, { force: true }))
-        return yield* fail(`download failed: ${errorMessage(Cause.squash(drained.cause))}`)
-      }
-      yield* Effect.tryPromise(async () => {
-        await writer.end()
-      }).pipe(Effect.mapError(() => fail(`cannot close ${dest}`)))
       if (written === 0) {
         yield* attempt(() => fs.rm(dest, { force: true }))
         return yield* fail("download was empty")
@@ -175,7 +202,11 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
           HttpClientRequest.acceptJson,
         ),
       )
-      const data = yield* HttpClientResponse.schemaBodyJson(GitHubRelease)(response)
+      const data = yield* HttpClientResponse.schemaBodyJson(GitHubRelease)(response).pipe(Effect.timeout(HTTP_TIMEOUT))
+      const parsed = parseVersion(data.tag_name)
+      if (!parsed || parsed.channel !== "stable") {
+        return yield* fail(`latest release tag is not a stable fork release: ${data.tag_name}`)
+      }
       return data.tag_name.replace(/^v/, "")
     })
 
@@ -185,7 +216,9 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
           HttpClientRequest.acceptJson,
         ),
       )
-      const data = yield* HttpClientResponse.schemaBodyJson(Schema.Array(GitHubReleaseList))(response)
+      const data = yield* HttpClientResponse.schemaBodyJson(Schema.Array(GitHubReleaseList))(response).pipe(
+        Effect.timeout(HTTP_TIMEOUT),
+      )
       // The tag grammar (-beta.<k>) is the gate; the prerelease flag is only an
       // auxiliary signal — the workflow adds --prerelease on later creates, so
       // historical entries may lack it. Drafts are excluded regardless of tag.
@@ -221,19 +254,14 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
           ),
         )
       }),
-      upgrade: Effect.fn("Installation.upgrade")(function* (method: Method, target: string) {
+      upgrade: Effect.fn("Installation.upgrade")(function* (method: Method, raw: string) {
         if (method !== "curl") {
           return yield* fail(
             "local builds cannot self-upgrade; install a release from https://github.com/lihaokun/opencode/releases",
           )
         }
-        // Callers may pass the tag with its leading v (the HTTP handler does
-        // not strip it); URLs and the staging dir use the bare version.
-        target = target.replace(/^v/, "")
-        const version = parseVersion(target)
-        if (!version) {
-          return yield* fail(`unknown version format: ${target}`)
-        }
+        if (!parseVersion(raw)) return yield* fail(`unknown version format: ${raw}`)
+        const target = raw.replace(/^v/, "")
         const binDir = path.dirname(process.execPath)
         const asset = assetName()
 
@@ -255,158 +283,120 @@ const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.effect(
                 `cannot acquire the upgrade lock (${errorMessage(Cause.squash(locked.cause))}); another upgrade may be in progress`,
               )
             }
-            const stagingDir = yield* Effect.tryPromise(() => fs.mkdtemp(path.join(binDir, ".staging-"))).pipe(
-              Effect.mapError((error) => fail(`cannot create staging directory in ${binDir}: ${reason(error)}`)),
+            const stagingDir = yield* Effect.acquireRelease(
+              Effect.tryPromise(() => fs.mkdtemp(path.join(binDir, ".staging-"))).pipe(
+                Effect.mapError((error) => fail(`cannot create staging directory in ${binDir}: ${reason(error)}`)),
+              ),
+              (dir) => attempt(() => fs.rm(dir, { recursive: true, force: true })),
             )
-            // Non-critical: leftovers must never fail an upgrade, so every
-            // failure exit is ignored rather than turned into a defect.
-            const cleanup = attempt(() => fs.rm(stagingDir, { recursive: true, force: true }))
 
-            yield* Effect.gen(function* () {
-              const downloaded = path.join(stagingDir, asset)
-              const { sha256 } = yield* downloadToFile(
-                `${GITHUB_DOWNLOAD}/lihaokun/opencode/releases/download/v${target}/${asset}`,
-                downloaded,
+            const downloaded = path.join(stagingDir, asset)
+            const { sha256 } = yield* downloadToFile(
+              `${GITHUB_DOWNLOAD}/lihaokun/opencode/releases/download/v${target}/${asset}`,
+              downloaded,
+            )
+
+            // Checksum before anything else touches the live binary (I_3).
+            const sums = yield* httpOk
+              .execute(
+                HttpClientRequest.get(
+                  `${GITHUB_DOWNLOAD}/lihaokun/opencode/releases/download/v${target}/sha256sums.txt`,
+                ),
               )
-
-              // Checksum before anything else touches the live binary (I_3).
-              const sums = yield* httpOk
-                .execute(
-                  HttpClientRequest.get(
-                    `${GITHUB_DOWNLOAD}/lihaokun/opencode/releases/download/v${target}/sha256sums.txt`,
-                  ),
-                )
-                .pipe(
-                  Effect.flatMap((response) => response.text),
-                  Effect.mapError((error) => fail(`cannot download sha256sums.txt: ${errorMessage(error)}`)),
-                )
-              // <64-hex>␣␣<name>, with coreutils' binary-mode `*` marker tolerated
-              // and the digest compared case-insensitively (review round 2, P2-3).
-              const escaped = asset.replaceAll(".", "\\.")
-              const pattern = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?${escaped}$`)
-              const matches = sums.split("\n").filter((entry) => pattern.test(entry.trim()))
-              if (matches.length !== 1) {
-                return yield* fail(
-                  matches.length === 0
-                    ? `checksum entry for ${asset} not found in sha256sums.txt`
-                    : `ambiguous checksum: ${asset} is listed ${matches.length} times in sha256sums.txt`,
-                )
-              }
-              const [entry] = matches
-              const expected = entry?.trim().match(pattern)?.[1]
-              if (!expected) {
-                return yield* fail(`checksum entry for ${asset} not found in sha256sums.txt`)
-              }
-              if (sha256 !== expected.toLowerCase()) {
-                return yield* fail(`checksum mismatch for ${asset}: expected ${expected}, got ${sha256}`)
-              }
-
-              // Extract into staging (same directory tree as binDir => rename never
-              // crosses a filesystem, so EXDEV cannot happen).
-              const extract = Effect.tryPromise(async () => {
-                if (process.platform === "win32") {
-                  await Archive.extractZip(downloaded, stagingDir)
-                  return
-                }
-                const result = await Process.run(["tar", "-xzf", downloaded, "-C", stagingDir], { nothrow: true })
-                if (result.code !== 0) {
-                  // Same shape as extractZip: the tool's own words, not just its exit code.
-                  throw new Error(result.stderr.toString().trim() || `tar exited ${result.code}`)
-                }
-              }).pipe(Effect.mapError((error) => fail(`extraction failed: ${reason(error)}`)))
-              yield* extract
-
-              // The asset extracts to exactly one <name>/ directory with bin/ inside.
-              // Anything else is a packaging regression: report it rather than
-              // guess which directory to install from (review round 2, P2-3).
-              const entries = yield* Effect.tryPromise(() => fs.readdir(stagingDir, { withFileTypes: true })).pipe(
-                Effect.mapError(() => fail("staging directory unreadable")),
+              .pipe(
+                Effect.flatMap((response) => response.text.pipe(Effect.timeout(HTTP_TIMEOUT))),
+                Effect.mapError((error) => fail(`cannot download sha256sums.txt: ${errorMessage(error)}`)),
               )
-              const dirs = entries.filter((entry) => entry.isDirectory())
-              if (dirs.length !== 1) {
-                return yield* fail(
-                  `extracted release must contain exactly one directory, found ${dirs.length}: ${JSON.stringify(entries.map((entry) => entry.name))}`,
-                )
-              }
-              const binDirStaged = path.join(stagingDir, dirs[0]!.name, "bin")
-              const stagedBin = yield* Effect.promise(() => fs.readdir(binDirStaged).catch(() => [] as string[]))
-              const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
-              const rgExecutable = process.platform === "win32" ? "rg.exe" : "rg"
-              if (!stagedBin.includes(executable) || !stagedBin.includes(rgExecutable)) {
-                const tree = yield* Effect.promise(() =>
-                  fs
-                    .readdir(stagingDir, { recursive: true })
-                    .catch(() => fs.readdir(stagingDir).catch(() => [] as string[])),
-                )
-                return yield* fail(
-                  `extracted release is missing the ${executable} binary or ${rgExecutable} (staging: ${JSON.stringify(tree)})`,
-                )
-              }
+            // <64-hex>␣␣<name>, with coreutils' binary-mode `*` marker tolerated
+            // and the digest compared case-insensitively (review round 2, P2-3).
+            const escaped = asset.replaceAll(".", "\\.")
+            const pattern = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?${escaped}$`)
+            const matches = sums.split("\n").filter((entry) => pattern.test(entry.trim()))
+            if (matches.length !== 1) {
+              return yield* fail(
+                matches.length === 0
+                  ? `checksum entry for ${asset} not found in sha256sums.txt`
+                  : `ambiguous checksum: ${asset} is listed ${matches.length} times in sha256sums.txt`,
+              )
+            }
+            const [entry] = matches
+            const expected = entry?.trim().match(pattern)?.[1]
+            if (!expected) {
+              return yield* fail(`checksum entry for ${asset} not found in sha256sums.txt`)
+            }
+            if (sha256 !== expected.toLowerCase()) {
+              return yield* fail(`checksum mismatch for ${asset}: expected ${expected}, got ${sha256}`)
+            }
 
-              // Replace: fcode first (the binary users run), then everything else
-              // in bin/ (no whitelist — new bundled executables come along). The
-              // archive's package.json is npm platform metadata with no runtime
-              // reader; it stays out of binDir (review round 2, D-8).
-              const moves: Array<[string, string]> = [
-                [path.join(binDirStaged, executable), path.join(binDir, executable)],
-                ...stagedBin
-                  .filter((name) => name !== executable)
-                  .map((name) => [path.join(binDirStaged, name), path.join(binDir, name)] as [string, string]),
-              ]
-
-              // Windows cannot overwrite the running exe: park it as .old and drop
-              // the new file in. If that drop fails, park is undone so the user is
-              // not left without an executable; if even the undo fails, the next
-              // upgrade restores .old first (review round 2, P1-8a / D-4). .old is
-              // removed only while the live exe exists — a leftover is then a
-              // stale copy, never the only binary.
-              const parked = path.join(binDir, `${executable}.old`)
-              const parkedExists = () =>
-                Effect.tryPromise(() => fs.access(parked)).pipe(Effect.exit, Effect.map(Exit.isSuccess))
-              const liveExists = () =>
-                Effect.tryPromise(() => fs.access(path.join(binDir, executable))).pipe(
-                  Effect.exit,
-                  Effect.map(Exit.isSuccess),
-                )
-              let restore: Effect.Effect<boolean> = Effect.succeed(true)
+            // Extract into staging (same directory tree as binDir => rename never
+            // crosses a filesystem, so EXDEV cannot happen).
+            const extract = Effect.tryPromise(async () => {
               if (process.platform === "win32") {
-                const live = path.join(binDir, executable)
-                if (yield* liveExists()) {
-                  yield* attempt(() => fs.rm(parked, { force: true }))
-                } else if (yield* parkedExists()) {
-                  // A previous upgrade parked the exe and could not put the new one
-                  // in place: bring the old one back before trying again.
-                  yield* attempt(() => fs.rename(parked, live))
-                }
-                yield* Effect.tryPromise(() => fs.rename(live, parked)).pipe(
-                  Effect.mapError(() => fail("cannot park the running executable (is another fcode running?)")),
-                )
-                restore = Effect.tryPromise(() => fs.rename(parked, live)).pipe(Effect.exit, Effect.map(Exit.isSuccess))
+                await Archive.extractZip(downloaded, stagingDir)
+                return
               }
-              for (const [from, to] of moves) {
-                const replaced = yield* Effect.tryPromise(() => fs.rename(from, to)).pipe(Effect.exit)
-                if (Exit.isFailure(replaced)) {
-                  const error = Cause.squash(replaced.cause)
-                  // Only the main binary was parked; put it back before reporting.
-                  // The restore's own failure is appended, not substituted: the
-                  // rename error is the primary cause, the kept .old is the remedy.
-                  let remedy = ""
-                  if (to === path.join(binDir, executable) && process.platform === "win32") {
-                    const undone = yield* restore
-                    if (!undone) {
-                      remedy = `; the previous executable was kept as ${parked} (rename it back to ${executable})`
-                    }
-                  }
-                  return yield* fail(`replacement failed (${reason(error)}); rerun the upgrade${remedy}`)
-                }
-                // Defensive: the real assets carry 0755 on the binaries, but a packaging
-                // regression that dropped the bit would otherwise brick the install.
-                if (to === path.join(binDir, executable) || to === path.join(binDir, rgExecutable)) {
-                  yield* attempt(() => fs.chmod(to, 0o755))
-                }
+              const result = await Process.run(["tar", "-xzf", downloaded, "-C", stagingDir], { nothrow: true })
+              if (result.code !== 0) {
+                // Same shape as extractZip: the tool's own words, not just its exit code.
+                throw new Error(result.stderr.toString().trim() || `tar exited ${result.code}`)
               }
-              return undefined
-            }).pipe(Effect.ensuring(cleanup))
+            }).pipe(Effect.mapError((error) => fail(`extraction failed: ${reason(error)}`)))
+            yield* extract
+
+            // The asset extracts to exactly one <name>/ directory with bin/ inside.
+            // Anything else is a packaging regression: report it rather than
+            // guess which directory to install from (review round 2, P2-3).
+            const entries = yield* Effect.tryPromise(() => fs.readdir(stagingDir, { withFileTypes: true })).pipe(
+              Effect.mapError(() => fail("staging directory unreadable")),
+            )
+            const dirs = entries.filter((entry) => entry.isDirectory())
+            if (dirs.length !== 1) {
+              return yield* fail(
+                `extracted release must contain exactly one directory, found ${dirs.length}: ${JSON.stringify(entries.map((entry) => entry.name))}`,
+              )
+            }
+            const binDirStaged = path.join(stagingDir, dirs[0]!.name, "bin")
+            const stagedBin = yield* Effect.promise(() => fs.readdir(binDirStaged).catch(() => [] as string[]))
+            const executable = process.platform === "win32" ? "fcode.exe" : "fcode"
+            const rgExecutable = process.platform === "win32" ? "rg.exe" : "rg"
+            if (!stagedBin.includes(executable) || !stagedBin.includes(rgExecutable)) {
+              const tree = yield* Effect.promise(() =>
+                fs
+                  .readdir(stagingDir, { recursive: true })
+                  .catch(() => fs.readdir(stagingDir).catch(() => [] as string[])),
+              )
+              return yield* fail(
+                `extracted release is missing the ${executable} binary or ${rgExecutable} (staging: ${JSON.stringify(tree)})`,
+              )
+            }
+
+            // Replace: fcode first (the binary users run), then everything else
+            // in bin/ (no whitelist — new bundled executables come along). The
+            // archive's package.json is npm platform metadata with no runtime
+            // reader; it stays out of binDir (review round 2, D-8).
+            const live = path.join(binDir, executable)
+            const moves: Array<[string, string]> = [
+              [path.join(binDirStaged, executable), live],
+              ...stagedBin
+                .filter((name) => name !== executable)
+                .map((name) => [path.join(binDirStaged, name), path.join(binDir, name)] as [string, string]),
+            ]
+
+            for (const [from, to] of moves) {
+              const replace = Effect.tryPromise(() => fs.rename(from, to))
+              const result =
+                process.platform === "win32" && to === live
+                  ? replaceWindowsExecutable(live, replace)
+                  : replace.pipe(
+                      Effect.mapError((error) => fail(`replacement failed (${reason(error)}); rerun the upgrade`)),
+                    )
+              yield* result
+              // Defensive: the real assets carry 0755 on the binaries, but a packaging
+              // regression that dropped the bit would otherwise brick the install.
+              if (to === live || to === path.join(binDir, rgExecutable)) {
+                yield* attempt(() => fs.chmod(to, 0o755))
+              }
+            }
           }),
         )
       }),

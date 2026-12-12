@@ -957,15 +957,19 @@ it.effect("tui: installs the plugin SDK into the global config dir for a globall
         yield* fs.ensureDir(global)
         yield* fs.writeJson(path.join(global, "tui.json"), { plugin: ["./my-plugin.ts"] })
         yield* Effect.promise(() => Bun.write(path.join(global, "my-plugin.ts"), "export default {}\n"))
-        return yield* TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
-          Effect.andThen(NpmTest.calls),
-          Effect.map((calls) => calls.map((call) => call.dir)),
-          Effect.provide(tuiGateLayer()),
+        return yield* withEnv(
+          "OPENCODE_CONFIG_DIR",
+          global + path.sep,
+          TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
+            Effect.andThen(NpmTest.calls),
+            Effect.map((calls) => calls.map((call) => call.dir)),
+            Effect.provide(tuiGateLayer()),
+          ),
         )
       }),
     )
     yield* fs.remove(path.join(global, "my-plugin.ts"), { force: true })
-    expect(dirs.includes(global)).toBe(true)
+    expect(dirs.filter((dir) => path.resolve(dir) === path.resolve(global))).toEqual([global])
   }),
 )
 

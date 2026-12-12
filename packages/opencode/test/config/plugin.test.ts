@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
+import fc from "fast-check"
 import { ConfigPlugin } from "../../src/config/plugin"
 
 // Pure-function coverage for the SDK gate predicate (issue #67). The
@@ -8,7 +10,11 @@ import { ConfigPlugin } from "../../src/config/plugin"
 // including the shapes the independent audit (round 2, R-8/R-9) found
 // mis-resolved by the first version.
 
-const origin = (spec: string, source: string): ConfigPlugin.Origin => ({ spec, source, scope: "local" })
+const origin = (spec: ConfigPlugin.Origin["spec"], source: string): ConfigPlugin.Origin => ({
+  spec,
+  source,
+  scope: "local",
+})
 
 describe("ConfigPlugin.pluginFilePath", () => {
   test("file:// URL, absolute path, and npm spec", () => {
@@ -50,6 +56,27 @@ describe("ConfigPlugin.pluginFileUnder", () => {
       ConfigPlugin.pluginFileUnder(dir, [origin(`file://${path.resolve("/home/u/.opencode-other/p.ts")}`, "x.json")]),
     ).toBe(false)
     expect(ConfigPlugin.pluginFileUnder(dir, [origin(`file://${path.resolve("/home/u/p.ts")}`, "x.json")])).toBe(false)
+  })
+
+  test("only contained paths match, including at a filesystem root", () => {
+    const segment = fc.stringMatching(/^[a-zA-Z0-9_-]{1,16}$/)
+    fc.assert(
+      fc.property(segment, fc.array(segment, { maxLength: 5 }), segment, (name, subdirs, file) => {
+        const base = path.join(dir, name)
+        const child = path.join(base, ...subdirs, file + ".ts")
+        const under = (root: string, spec: ConfigPlugin.Origin["spec"]) =>
+          ConfigPlugin.pluginFileUnder(root, [origin(spec, "x.json")])
+        for (const root of [base, base + path.sep, path.parse(base).root]) {
+          expect(under(root, child)).toBe(true)
+          expect(under(root, [pathToFileURL(child).href, {}])).toBe(true)
+          expect(under(root, "plugin-" + name)).toBe(false)
+          expect(under(root, "file://%/" + name)).toBe(false)
+        }
+        expect(under(base, path.join(base + "-sibling", file))).toBe(false)
+        expect(under(base, `${base}${path.sep}..${path.sep}${file}.ts`)).toBe(false)
+      }),
+      { seed: 82067, numRuns: 250 },
+    )
   })
 
   test("a trailing slash on the dir compares equal", () => {

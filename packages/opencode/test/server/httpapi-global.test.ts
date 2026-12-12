@@ -34,9 +34,9 @@ const apiLayer = HttpRouter.serve(
   Layer.provide(
     Layer.mock(Installation.Service)({
       method: () => Effect.succeed("curl" as const),
-      latest: () => Effect.succeed("9.9.9"),
+      latest: () => Effect.succeed("1.18.31-fmv2.1"),
       upgrade: (_method: unknown, target: string) =>
-        target === "9.9.9"
+        target === "1.18.31-fmv2.1"
           ? Effect.void
           : Effect.fail(new Installation.UpgradeFailedError({ stderr: "mocked failure" })),
     }),
@@ -51,13 +51,13 @@ describe("global HttpApi", () => {
   // it before calling upgrade().
   it.live("upgrades to the requested version and strips a leading v", () =>
     Effect.gen(function* () {
-      for (const target of ["9.9.9", "v9.9.9"]) {
+      for (const target of ["1.18.31-fmv2.1", "v1.18.31-fmv2.1"]) {
         const response = yield* HttpClientRequest.post(GlobalPaths.upgrade).pipe(
           HttpClientRequest.bodyJsonUnsafe({ target }),
           HttpClient.execute,
         )
         expect(response.status).toBe(200)
-        expect(yield* response.json).toEqual({ success: true, version: target.replace(/^v/, "") })
+        expect(yield* response.json).toEqual({ success: true, version: "1.18.31-fmv2.1" })
       }
     }),
   )
@@ -65,7 +65,7 @@ describe("global HttpApi", () => {
   it.live("surfaces upgrade failures as a 500 with the error message", () =>
     Effect.gen(function* () {
       const response = yield* HttpClientRequest.post(GlobalPaths.upgrade).pipe(
-        HttpClientRequest.bodyJsonUnsafe({ target: "8.8.8" }),
+        HttpClientRequest.bodyJsonUnsafe({ target: "1.18.31-fmv2" }),
         HttpClient.execute,
       )
 
@@ -89,12 +89,13 @@ describe("global HttpApi", () => {
 
   it.live("rejects invalid upgrade target versions", () =>
     Effect.gen(function* () {
-      const response = yield* HttpClientRequest.post(GlobalPaths.upgrade).pipe(
-        HttpClientRequest.bodyJsonUnsafe({ target: "latest" }),
-        HttpClient.execute,
-      )
-
-      expect(response.status).toBe(400)
+      for (const target of ["latest", "1.2.3", "1.18.31-fmv02", "vv1.18.31-fmv2.1", "  v1.18.31-fmv2.1  "]) {
+        const response = yield* HttpClientRequest.post(GlobalPaths.upgrade).pipe(
+          HttpClientRequest.bodyJsonUnsafe({ target }),
+          HttpClient.execute,
+        )
+        expect(response.status).toBe(400)
+      }
     }),
   )
 
