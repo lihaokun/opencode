@@ -51,7 +51,7 @@ fcode
 
 从改名前的 fork 版本（二进制叫 `opencode`）升级：**不要**运行 `opencode upgrade`，直接用上面的安装器；迁移会话历史和配置的步骤见 [FORK_INSTALL.md](FORK_INSTALL.md)。
 
-**升级也使用同一安装脚本**：重新下载脚本，再按所需通道运行。不要用 `opencode upgrade`、官方安装脚本或 `npm i -g opencode-ai` 更新这个 fork，它们仍指向上游。
+**升级已安装的 fcode 发布版**可运行 `fcode upgrade`，跟随当前通道。也可以重新下载上面的安装脚本，按所需通道运行。不要用 `opencode upgrade`、官方安装脚本或 `npm i -g opencode-ai` 更新这个 fork，它们仍指向上游。
 
 ## 这个分支提供什么
 

@@ -15,14 +15,16 @@
 - `packages/opencode/script/build.ts`、`packages/opencode/package.json`、`.github/workflows/fork-release.yml`、`FORK_INSTALL.md` — 产物命名与发布
 - `packages/opencode/src/index.ts` — env-alias 接线（首行）
 
-不涉及：项目级 `.fmcode/`（步骤 2）、TUI 标志/README 主体/上游服务（步骤 3）、凭据模块（架构 §4 裁决完全隔离，`auth/index.ts`/`mcp/auth.ts` 零改动）。
+步骤 1 还包括启动 ASCII logo 和 TUI 品牌文案。`packages/tui/src/logo.ts` 统一提供四行、24 列的 `fcode` 字标，CLI 非终端输出使用 `plainLogo()`，终端与会话结束页直接渲染同一组字形。`--mini` 的进出徽标都取左侧的 F。终端标题、通知、崩溃页、状态与权限提示、首页提示和续接命令使用 `fcode`。保留 `opencode.default`、上游服务名和 OpenCode Go 图案。
+
+后续步骤处理项目级 `.opencode/` 目录和上游服务。凭据模块保持隔离。
 
 ## 2. 与已有代码的复用点
 
 - `xdg-basedir` 四变量（原样）
 - `Global.Path` 常量对象形态（原样，仅 app 值变）
 - `Flag.truthy`、`Flag` 模块（零改动——别名在 Flag 求值前完成）
-- fork-release 的 notes 模板与 `__DOCS_BRANCH__` 机制（改内容不改机制）
+- fork-release 通过 `__RELEASE_TAG__` 占位符将安装说明固定到对应版本。
 - `Npm.Service`（不涉——分发收敛删除的是 Installation 内的 npm 调用，与配置目录 SDK 安装无关）
 
 ## 3. 错误处理策略
@@ -51,8 +53,8 @@
 
 #### 5.2.1 模块 import 时即执行的别名拷贝（原稿写 `apply()`）
 
-- **功能描述**：把已设且目标未设的 `FMCODE_X` 拷贝为 `OPENCODE_X`。
-- **调用关系**：callers: `index.ts`（我们自己的 import 之前声明 import，并在 import 块后、首个 env 敏感模块求值前调用）；callees: `process.env`。注意 ESM 中 import 语句先于模块体求值——`apply()` 不能只在 import 块后调用一次就覆盖"import 求值期间"的读点，因此约束收紧为：**env-alias 的 import 本身不带副作用、apply() 在 index.ts 顶部 import 块之后第一句执行，且任何模块级读 env 的 src 模块（现状：`cli/heap.ts` → core/flag）的 import 必须排在 apply() 的静态 import 之后是无效的**——ESM import 全部先求值，heap.ts 的模块级 Flag 直读发生在 index.ts 任何语句之前。**修正后的方案：env-alias 模块自带副作用（import 即 apply），index.ts 仅需把该 import 放在我们自己 import 的首位。**
+- `FCODE_X` 只在 `OPENCODE_X` 未设置时生效。`FCODE_SERVER_USERNAME` 和 `FCODE_SERVER_PASSWORD` 分别为 `OPENCODE_SERVER_USERNAME` 和 `OPENCODE_SERVER_PASSWORD` 提供别名。
+- `index.ts` 在其他内部模块之前导入 `env-alias`。拷贝发生在模块求值期间，早于 `cli/heap.ts` 和 core/flag 对环境变量的首次读取。
 - **实现思路**：
   1. 模块常量 `ALIASES: [string, string][]`（显式清单，按架构 §5.2 收入口径）
   2. 单遍循环：`for (const [fmKey, ocKey] of ALIASES)` → `if (env[fmKey] !== undefined && env[ocKey] === undefined) env[ocKey] = env[fmKey]`
@@ -64,7 +66,7 @@
 - **显式假设链**：执行早于一切 `OPENCODE_*` 读点——由 index.ts 首行 import + 本模块零 src import 保证；Flag 模块（core/flag）在 index.ts 的 import 图中位于 env-alias 之后求值（评审项：核对 index.ts import 顺序，env-alias 必须第一）。
 - **正确性论证**：
   - 前置: 同上假设链
-  - 论证: 拷贝后下游读 `OPENCODE_X` 即得 `FMCODE_X` 值 ⇒ 语义等同用户直设；目标已设不拷 ⇒ I_3；清单完整性由 `test/cli/env-alias.test.ts` 的对齐测试机械保证（flag.ts 与 `effect/runtime-flags.ts` 两个来源的用户面键 ⊆ 别名表，排除项显式列举；2026-11-12 评审补齐——原稿承诺的 CI 脚本当时并不存在）
+  - 论证: 拷贝后下游读 `OPENCODE_X` 即得 `FCODE_X` 值 ⇒ 语义等同用户直设；目标已设不拷 ⇒ I_3；清单完整性由 `test/cli/env-alias.test.ts` 的对齐测试机械保证（flag.ts 与 `effect/runtime-flags.ts` 两个来源的用户面键 ⊆ 别名表，排除项显式列举；2026-11-12 评审补齐——原稿承诺的 CI 脚本当时并不存在）
   - 后置: 架构 §5.2 后置条件成立
   - 副作用论证: 仅 process.env 拷贝项写入
 
@@ -76,15 +78,12 @@
 
 - **Method 类型**：`export type Method = "curl" | "unknown"`。
 - **method()**：删 checks 数组与排序；保留两个分支：`process.execPath` 含 `path.join(".fmcode", "bin")` → `"curl"`；含 `path.join(".local", "bin")` → `"curl"`；否则 `"unknown"`。
-- **latest()**：签名简化为 `() => Effect<string>`（无 method 参数分支——或保留参数以最小化调用面改动，细化定夺：**保留参数**，server handler 仍传，内部忽略；避免动 httpapi 协议）。唯一实现：GitHub API（#65 前先指向 `lihaokun/opencode/releases/latest`——**本步骤即改 URL**，与 #65 的完整双渠道实现解耦：先修"升级换回官方版"的危害，渠道语义 #65 落地）。
-- **upgrade()**：只留 curl case；npm/pnpm/bun/brew/choco/scoop case 删除；`upgradeCurl`/`upgradeScriptShell` 删除（#65 重写进程内替换——本步骤 curl case 临时保留还是先删？**决策：本步骤把 upgrade() 收缩为 curl-only 但保留现有 upgradeCurl 实现**（URL 换成不可达？否——upgradeCurl 指向 opencode.ai/install 会装官方版，危害不除）。**最终决策：latest() 改 fork URL；upgrade() 的 curl case 改为返回明确错误 "use the installer script from the release page"**——自动更新入口（cli/upgrade.ts）在 `method === "curl"` 时不再自动执行，等 #65 提供进程内替换。危害即刻消除（不会换回官方版），#65 只需替换这个 stub。
-- **schema/helper 删除**：`NpmPackage`、`BrewFormula`、`BrewInfoV2`、`ChocoPackage`、`ScoopManifest`、`getBrewFormula`、`upgradeScriptShell`、`NpmConfig` import、`httpOk` 若无消费者随之删。
-- **`cli/upgrade.ts`**：`method === "unknown"` → 现状 return（不升级）；`method === "curl"` → 因 upgrade 为 stub，行为改为发 `UpdateAvailable` 事件（notify 语义）后 return——**自动更新在 #65 落地前整体降级为纯提示**，与 release note 现行"autoupdate: false"要求一致但不再危险。
-- **`cli/cmd/upgrade.ts`**：`--method` 选项与 choices 删除（`detectedMethod` 直用）；`method === "unknown"` 的"仍要安装？"交互随 stub 语义调整——unknown 时直接提示手动安装方式并退出（不再提供绕过）；有 target 或无 target 均走 stub 提示（"从 release 页下载安装"），不执行替换。
-- **uninstall.ts**：映射表删除；`method` 参数保留（curl → 清 binary/shell PATH；unknown → 只清目录）。shell 配置清理**只认安装器写入的形态**：`# fcode` 标记紧跟一条指向 `~/.fcode/bin` 的 `export PATH=`/`fish_add_path`，或一条独立的指向 `~/.fcode/bin` 的 PATH 行；裸 `# fcode` 注释不认领（注释下用户自己的 PATH 行不删）；`--install-dir` 自定义目录的块不自动删（卸载时无法得知当时的目录，文档说明）；所有含块的候选 profile 都清理，不只第一个。官方 opencode 的 PATH 行属于另一份安装，目录隔离后不在 fcode 卸载范围内（2026-12-01 评审修订 P2-4 → 2026-12-04 独立审查 R-5/决策 D-C 修订：第二轮的「标记下一行任意目录都删」会吃掉用户自己的 PATH 行）。
+- `latest(channel)` 和 `upgrade(method, target)` 的最终实现见 [#65 自动更新设计](../fork-autoupdate/detailed-design.md)。发布版从本 fork 的 GitHub releases 取包，安装方法为 `unknown` 时不自升级。
+- `fcode upgrade` 默认跟随当前渠道。指定版本时只校验目标，允许降级和切换渠道，不查询最新版本。
+- `uninstall.ts` 清理所有候选 shell 配置文件，识别指向 `~/.fcode/bin` 的独立 PATH 行和带 `# fcode` 标记的安装块。允许缩进，保留裸注释、其他 PATH 行及 `bin-tools`、`bin2` 等相似目录。自定义安装目录的 PATH 由用户手动清理。命令提示用户自行移除二进制文件。
 - **正确性论证**（升级链路收敛）：
   - 前置: 决策"release-only 分发"
-  - 论证: latest() 指向 fork ⇒ 提示的版本号正确；upgrade stub ⇒ 不存在"换回官方版"的执行路径（危害根除）；手动命令给出明确指引 ⇒ 用户可完成升级（下载新 release 手动装，#65 后自动化）
+  - 查询和下载均使用本 fork 的固定地址。只有通过版本检查和摘要校验的发布包才会进入替换步骤。
   - 不变量保持: 事件类型（UpdateAvailable/Updated）不变；`getReleaseType` 语义不变（签名已改为收已解析版本）；`userAgent()` 已随无消费者接口一并删除（2026-12-04，D-10/✚c）
   - 无回归: 现有 installation 测试按新形态修订（npm/brew 等 latest 用例删除，curl/unknown 用例保留）
 
@@ -103,7 +102,7 @@
 - `script/build.ts`：`outfile: dist/<name>/bin/opencode` → `bin/fmcode`；smoke test `binaryPath` 同步；`--user-agent=opencode/${Script.version}` 不改。
 - `package.json` bin 字段**删除**（2026-12-01 评审修订，D3）：原指向 npm 发布用的 node shim `bin/opencode`（从 npm 拉 `opencode-<platform>` 包再启动），fork 的 package 为 `private: true` 且不发 npm，shim 对 fork 永远跑不通；连同 shim 文件一起删除，`packages/core/package.json` 同一性质的死 bin 字段一并删除。`bun.lock` 只删对应 workspace bin 块（手工编辑，`--frozen-lockfile` 验证通过；整体重锁会引入与本改动无关的 hoisting 漂移）。
 - `nix/opencode.nix` 与 `packages/opencode/Dockerfile`（2026-12-01 评审补充，D5）：产物路径 `dist/<name>/bin/fcode`、`$out/bin/fcode`、`share/fcode/schema.json`、completion `--cmd fcode`、Docker `ENTRYPOINT ["fcode"]`。注意 `nix-eval` 只求值 drvPath 不执行 installPhase，此路径改动未被 CI 验证；nix 包的 attr 名（`packages.<system>.opencode`）与 `opencode-desktop` 不改（内部包名，见调研 §1.3）。
-- `fork-release.yml`：资产名生成处 `opencode-` → `fmcode-`；`OPENCODE_CHANNEL: dev` → `latest`（§1.4 选项 b）；内嵌 INSTALL heredoc 的 `~/.opencode/bin` → `~/.fmcode/bin`；`__DOCS_BRANCH__` 链接不变。
+- `fork-release.yml` 发布的资产使用 `fcode-` 前缀，`OPENCODE_CHANNEL` 固定为 `latest`。发布说明将 `__RELEASE_TAG__` 替换为本次 tag，使安装脚本 URL、`--version` 参数和 `FORK_INSTALL.md` 链接保持一致。
 - `FORK_INSTALL.md`：二进制名、安装路径、迁移步骤（架构 §6；**2026-12-04 修订**：release channel 由 `dev` 改 `latest`，库文件须**重命名** `opencode-dev.db → opencode.db`，不是「一条 mv 无重命名」）、先卸官方包说明、`fcode --version` 校验命令。
 
 ### 5.7 `index.ts` 接线
@@ -112,10 +111,10 @@
 
 ## 6. 测试计划
 
-- 单元：env-alias 三态 + 清单外键（子进程形态：`bun -e` 设 FMCODE_* 后 import env-alias，断言 OPENCODE_* 出现/不覆盖）；method() 的 `.fmcode/bin`、`.local/bin`、其他三分支。
+- 单元：env-alias 三态 + 清单外键（子进程形态：`bun -e` 设 FCODE_* 后 import env-alias，断言 OPENCODE_* 出现/不覆盖）；method() 的 `.fmcode/bin`、`.local/bin`、其他三分支。
 - 回归：installation 测试修订（删包管理器源用例）；全量 config/tui/plugin 套件（Global.Path 消费面零逻辑改动证明）；凭据读写回归（login→读回落 fmcode 侧；opencode 侧 auth.json 存在时 fmcode 读不到它——隔离性负例）。
 - E2E（真实进程，隔离 XDG）：首启建 fmcode 七目录；`~/.local/share/opencode/auth.json` 存在时 fmcode 侧未登录（隔离负例，`debug config` 或 providers 命令验证）；凭据写入路径用 `auth` 模块的 set API 在单测覆盖（CLI 登录是交互式 OAuth，不做真实进程自动化）；`fmcode --version`/`--help` 文案；dev 构建 `OPENCODE_CHANNEL=dev` → `opencode-dev.db`，模拟 release `latest` → `opencode.db`。
-- 边际：`OPENCODE_DB` 显式路径（零改动验证）、`FMCODE_CONFIG` 设置后等效 `OPENCODE_CONFIG`、Windows（CI 无 runner 则记录未测面）。
+- 边际：`OPENCODE_DB` 显式路径（零改动验证）、`FCODE_CONFIG` 设置后等效 `OPENCODE_CONFIG`、Windows（CI 无 runner 则记录未测面）。
 
 ## 7. 完整性自检 checklist
 

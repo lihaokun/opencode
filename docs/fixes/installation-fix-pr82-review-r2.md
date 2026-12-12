@@ -592,3 +592,30 @@ R-1/R-2/R-3 的复现即审查方式本身：R-1 用 `fs.promises.mkdtemp` 钩�
 | D-K isFile 判定 | **a.** 去掉 `extname` 启发式 | b 维持只加注释 |
 | D-L 低优先级 | **L1–L8 全做** | — |
 | D-M 节奏 | **a.** 全部作第 5 批，先文档后实施 | b 分两批 |
+
+## 第三轮收尾（Round 3，2026-12-13）
+
+本轮基线为 `7cd3ec3112`。以下结果来自 Linux 上的本地验证，使用 Bun 1.4.5。
+
+| 范围 | 修复与回归检查 |
+|---|---|
+| C1、C2、C7 · #67 | 自定义工具可独立触发 SDK 安装。组织配置、托管目录与 macOS 偏好全部合并后再检查插件来源。服务端和 TUI 按规范化路径去重，根目录也能正确匹配。两种构建均注入插件包版本。 |
+| C3、C8 · #66 | 本地 MCP 识别 `fcode` 和 `opencode` 的命令名与安装路径。卸载时整块移除缩进的 PATH 配置，保留相似目录、独立注释和原有换行。 |
+| C4、C6、C9、C10 · #65 | 指定目标跳过 `latest()`。稳定版响应校验标签和渠道，无参数升级拒绝跨渠道。先校验原始版本再移除一个 `v`，重复前缀在下载前被拒绝。HTTP 非法输入返回 400，成功返回规范化版本。 |
+| C5、P2 · #65 | 传输失败、停滞或中断时先关闭写入器再删除文件。Linux 测试核对文件描述符与 staging 清理。发布元数据和校验文件正文各限时 30 秒。macOS 与 Windows 锁键统一折叠大小写，Windows 替换窗口保护旧程序。 |
+| Part 2 · L1–L4 | CLI、TUI 和会话结束页共用四行 24 列 `fcode` 字标，`--mini` 进出均显示 F。更新终端标题、通知、错误、权限及命令提示。保留 ACP 身份、配置文件名、声音包 ID、上游服务和 Go 图案。 |
+
+`./packages/sdk/js/script/build.ts` 成功，仅更新旧版 SDK 的 `ServerConfig` 描述。生成器报告 `@hey-api/sdk` 的 `instance` 选项已弃用。`packages/client` 中 `bun run generate` 成功且没有跟踪文件变化。client、core、tui、opencode 四个包的 `bun typecheck` 均以 0 退出。
+
+| 验证 | 通过 | 跳过 | 失败 | 其他输出 |
+|---|---:|---:|---:|---|
+| core `test/global.test.ts` | 2 | 0 | 0 | 3 次断言 |
+| TUI 全套，51 个文件 | 256 | 4 | 0 | 8 个快照，3121 次断言 |
+| opencode 指定的 16 个文件及 `local-command.test.ts`、`ui-logo.test.ts` | 319 | 3 | 0 | 34 个快照，9449 次断言 |
+| Python `fork_install_test.py` | 15 | 0 | 0 | `Ran 15 tests`，`OK` |
+
+TUI 的 4 个跳过项来自已有的文件树和输入历史测试。opencode 的 3 项仅在 Windows 上运行。额外将两个禁用自动更新的环境变量都设为 `1` 后重跑 `upgrade.test.ts`，11 项全部通过。沙箱首次阻止本地监听、子进程管道和 XDG 写入，允许访问并隔离临时目录后完成验证。未在 Windows 或 macOS 上实跑。
+
+fast-check 使用固定种子。shell 清理为 `82066`，200 轮。插件路径为 `82067`，250 轮。已有版本比较测试以 `0x666d` 为基准，生成 100 个样本并检查 2000 组三元组。TUI 随机树测试覆盖 `5000` 至 `5059` 共 60 个种子。
+
+`git diff --check` 通过。`git status -sb` 中唯一的未跟踪文件为原有的 `packages/opencode/config.json`，SHA-256 与工作前一致。

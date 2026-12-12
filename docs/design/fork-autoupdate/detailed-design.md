@@ -13,7 +13,7 @@
 - `packages/opencode/src/util/archive.ts` — `extractZip` 改为 `-LiteralPath` + 引号转义 + stderr 透出（2026-12-04 修订；tar 路径为 `upgrade()` 内联命令，无 `extractTarGz`）
 - `FORK_INSTALL.md` — 删"关闭自动更新"残留段（fmcode-1 已标作废，本子计划移除）
 
-不涉及：`method()`、`getReleaseType`、事件 schema、httpapi handler（`global.upgrade` 走 `err.message`，无需改）、TUI 侧。
+`method()`、事件 schema 和 TUI 调用方式保持不变。`getReleaseType(ForkVersion, ForkVersion)` 接收两个解析后的版本。`POST /global/upgrade` 的输入校验见 §5.8。
 
 ## 2. 与已有代码的复用点
 
@@ -31,7 +31,7 @@
 
 ## 4. 数据结构定义
 
-见架构 §3（`ForkVersion`、`VersionComparison`）。模块私有，不导出类型；无新增跨模块共享类型。`ForkVersion` 的解析正则与比较律实现见 §5.1。
+`installation/version-compare.ts` 导出 `ForkVersion`，供比较器和 `getReleaseType` 共用。比较结果为 `-1 | 0 | 1`。解析规则见 §5.1。
 
 ## 5. 模块细化
 
@@ -40,10 +40,10 @@
 #### 5.1.1 `parseVersion(text: string): ForkVersion | undefined`
 
 - **功能描述**：把 `v1.18.31-fmv2.1` / `1.18.31-fmv3-beta.17` / `1.18.31-fmv2` 解析为结构化版本；不匹配返回 `undefined`。
-- **调用关系**：callers: `compareVersion`、`cli/upgrade.ts`（渠道判定）、§5.2 beta 渠道过滤；callees: 无（纯正则 + Number）。
+- 发布查询、自动和手动升级入口、`upgrade` 及 HTTP 输入校验都调用 `parseVersion`。
 - **实现思路**（推导连续）：
-  1. `text.replace(/^v/, "")` 去前导 v
-  2. 正则 `^v?(NUM)\.(NUM)\.(NUM)-fmv(NUM)(?:\.(NUM))?(?:-beta\.(NUM))?$`（`NUM = (0|[1-9][0-9]*)`）捕获基线三段、N、M（可选）、k（可选）；**锚定首尾**（`^...$`）——`1.18.31-fmv3-pr59.2`、`1.18.31`、`01.18.31-fmv2` / `1.18.31-fmv02` / `-beta.01`（任何段的前导零）等一律不匹配（2026-12-04 评审 P1-10：全段禁前导零，与 `fork-release.yml`、`fm-install.py` 三处文法逐字符一致）
+  1. 传入原始字符串。解析器用 `text.replace(/^v/, "")` 去掉至多一个前导 v。
+  2. 正则 `^(NUM)\.(NUM)\.(NUM)-fmv(NUM)(?:\.(NUM))?(?:-beta\.(NUM))?$` 捕获基线三段、N、可选的 M 和 k。`NUM = (0|[1-9][0-9]*)`，因此任何段的前导零、重复的 v、空格和额外后缀都会被拒绝。
   3. 各捕获段转 Number；M 缺省 0；k 缺省 0
   4. `channel = k 存在 ? "beta" : "stable"`（`-beta.0` 是 beta；2026-12-04 修订，原稿写 `k > 0`，被第一轮评审的 `-beta.0` 用例证伪）
   5. 返回 `{ baseline: {major, minor, patch}, generation: N, ordinal: M, channel, betaNumber: k }`
@@ -75,55 +75,55 @@
 ### 5.2 `installation/index.ts` — `latest(channel)`
 
 - **功能描述**：双渠道最新版本号（不带 v 前缀）。
-- **签名**：`latest(channel: "stable" | "beta") -> Effect<string>`（**替换**现有 `latest(method?)` 的参数语义。调用点核实：cli/upgrade.ts、cli/cmd/upgrade.ts、`info()` 内部（server httpapi `InstallationInfo.latest` 字段——**取 `"stable"`**，管理面展示的"最新版"应为正式渠道）。
+- `latest(channel: "stable" | "beta") -> Effect<string, UpgradeFailedError>` 由自动更新入口和未指定目标的手动命令调用。
 - **实现思路**：
-  1. stable：`GET /repos/lihaokun/opencode/releases/latest` → `tag_name` 去 v（现有实现逻辑，仅换 channel 参数语义）
-  2. beta：`GET /repos/lihaokun/opencode/releases?per_page=100` → 逐条 `parseVersion(tag_name)`，取 `channel === "beta"` 的条目（**文法过滤是真正的门**——`-beta.k` 后缀即在 beta 渠道；`prerelease === true` 字段作辅助过滤，但注明 fork-release.yml 仅在后期的 release create 才加 `--prerelease`，历史条目可能缺该标记，故文法判定优先）→ `compareVersion` 归约取最大 → 去 v 返回
-  3. beta 空集（过滤后无元素）→ `UpgradeFailedError("no beta release found")`（2026-12-04 修订：原稿写 orDie，实现一直是 typed failure）。列表过滤 `draft === false`（2026-12-04，评审 P2-3：误建的 draft 不该被当成最新 beta）；**不翻页**——仓库当前 9 个 release，`per_page=100` 单页覆盖，引入条件：release 总数 ≥ 80 时加 `page=` 循环。三个 GitHub 请求共用 `Effect.timeout("30s")`——只覆盖到响应头（`HttpClient.transform` 包的是 `execute`），资产 body 另有 60s **空闲**超时（`Stream.timeoutOrElse`，每个 chunk 之间；慢而持续的下载不受限，停滞的连接会被打断并释放升级锁；2026-12-04 独立审查 L8）。
+  1. 稳定版查询 `GET /repos/lihaokun/opencode/releases/latest`。先校验 `parseVersion(tag_name)` 和 `channel === "stable"`，再去掉前导 v。无效标签或 beta 标签返回 `UpgradeFailedError`。
+  2. beta 查询 `GET /repos/lihaokun/opencode/releases?per_page=100`。排除草稿，按标签文法筛选 beta，由 `compareVersion` 取最大版本。历史条目的 `prerelease` 标志可能为 false，因此只解码该字段。
+  3. 没有 beta 时返回 `UpgradeFailedError("no beta release found")`。目前只读第一页，发布数达到 80 时需加入分页（D-9）。响应头和发布元数据正文各有 30 秒超时，超时转为 `UpgradeFailedError`。
 - **分支覆盖**：stable 端点 / beta 端点非空 / beta 过滤后空（typed failure）/ draft 条目被过滤 / 超时（typed failure）/ API 非 200（httpOk 抛 → 调用方处理）。
 - **正确性论证**：
   - 前置: H1/H5（资产与列表假设）
-  - 论证: beta 路径取比较器最大 ⇒ created_at 序不影响结果（决策 2）；`/releases/latest` 端点语义排除 pre-release ⇒ stable 结果必为 stable（决策 3）；去 v 与 parseVersion 接受前导 v 对称
+  - beta 版本排序与发布时间无关。稳定版响应也经过文法检查，可拦截未标成预发布的 beta。
   - 副作用论证: 网络读 + 无写
 
 ### 5.3 `installation/index.ts` — `upgrade(method, target)`（进程内替换）
 
-- **功能描述**：架构 §2 步骤 1-6 的实现，替换 stub。
+- 对应架构 §2 的升级步骤 1–7。
 - **实现思路**（推导连续，含全部分支与退出）：
   1. **守卫**：`method !== "curl"` → `UpgradeFailedError`（"local builds cannot self-upgrade"）。退出
-  2. **定位**：`binDir = dirname(process.execPath)`；`target` 经 `parseVersion` 取 `ver`（**undefined → UpgradeFailedError**——手动入口传不可解析 target 在调用方已挡，此处防御）
-  3. **资产名**：`asset = fmcode-${platform}-${arch}${platform === "win32" ? ".zip" : ".tar.gz"}`（platform 映射 darwin/linux/win32 × arm64/x64，与 fork-release 矩阵一致）
+  2. 用 `parseVersion(raw)` 校验原始输入。通过后再去掉单个前导 v 构建下载地址，安装目录为 `dirname(process.execPath)`。
+  3. 资产名为 `fcode-<platform>-<arch>` 加扩展名。平台为 darwin、linux 或 windows，Windows 使用 `.zip`，其余使用 `.tar.gz`。
   4. **URL**：`https://github.com/lihaokun/opencode/releases/download/v${target}/${asset}` 与 `.../sha256sums.txt`（release 资产 URL 形态，fork-release 上传路径核实）
-  4b. **互斥与 staging 目录**（2026-12-04 评审修订，P1-6 / D-3）：整个「mkdir → 替换」临界区包在 `Flock.effect("upgrade:<binDir>")`（仓内 `core/src/util/flock.ts`，mkdir 型跨进程锁 + 心跳过期 60s）内，等待上限 60s → `UpgradeFailedError("another upgrade is in progress")`；staging 用 `fs.mkdtemp(<binDir>/.staging-)`（每次升级独立目录）。动机：多窗口 TUI 的启动自动更新、自动 + 手动 `upgrade`、自动 + `POST /global/upgrade` 会并发指向同一版本，固定目录名会让两个进程互相覆写下载/解压产物、一方 `cleanup` 删掉另一方正在 rename 的文件；强杀残留的脏目录也会被静默复用。锁消除重复替换与 Windows `.old` 交错，mkdtemp 消除共享与残留复用——两者互补。旧命名的 `.staging-<ver>` 残留**不顺手清理**（不是本次创建的，不知是否有人在使用）。
+  4b. **下载前先加锁**。`Flock.effect` 以 `upgrade:<binDir>` 为键，路径经 `path.resolve` 规范化，Windows 和 macOS 还转为小写。最多等待 60 秒。持锁后用 `fs.mkdtemp` 在安装目录中创建独立的 `.staging-` 目录，直到替换和清理结束才释放锁。旧的临时目录不会被重用或删除。
   5. **下载资产**：`downloadToFile(url, stagingZip)`（§5.4）返回 `{ bytes, sha256 }`——失败 → 清理 → `UpgradeFailedError`。退出
-  6. **下载 sha256sums.txt**（文本，`response.text` 可，文件小）：解析 `<hex>␣␣<filename>` 行（H4），取 `asset` 行的 hex——**行不存在 → UpgradeFailedError**（资产与校验文件不同代的防御）
+  6. 读取同一 release 的 `sha256sums.txt`。`response.text` 限时 30 秒，超时、缺少匹配行或出现重复行均返回 `UpgradeFailedError`。
   7. **校验**：用步骤 5 在下载流上增量算出的 sha256（`Bun.CryptoHasher("sha256")` 每个 chunk `update`）与 hex 比对——**不符 → 清理 → UpgradeFailedError("checksum mismatch")**（I_3：此时尚未解压、未触碰现役文件）。2026-12-04 修订：原实现下载后再 `arrayBuffer()` 整包二次读取算摘要（实测资产 76 MB：多一次堆分配 + 一次磁盘读），现改为流式摘要，不再二次读取；其正确性前提「摘要输入 = 落盘字节」由 §5.4 的写盘三通道保证（任何写丢失都是 typed failure 而非静默）。
   8. **解压**：`Archive.extractZip`（win，`-LiteralPath` + `'`→`''` 转义 + 非零退出透出 stderr，2026-12-04 评审 P1-8b）/ `tar -xzf`（§5.5）到 4b 创建的 staging 目录——失败 → 清理 → UpgradeFailedError
   9. **就位检查**：staging 内**恰好一个**顶层目录（多个 → 报错列出内容，不猜；2026-12-04 评审 P2-3），其 `bin/` 含 `fmcode`（win: `fmcode.exe`）与 `rg`——**缺 → 清理 → UpgradeFailedError**（解压成功但内容异常）
-  10. **替换**：staging `bin/` 内**全部文件**（`bin/fmcode`、`bin/rg`，含未来新增捆绑——无白名单，决策 5；**不含** `package.json`——2026-12-04 修订 D-8：它是 npm 平台约束元数据、运行时无读点、面向已删除的 npm 渠道，安装器也不放它）逐个 `fs.rename` 到 `binDir` 对应位置；**Windows 对 fmcode 可执行文件**：先 `rename(binDir/fmcode.exe → binDir/fmcode.exe.old)` 再 rename 新文件；顺序先 fmcode 后 rg 后其余（决策 5）。
-      - **Windows 主二进制回滚**（2026-12-04 评审修订 P1-8a / D-4）：park 成功后新 `fmcode.exe` 的 rename 失败 → `attempt(rename(.old → fmcode.exe))` 恢复旧文件，再报 `replacement failed`；回滚也失败时文案追加「旧版本保留为 fmcode.exe.old」。
+  10. **替换**。仅将解压出的 `bin/` 内文件逐个 `rename` 到安装目录。先替换 `fcode`，再替换 `rg` 等捆绑文件。包根目录的 npm 元数据 `package.json` 留在 staging。
+      - Windows 先将 `fcode.exe` 改名为 `fcode.exe.old`，再放入新文件。两个操作在不可中断区内进行，替换失败时恢复旧文件。`Effect.onInterrupt` 在现役文件缺失时尝试恢复。恢复失败时保留 `.old`。
       - **启动自愈**：park 之前若 `binDir/fmcode.exe` **不存在**而 `.old` 存在（上次回滚也失败），先 `rename(.old → fmcode.exe)` 恢复再走正常流程；`rm(.old)` 改为**仅当 `fmcode.exe` 存在时**执行（live 缺失时 `.old` 是备份不是残留——原实现重跑会删掉唯一的旧二进制，之后 park 报误导性的「another fcode running」）。
       - 其余 rename（rg 等）失败 → **中止但不清除已替换文件**（失败点之后的步骤未执行；已 rename 的文件保留——回滚已改名者无法恢复被覆盖前的状态一致性，如实保留 + 报错，见论证）。此边界保持不回滚：POSIX 上自愈 = 重跑；Windows 上主二进制已由上一条保证
-  11. **清理**：staging 目录由 `Effect.ensuring(cleanup)` 兜底——所有退出（含下载失败、sums 404、解压失败、rename 失败）都删除本次的 mkdtemp 目录，`cleanup` 本身走 `attempt`（`Effect.promise → Effect.exit → Effect.asVoid`；2026-12-04 修订：原文写 `Effect.ignore`，它不吞 defect）。Windows 的 `.old` **不在本次升级末尾删除**（2026-12-01 评审修订，P1-1）：运行中的进程映像就是被改名的那个文件，进程退出前删不掉，原稿的末尾 `rm` 接 `orDie` 会让每次真实 Windows 升级在替换完成后以 defect 失败。改为**下一次** Windows 升级开头先 ignore-删上一次遗留的 `.old`（此时持有它的进程已退出），删不掉就忽略，随后 `rename(live → .old)` 若因残留失败会报错。
+  11. `Effect.acquireRelease` 在作用域退出时清理本次 staging 目录，包括下载、解压和替换失败及纤程中断。删除操作为尽力而为。Windows 的 `.old` 留至下一次升级，在确认现役程序存在后再尝试删除。
   12. 返回 void
 - **分支覆盖**：守卫 2 路 / target 不可解析 / 锁等待超时 / staging 创建失败 / 下载失败（含写盘失败三通道）/ 校验行缺失 / 校验不符 / 解压失败 / 顶层目录非唯一 / 就位缺文件 / rename 失败（Unix）/ Windows park 失败 / Windows 主二进制 rename 失败→回滚 / 全成功——十五路。
 - **退出覆盖**：仅两条正常退出（成功 void；各失败 UpgradeFailedError）；无异常逃逸——**前提是 fs 步骤走 `Effect.tryPromise`**（2026-12-01 评审修订：`Effect.promise` 里 promise 拒绝是 defect，`Effect.mapError` 看不到，原实现的所有 typed fs 错误对真实拒绝不可达；尽力而为的步骤用 `attempt`（`Effect.promise → Effect.exit → Effect.asVoid`），`Effect.ignore` 同样不吞 defect）。**部分替换失败是唯一"现役目录被部分更新"的退出**——I_2 在此边界收窄为"fmcode 可执行文件本身无中间态"，见论证。
-- **callee 契约**：`Flock.effect`（mkdir 原子创建 + 心跳续约 + 持有者死亡 60s 后过期；超时抛 typed error）；`fs.mkdtemp`（原子创建唯一目录）；`fs.rename`（同目录原子；跨设备 EXDEV——staging 与目标同在 binDir 下，同文件系统，不可达）；`fs.rm`（recursive force）；`CryptoHasher`（增量 update）；`downloadToFile`（§5.4）。
-- **显式假设链**：步骤 4 依赖 fork-release 资产 URL 形态（H1）；步骤 6 依赖 H4 条目格式；步骤 9 依赖资产布局（实测 `bin/fmcode`+`bin/rg`+`package.json`）；步骤 10 依赖 H2 可写。
+- `Flock.effect` 通过原子创建目录和心跳续约实现互斥。`upgrade` 检查其退出结果并将获取锁失败转为 `UpgradeFailedError`。staging 与安装目录位于同一文件系统，`rename` 无需跨设备。
+- **显式假设链**：步骤 4 依赖 fork-release 资产 URL 形态（H1）；步骤 6 依赖 H4 条目格式；步骤 9 依赖资产布局（要求 `bin/fcode` 和 `bin/rg`）；步骤 10 依赖 H2 可写。
 - **正确性论证**：
   - 前置: H1-H5；method == "curl"
   - 论证:
     - **根因消除**：替换源 = fork release 资产（自产），校验 = 同 release 的 sha256sums（fork-release workflow 生成），链条闭环于本 fork 发版基础设施 ⇒ 不存在"外部脚本装官方版"的通道
     - **I_3**：步骤 7 在解压（8）/移动（10）之前，失败即退出且仅清理 staging ⇒ 现役文件零接触
-    - **I_2**：fmcode 可执行文件的替换是单次 `rename`（POSIX 原子）/ Windows 先 `.old` 后放新——任一时刻磁盘上的 fmcode 要么旧要么新；Windows 上「park 成功、新文件放不进」的窗口由**一回滚**收口（回滚也失败时磁盘上只有 `.old`，文案告知；下次升级的启动自愈恢复）。**并发**：同 binDir 的升级由 Flock 串行化，staging 由 mkdtemp 隔离——两个进程不会同时 rename 到现役路径。**边界如实声明**：步骤 10 中 rg/package.json 的 rename 失败时 fmcode 已是新文件而捆绑件未更新（G5 破坏的极窄窗口，概率 = rename 失败率，后果 = 新 fmcode 配旧 rg，自愈 = 重跑升级）；不为这个窗口做回滚——回滚本身（反向 rename）同样是可失败的，复杂度不成比例。此边界写入 FORK_INSTALL 升级说明（"升级失败请重跑一次"）
-    - **自动/手动同一实现**：upgrade 不比较版本（决策 8）——比较守卫在自动调用方（§5.6）
-  - 后置: 成功 ⇒ binDir 内 fmcode/rg 均为 target 版本（`package.json` 不再搬入）；失败（除 POSIX 部分替换）⇒ 现役文件不变
+    - **I_2** 由同一安装目录的互斥锁和逐文件 `rename` 保证。Windows 若无法恢复旧程序，下次升级会先尝试从 `.old` 恢复。主程序替换后若 `rg` 的替换失败，需要重跑升级以同步捆绑文件。
+    - 自动更新和无参数手动命令在调用 `upgrade` 前比较版本。显式目标可以降级。
+  - 成功后 `binDir` 中的 `fcode` 与 `rg` 来自同一版本。校验失败时现役文件不变。
   - 副作用论证: 写 = staging 目录、binDir 下被替换文件、Windows `.old`；网络 = 两个下载；无其他
 
 ### 5.4 `downloadToFile(url, dest)`（installation/index.ts 内部 helper）
 
-- **实现思路**（2026-12-04 评审修订 P1-7 / D-7）：`httpOk.execute(request)` → `response.stream` 逐块 `Stream.mapEffect(chunk => Effect.tryPromise(() => writer.write(chunk)))`——**await 每次写**（`FileSink.write` 在写 pending 时返回 Promise，`void` 掉会丢拒绝且无背压；实测 `/dev/full` 上原实现 `drained` 成功、`end()` 返回 0、4 次 unhandledRejection），同时 `hasher.update(chunk)`；返回 `{ bytes, sha256 }`。三处错误各有通道：`writer()` 同步抛 → `Effect.try` → `cannot open`；`write` 拒绝 → typed failure → 流失败 → **不调 `end()`**、删半截文件；`end()` 只在流成功后调用、失败独立报 `cannot close`（原实现先 `end()` 再看流结果，end 报错会掩盖真实网络错误）。`bytes` 计落盘字节，`=== 0` 守卫有效。**不做** Content-Length 进度（无 UI 需求）。
-- **分支覆盖**：成功 / 请求失败 / `writer()` 同步抛 / 某次 `write` 拒绝（流中断：不 end、删 partial）/ `end()` 失败 / 流成功但 0 字节。
+- `Effect.acquireUseRelease` 管理 `Bun.FileSink`。每个块写入完成后更新 SHA-256，等待下一个块最多 60 秒。流中断、写入失败、空闲超时或纤程中断时，释放逻辑先等待 `writer.end()` 再删除不完整的文件，并保留原始错误。
+- 成功路径严格检查 `writer.end()` 的结果，关闭失败时报告 `cannot close`、目标路径与底层原因。空文件也视为下载失败。
 - **正确性论证**：流式写 ⇒ 内存占用 O(chunk)，76MB 级资产不整载；每次写被 await ⇒ 流结果 = 落盘结果，流式摘要的输入即落盘字节；partial 清理 ⇒ staging 目录不残留半截文件误入步骤 7。
 - **副作用论证**: 写 dest 一个文件。
 
@@ -139,26 +139,26 @@
   2. `current = parseVersion(InstallationVersion)` → **undefined → return**（本地/PR 构建不检查，issue 表第 3 行）
   3. `latest = await Installation.latest(current.channel).catch(() => undefined)` → undefined return（静默，H3）
   4. `parsed = parseVersion(latest)` → undefined return（发布异常防御）
-  5. `compareVersion(parsed, current) <= 0` → return（**I_1/I_5：不降级、不重装**）
-  6. `kind = getReleaseType(InstallationVersion, latest)`（基线域）；`config.autoupdate !== "notify" && kind === "patch"` 不成立 → 发 `UpdateAvailable` 事件 → return（2026-12-01 评审修订 P1-6：`autoupdate` 在 schema 中可选，未配置时沿用上游语义**自动装** patch；原稿 `=== true` 让未配置退化为仅提示，与 FORK_INSTALL/调研矛盾）
+  5. 若 `compareVersion(parsed, current) <= 0` 或 `parsed.channel !== current.channel`，直接返回。
+  6. `kind = getReleaseType(current, parsed)`。仅在 `config.autoupdate !== "notify" && kind === "patch"` 时自动安装，其余情况发 `UpdateAvailable`。未配置时沿用自动安装 patch 的默认行为。
   7. 资格成立 → `method === "curl"` 才执行 `Installation.upgrade`（`"unknown"` 是 truthy，原 `if (!method)` 拦不住它，会把 unknown 传进 upgrade 再静默吞掉——评审 P2-6b），否则走通知；成功发 `Updated` 事件，失败静默（下次启动重试）
 - **分支覆盖**：关闭 / 不可解析 / 网络失败 / 相等 / 降级 / 基线 major / 基线 minor / notify 且 patch / 自动且 patch 全链。
 - **正确性论证**：
   - 前置: 决策 1/8；I_1
-  - 论证: 渠道由 `current.channel` 唯一决定（I_4）⇒ G1；步骤 5 守卫 ⇒ 自动路径替换仅在严格更新时发生（G2）；步骤 6 资格门合并了"只提示"的全部情形（基线变化、notify、非 true）
+  - 自动更新只会安装同渠道、严格更新的 patch 版本。基线 major 或 minor 变化时只提示。
   - 后置: 自动路径下无降级、无跨渠道、失败静默
   - 副作用论证: 事件发送 + 条件性 upgrade；无其他
 
 ### 5.7 `cli/cmd/upgrade.ts` — 手动入口
 
-- **实现思路**：现状流程保留（latest 取当前渠道、显示 From→To），改动两点：
-  1. **不做比较守卫**（决策 8）：`target` 显式给出时直接 `upgrade(method, target)`——允许降级/跨渠道；`parseVersion` 校验 target，undefined → 报错"unknown version format"
-  2. 无 target 时行为 = 取当前渠道 latest + 显示（无资格门，升级动作照常执行——手动语义：用户敲了命令就是要装）；**已是最新判定用 `compareVersion(parsed, current) <= 0` 且仅当 `current` 可解析**（评审 P2-3：`parseVersion(x) ?? parsed` 会让本地构建的版本与自身比较相等而拒绝一切升级）
-- **正确性论证**：手动显式指令优先；`parseVersion` 挡住乱串；stub→实装后此命令自动获得真升级（不改调用形状）。
+命令先确认安装方式支持自升级，再选择目标。
+1. 指定 `target` 时跳过 `latest()`，直接用 `parseVersion` 校验原始目标。通过后去掉前导 v，允许降级或切换渠道。
+2. 未指定目标时按当前渠道查询，当前版本不可解析时默认查询 stable。若当前版本可解析且渠道不符、版本相同或当前版本更新，则警告并退出。
+3. 校验失败时报告 `unknown version format`，不下载。每条退出路径只显示一次 `Done`。
 
 ### 5.8 清理
 
-- `UpgradeNotSupportedError` 类删除；`installation.test.ts` 的 stub 用例（2 个）替换为 §6 的实装测试；httpapi-global.test 的 stub mock 改回真实 upgrade mock（升级成功 200 / 失败 500 两用例——2026-12-04 修订：第一轮只落了 500 用例，200 用例本轮补回，并断言带 `v` 的 target 被 handler strip 后成功）。
+- `POST /global/upgrade` 使用 `parseVersion` 校验目标，格式错误返回 HTTP 400。处理器在校验后去掉至多一个前导 v。成功返回 200 和规范化版本，实际升级失败返回 500。
 - `Installation.info()` 与 `Info` 类型删除（2026-12-04，D-10：全仓无消费者、上游遗留死接口；恢复条件：需要 `/global/info` 类端点时从上游形状恢复并补错误通道）；`isLocal/isPreview/userAgent/USER_AGENT`、`ChildProcess`/`AppProcess` 导入与依赖同性质删除。
 - `FORK_INSTALL.md` 删除 fmcode-1 标记作废的"关闭自动更新"段（原文已带删除线）。
 
@@ -169,7 +169,7 @@
   - parseVersion 输入九类（§5.1.1 分支覆盖表），前导零、pr 后缀、缺 fmv 等负例 → undefined
   - **随机测试（fast-check 或手写种子循环）**：生成随机 ForkVersion 元组，验证性质——反对称（cmp(a,b) = -cmp(b,a)）、传递（cmp(a,b) 与 cmp(b,c) 一致 ⇒ cmp(a,c) 一致）、全序完全性（cmp 三态之一恒真）、正式性（stable(a) ∧ beta(b) ∧ 前四级相等 ⇒ cmp(a,b)=1）
 - **单元（latest）**：mock HTTP——stable 走 `/releases/latest`；beta 按**文法**过滤（含一条 `prerelease=false` 但 tag 带 `-beta.k` 的历史形态条目，验证不被字段误杀）后取比较器最大（列表乱序放置验证不依赖排序）；beta 空集行为
-- **单元（upgrade，文件层，tmpdir 真实 fs + mock HTTP/下载）**：校验不符 → 现役文件字节不变（I_3 回归）；解压内容缺 fmcode → 失败；全流程成功 → 三文件内容替换 + staging 清理；Windows 路径（win32 分支在 CI 无 runner 时记录未测面）
+- 升级测试使用临时目录和模拟 HTTP。检查摘要不符时现役程序字节不变、缺失文件时拒绝安装、成功时只替换 `bin/` 中的程序，且退出时清理 staging。Windows 文件替换需在对应平台验证。
 - **回归**：installation 全套、httpapi-global（mock 恢复真升级语义）、cli 套件、config 套件（Global.Path 面）
 - **E2E（真实构建二进制 + 隔离 XDG）**：
   - ~~起本地假 GitHub，通过环境变量把 API 基址指向本地~~ **2026-12-04 修订（D-5）**：运行时 env seam `FCODE_GITHUB_API/DOWNLOAD` 已删除——它在发布二进制里无条件生效且资产与 `sha256sums.txt` 同源，校验和对重定向 host 零防护；且全仓无任何测试消费它（单测经 `HttpClient` layer 注入）。真实二进制 E2E 的引入条件：**构建期 define**（`bun build --define`），只在测试构建中注入

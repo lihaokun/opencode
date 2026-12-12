@@ -125,6 +125,7 @@ cd packages/opencode
 OPENCODE_CHANNEL=dev OPENCODE_VERSION=1.18.31-fmv2.1 bun run script/build.ts --single
 
 # 2) 安装到 PATH 生效位置
+mkdir -p ~/.fcode/bin
 install -m 0755 dist/fcode-linux-x64/bin/fcode ~/.fcode/bin/fcode
 ```
 
@@ -205,7 +206,11 @@ Windows 上升级时正在运行的 `fcode.exe` 会被改名为 `fcode.exe.old` 
    mv ~/.local/share/opencode/opencode-dev.db-wal ~/.local/share/fcode/opencode.db-wal 2>/dev/null
    mv ~/.local/share/opencode/opencode-dev.db-shm ~/.local/share/fcode/opencode.db-shm 2>/dev/null
    ```
-3. 配置：`cp ~/.config/opencode/opencode.json ~/.config/fcode/`（文件名不变，只换目录）。凭据不继承（`auth.json` 在各自 data 目录），fcode 首次需要重新登录，MCP 的 OAuth 也要重新走。
+3. 迁移配置时保留文件名。若目标文件已存在，请手动合并配置，跳过下面的复制命令。凭据保存在各自数据目录的 `auth.json` 中，首次使用 fcode 需要重新登录并重新授权 MCP。
+   ```bash
+   mkdir -p ~/.config/fcode
+   cp ~/.config/opencode/opencode.json ~/.config/fcode/
+   ```
 4. 把 `~/.fcode/bin` 放到 PATH 前面（安装器会做），确认 `fcode --version`，然后删除旧的 `~/.opencode/bin` 和 shell 配置里的 `# lihaokun/opencode` 行（`fcode uninstall` 只清 fcode 自己的 `# fcode` 标记，不会动旧行）。
 
 ---

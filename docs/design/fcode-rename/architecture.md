@@ -4,8 +4,8 @@
 
 ## 1. 范围（步骤 1）
 
-改：二进制名、安装目录、数据/缓存/状态目录、环境变量前缀（后备兼容）、mDNS 名、release 资产名、分发收敛（删包管理器路径，调研 §4.2）；CLI 入口的用户可见文案——yargs describe/usage、补全脚本的命令名（`scriptName`）、命令横幅与提示、`--mini` 界面文案（splash 头、permission placeholder、「until fcode is restarted」）、`fcode pr` 与 ACP terminal-auth 指向的本二进制（2026-12-04 独立审查 D-D/D-E/D-F 补：调研清单遗漏）。
-不改：数据库文件名与命名函数（调研 §1.4）、内部包名（调研 §1.1）、发给提供商的 User-Agent、项目级 `.opencode/`（步骤 2 子计划）、**TUI（packages/tui）的品牌文案**与上游托管服务（步骤 3）、凭据模块代码（§4，零改动）；ACP 的 `agentInfo.name`/`AuthMethodID`（`OpenCode`/`opencode-login`）是与客户端配对的身份契约，不改。
+改：二进制名、安装目录、数据/缓存/状态目录、环境变量前缀（后备兼容）、mDNS 名、release 资产名、分发收敛（删包管理器路径，调研 §4.2）；CLI 入口的用户可见文案——yargs describe/usage、补全脚本的命令名（`scriptName`）、启动 ASCII logo、TUI 品牌文案（终端标题、通知、崩溃页、权限提示、首页与会话续接命令）、命令横幅与提示、`--mini` 界面文案（splash 头、permission placeholder、「until fcode is restarted」）、`fcode pr` 与 ACP terminal-auth 指向的本二进制（2026-12-04 独立审查 D-D/D-E/D-F 补：调研清单遗漏）。
+不改：数据库文件名与命名函数（调研 §1.4）、内部包名（调研 §1.1）、发给提供商的 User-Agent、项目级 `.opencode/`（步骤 2 子计划）、上游托管服务（步骤 3）、凭据模块代码（§4，零改动）；ACP 的 `agentInfo.name`/`AuthMethodID`（`OpenCode`/`opencode-login`）是与客户端配对的身份契约，不改。
 
 ## 2. 核心流程
 
@@ -14,7 +14,7 @@ fmcode 进程启动路径：
 ```
 进程启动
   → env 别名（index.ts 我们自己的首个 import，`packages/opencode/src/env-alias.ts`，零 src 依赖——内部包名不改，路径仍为 packages/opencode）
-      把已设的 FMCODE_X 拷到 OPENCODE_X（仅当 OPENCODE_X 未设）
+      把已设的 FCODE_X 拷到 OPENCODE_X（仅当 OPENCODE_X 未设）
   → Global 模块解析（core/global.ts，模块加载，先于一切服务）
       1. 计算目标根：<xdg>/fmcode
       2. mkdir fmcode 侧全部七个目录（data/config/state/tmp/log/bin/repos，现状 mkdir 全集，仅目录名跟随 app 变）
@@ -48,10 +48,10 @@ fmcode 进程启动路径：
 数据结构：EnvAlias（packages/opencode/src/env-alias.ts）
 
 字段：
-  - ALIASES: Array<[fmcodeKey, openCodeKey]> — 显式清单（用户面 Flag 子集，非全量 92 名）
+  - ALIASES: Array<[fcodeKey, openCodeKey]> — 显式清单（用户面 Flag 子集，非全量 92 名）
 
 类型不变量：
-  - 别名仅在 OPENCODE_X 未设且 FMCODE_X 已设时生效
+  - 别名仅在 OPENCODE_X 未设且 FCODE_X 已设时生效
   - 清单内名字逐一存在于 OPENCODE_ 全名单，且 flag.ts / effect/runtime-flags.ts 的用户面键 ⊆ 清单（`test/cli/env-alias.test.ts` 对齐测试；原稿写的 "CI grep 对齐检查" 当时并不存在，2026-11-12 评审补齐为测试）
 跨模块共享性：模块私有（入口一处消费）
 ```
@@ -98,16 +98,17 @@ issue 边界 2 原要求凭据"有自己就用自己，没有就用 opencode 的
 ```
 模块名称：环境变量别名
 
-功能描述：进程入口最早期，把已设且目标未设的 FMCODE_X 拷贝为 OPENCODE_X。
+功能描述：进程入口最早期，把已设且目标未设的 FCODE_X 拷贝为 OPENCODE_X。
 
 前置条件：在任何 OPENCODE_* 读点前执行。实现约束：本模块零 src import、**import 即执行拷贝（自带副作用）**——ESM 中全部 import 先于调用方模块体求值，"import 后再调用 apply()"无法覆盖 import 求值期间的读点；`index.ts` 把该 import 置于我们自己的 import 首位（外部包如 yargs 无 env 读点，顺序无涉；首个 env 敏感链是 `cli/heap.ts` → core/flag 模块级直读）。
 后置条件：对下游所有代码效果等同用户直接设置了 OPENCODE_X。
-不变式：显式 OPENCODE_X 永远胜过 FMCODE_X。
+不变式：显式 OPENCODE_X 永远胜过 FCODE_X。
 副作用：写 process.env（仅拷贝项）。
 
 ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
   - 收入：Flag 模块注册的用户面开关（flag.ts 全部键——含 Config.boolean 形态，键名相同）+ `effect/runtime-flags.ts` 经 effect Config 服务的用户面开关（第二个来源，2026-12-04 评审补）+ 非 Flag 的用户面直接读点（实现时从调研 §2.5 的 92 名单中按"用户面"标准逐一判定；注：`OPENCODE_DISABLE_AUTOUPDATE`/`OPENCODE_CONFIG`/`OPENCODE_DB` 等例其实都在 flag.ts 注册内，直接经 Flag 覆盖即可，无需单列）
-  - 不收：构建 define（OPENCODE_VERSION/CHANNEL/MODELS_DEV/PLUGIN_SDK_VERSION/WORKER_PATH/LIBC）、测试隔离（OPENCODE_TEST_*）、server 握手（OPENCODE_SERVER_PASSWORD/USERNAME/CONSOLE_TOKEN）、内部标记（OPENCODE_PID/CALLER/ROUTE/PLUGIN_META_FILE 等进程间契约）
+  - FCODE_SERVER_USERNAME 和 FCODE_SERVER_PASSWORD 分别映射到 OPENCODE_SERVER_USERNAME 和 OPENCODE_SERVER_PASSWORD。显式设置的 OPENCODE_SERVER_* 优先。
+  - 不收：构建 define（OPENCODE_VERSION/CHANNEL/MODELS_DEV/PLUGIN_SDK_VERSION/WORKER_PATH/LIBC）、测试隔离（OPENCODE_TEST_*）、OPENCODE_CONSOLE_TOKEN、内部标记（OPENCODE_PID/CALLER/ROUTE/PLUGIN_META_FILE 等进程间契约）
 正确性论证：
   - 前置: 执行时点早于一切读点（模块顺序保证）
   - 论证: 拷贝后下游读 OPENCODE_X 得 FCODE_X 值；显式 OPENCODE_X 存在时不拷 ⇒ 不变式成立；清单完整性由 `test/cli/env-alias.test.ts` 的对齐测试机械保证（flag.ts 全键 ⊆ 别名表，排除项显式列举；2026-11-12 评审补——原稿承诺的 "CI grep 对齐检查" 当时并未存在，清单已漂移 4 键；2026-12-04 第二轮评审再补：`effect/runtime-flags.ts` 是第二个用户面开关来源（effect Config，不在 flag.ts 注册），对齐测试同样扫描它，`OPENCODE_PURE`（`--pure`）由此补入）
@@ -125,7 +126,7 @@ ALIASES 清单构成（§调研 5.3 讨论 B 的落地口径）：
 
 - script/build.ts：outfile dist/<name>/bin/fmcode；smoke test 路径同步；--user-agent 不改
 - packages/opencode/package.json：bin 字段删除（npm shim 对 fork 无意义，见细化 §5.6；2026-12-01 评审修订）
-- fork-release.yml：资产名 fmcode-<os>-<arch>；OPENCODE_CHANNEL=dev → latest（调研 §1.4 选项 b）；安装说明 ~/.fmcode/bin；release note 不再要求关闭自动更新（#65 已随本 PR 落地；安装器默认写 `autoupdate:false` 是保守选择，2026-12-04 修订）
+- fork-release.yml：资产名 fcode-<os>-<arch>；OPENCODE_CHANNEL=dev → latest（调研 §1.4 选项 b）；安装说明用 __RELEASE_TAG__ 将脚本、版本和文档固定到同一 tag。release note 不再要求关闭自动更新（#65 已随本 PR 落地；安装器默认写 `autoupdate:false` 是保守选择，2026-12-04 修订）
 - FORK_INSTALL.md：安装路径、迁移步骤（见 §6，含两种库名 glob）、先卸官方包说明（调研 §4.3）、凭据不继承说明（§4.2）
 ```
 
@@ -189,5 +190,5 @@ G3：凭据路径恒 fmcode 侧（§4.1 后置条件）⇒ opencode 凭据文件
 
 - I_1: Global.Path 全路径恒为 fmcode 侧——维护方：core/global.ts 单点；preservation：类型冻结 + 无第二 mkdir 入口
 - I_2: 进程内路径恒定——维护方：模块加载一次解析；preservation：不导出可变引用
-- I_3: 显式 OPENCODE_X 优先于 FMCODE_X——维护方：env-alias 单点；preservation：别名仅拷贝缺失目标，下游单一读点
+- I_3: 显式 OPENCODE_X 优先于 FCODE_X——维护方：env-alias 单点；preservation：别名仅拷贝缺失目标，下游单一读点
 - I_4: 凭据与 opencode 零交互——维护方：§4 路径直拼；preservation：无任何 opencode 侧路径构造进入凭据模块（评审 grep `opencode` 于 auth/mcp 模块）
