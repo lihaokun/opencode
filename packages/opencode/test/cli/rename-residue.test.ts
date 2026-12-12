@@ -43,3 +43,38 @@ describe("rename residue (round 2 audit)", () => {
     expect(source).not.toContain('command: "opencode"')
   })
 })
+
+describe("fcode branding", () => {
+  test("both mini badges use the f glyph and run passes the CLI name", () => {
+    const splash = read("cli/cmd/run/splash.ts")
+    expect(splash.match(/logo\.left\.slice\(1\)/g)).toHaveLength(2)
+    expect(splash).not.toContain("go.right.slice(1)")
+    expect(read("cli/cmd/run.ts")).toContain('$0: "fcode"')
+  })
+
+  test("the local MCP transport runs fcode in Bun mode", () => {
+    const source = read("mcp/index.ts")
+    expect(source).toMatch(/name === "fcode".*BUN_BE_BUN: "1"/)
+    expect(source).toContain("...localCommandEnv(cmd)")
+  })
+
+  for (const file of [
+    "app.tsx",
+    "attention.ts",
+    "component/error-component.tsx",
+    "component/dialog-status.tsx",
+    "routes/session/permission.tsx",
+    "util/error.ts",
+    "util/presentation.ts",
+    "feature-plugins/home/tips-view.tsx",
+    "feature-plugins/sidebar/footer.tsx",
+  ]) {
+    test(`${file} keeps the fork name in user-facing text`, () => {
+      const source = read("../../tui/src", file)
+      expect(source).toContain("fcode")
+      // Provider names and the GitHub /opencode command belong to upstream.
+      expect(source).not.toMatch(/\bOpenCode\b(?! (?:Zen|Go)\b)|(?<!\/)\bopencode\s|~\/\.config\/opencode|OC \| /)
+      expect(source).not.toContain('DEFAULT_TITLE = "opencode"')
+    })
+  }
+})
