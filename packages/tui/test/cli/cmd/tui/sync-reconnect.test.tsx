@@ -1,0 +1,241 @@
+/** @jsxImportSource @opentui/solid */
+import { expect, test } from "bun:test"
+import type { GlobalEvent } from "@opencode-ai/sdk/v2"
+import { tmpdir } from "../../../fixture/fixture"
+import { json, mount, wait } from "./sync-fixture"
+
+const sessionID = "ses_reconnect"
+const messageID = "msg_reconnect"
+const partID = "prt_reconnect"
+const session = {
+  id: sessionID,
+  title: "reconnect",
+  time: { created: 0, updated: 0 },
+  version: "1.15.13",
+  directory: "/tmp/opencode/packages/opencode",
+}
+const assistant = {
+  id: messageID,
+  sessionID,
+  role: "assistant" as const,
+  agent: "build",
+  modelID: "model",
+  providerID: "test",
+  mode: "build",
+  parentID: "msg_user",
+  path: { cwd: session.directory, root: session.directory },
+  cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  time: { created: 1, completed: undefined as number | undefined },
+}
+
+function connected(id: string): GlobalEvent {
+  return { directory: "/tmp/other", project: "proj_test", payload: { id, type: "server.connected", properties: {} } }
+}
+
+test("a reply that finished while the event stream was down stops spinning once the stream reconnects", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+
+  let completed: number | undefined
+  let text = ""
+  const { app, emit, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      return json([
+        {
+          info: { ...assistant, time: { created: 1, completed } },
+          parts: [{ id: partID, sessionID, messageID, type: "text", text }],
+        },
+      ])
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    return undefined
+  }, tmp.path)
+
+  try {
+    // The first `server.connected` follows a fresh bootstrap and is not a reconnect.
+    emit(connected("evt_initial"))
+    await sync.session.sync(sessionID)
+    expect(sync.session.status(sessionID)).toBe("working")
+
+    // The reply finishes on the server while the stream is down, so its
+    // completion event never reaches the client.
+    completed = 2
+    text = "done"
+    emit(connected("evt_reconnect"))
+
+    await wait(() => sync.session.status(sessionID) === "idle")
+    expect(sync.data.message[sessionID][0].time).toMatchObject({ completed: 2 })
+    expect(sync.data.part[messageID][0]).toMatchObject({ text: "done" })
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a session that became busy on the server during the gap is reloaded", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+
+  let busy = false
+  let reloads = 0
+  const { app, emit, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      reloads++
+      return json([{ info: { ...assistant, time: { created: 1, completed: 2 } }, parts: [] }])
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    if (url.pathname === "/session/status") return json(busy ? { [sessionID]: { type: "busy" } } : {})
+    return undefined
+  }, tmp.path)
+
+  try {
+    emit(connected("evt_initial"))
+    await sync.session.sync(sessionID)
+    expect(sync.session.status(sessionID)).toBe("idle")
+
+    busy = true
+    emit(connected("evt_reconnect"))
+    await wait(() => reloads === 2)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("inactive idle sessions are refreshed on their next visit", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+
+  let statusCalls = 0
+  let reloads = 0
+  const { app, emit, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      reloads++
+      return json([{ info: { ...assistant, time: { created: 1, completed: 2 } }, parts: [] }])
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    if (url.pathname === "/session/status") {
+      statusCalls++
+      return json({})
+    }
+    return undefined
+  }, tmp.path)
+
+  try {
+    emit(connected("evt_initial"))
+    await sync.session.sync(sessionID)
+    expect(sync.session.status(sessionID)).toBe("idle")
+
+    emit(connected("evt_reconnect"))
+    await wait(() => statusCalls >= 2 && sync.recovery() === "idle")
+
+    expect(reloads).toBe(1)
+    await sync.session.sync(sessionID)
+    expect(reloads).toBe(2)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("reload even an idle visible session; a failed snapshot cannot blank the screen", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  let reads = 0
+  const { app, emit, route, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      if (++reads === 2) return json({}, { status: 503 })
+      return json([
+        {
+          info: { ...assistant, time: { created: 1, completed: 2 } },
+          parts: [{ id: partID, type: "text", text: `snapshot ${reads}` }],
+        },
+      ])
+    }
+    if (url.pathname === "/permission") return json([{ sessionID, id: "per_gap" }])
+    if (url.pathname === "/question") return json([{ sessionID, id: "que_gap" }])
+    if (url.pathname.endsWith("/todo") || url.pathname.endsWith("/diff")) return json([])
+    return undefined
+  }, tmp.path)
+  try {
+    route.navigate({ type: "session", sessionID })
+    emit(connected("evt_initial"))
+    await sync.session.sync(sessionID)
+    emit(connected("evt_gap"))
+    await wait(() => sync.recovery() === "retrying")
+    expect(sync.data.part[messageID][0]).toMatchObject({ text: "snapshot 1" })
+    emit(connected("evt_restored"))
+    await wait(() => reads === 3 && sync.recovery() === "idle")
+    expect(sync.data.part[messageID][0]).toMatchObject({ text: "snapshot 3" })
+    expect(sync.data.permission[sessionID][0].id).toBe("per_gap")
+    expect(sync.data.question[sessionID][0].id).toBe("que_gap")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a scheduled prompt is confirmed by the matching persisted user message after reconnect", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  let id = ""
+  const { app, emit, route, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      return json([{ info: { id, sessionID, role: "user", time: { created: 1 } }, parts: [] }])
+    }
+    if (url.pathname.endsWith("/todo") || url.pathname.endsWith("/diff")) return json([])
+    return undefined
+  }, tmp.path)
+  try {
+    route.navigate({ type: "session", sessionID })
+    emit(connected("evt_initial"))
+    sync.delivery.send(sessionID, "prompt", { input: "test", parts: [] }, async (messageID) => {
+      id = messageID
+      return new Response(null, { status: 204 })
+    })
+    await Bun.sleep(0)
+    expect(sync.delivery.pending[sessionID]?.id).toBe(id)
+    emit(connected("evt_recovered"))
+    await wait(() => !sync.delivery.pending[sessionID])
+    expect(sync.data.message[sessionID][0].id).toBe(id)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("an old in-flight load cannot replace a new connection's snapshot", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const slow = Promise.withResolvers<Response>()
+  let reads = 0
+  const { app, emit, route, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      if (++reads === 1) return slow.promise
+      return json([{ info: assistant, parts: [] }])
+    }
+    if (url.pathname.endsWith("/todo") || url.pathname.endsWith("/diff")) return json([])
+    return undefined
+  }, tmp.path)
+  try {
+    route.navigate({ type: "session", sessionID })
+    emit(connected("evt_initial"))
+    const initial = sync.session.sync(sessionID)
+    await wait(() => reads === 1)
+    emit(connected("evt_recovered"))
+    await wait(() => reads === 2 && sync.recovery() === "idle")
+    slow.resolve(json([]))
+    await initial
+    expect(sync.data.message[sessionID][0].id).toBe(messageID)
+  } finally {
+    app.renderer.destroy()
+  }
+})

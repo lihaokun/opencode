@@ -421,18 +421,13 @@ export function Session() {
   // globally selected agent/model enters the request, which is why this path
   // never reads local.agent or local.model.
   function submitUserMessage(input: { text: string; parts: PromptInfo["parts"] }) {
-    void sdk.client.session
-      .agentMessage({
+    return sdk.client.session.agentMessage(
+      {
         sessionID: route.sessionID,
         parts: [{ type: "text", text: input.text }, ...input.parts],
-      })
-      .catch((error) => {
-        toast.show({
-          title: "Failed to send message",
-          message: errorMessage(error),
-          variant: "error",
-        })
-      })
+      },
+      { throwOnError: true },
+    )
   }
 
   // The line under the input: how many agents of this tree are running, and
@@ -2780,8 +2775,8 @@ export function contextUsage(input: {
     const tokens =
       item.tokens.input + item.tokens.output + item.tokens.reasoning + item.tokens.cache.read + item.tokens.cache.write
     if (tokens <= 0) return undefined
-    const limit = input.providers.find((provider) => provider.id === item.providerID)?.models[item.modelID ?? ""]
-      ?.limit?.context
+    const limit = input.providers.find((provider) => provider.id === item.providerID)?.models[item.modelID ?? ""]?.limit
+      ?.context
     const pct = limit ? `${Math.round((tokens / limit) * 100)}%` : undefined
     return { tokens, pct }
   }

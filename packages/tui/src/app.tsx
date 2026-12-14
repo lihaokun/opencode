@@ -380,6 +380,9 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   const themeState = useTheme()
   const { theme, mode, setMode, locked, lock, unlock } = themeState
   const sync = useSync()
+  const delivery = createMemo(() =>
+    route.data.type === "session" ? sync.delivery.pending[route.data.sessionID] : undefined,
+  )
   const project = useProject()
   const exit = useExit()
   const promptRef = usePromptRef()
@@ -567,6 +570,18 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         hidden: true,
         run: () => {
           dialog.replace(() => <CommandPaletteDialog />)
+        },
+      },
+      {
+        name: "remote.reconnect",
+        title: "Reconnect and refresh remote session",
+        category: "System",
+        hidden: !sdk.remote,
+        enabled: sdk.remote,
+        slashName: "reconnect",
+        run: () => {
+          dialog.clear()
+          sdk.reconnect()
         },
       },
       {
@@ -1124,6 +1139,28 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
           {plugin()}
         </box>
         <box flexShrink={0}>
+          <Show when={sdk.remote}>
+            <Show when={delivery()}>
+              {(item) => (
+                <text fg={theme.warning}>
+                  {item().state === "sending"
+                    ? "Waiting for delivery confirmation…"
+                    : "Delivery unknown · check session first · /recover or /dismiss"}
+                </text>
+              )}
+            </Show>
+            <Switch fallback={<text fg={theme.textMuted}>Remote · connected</text>}>
+              <Match when={sdk.connection() !== "connected"}>
+                <text fg={theme.warning}>Remote · {sdk.connection()}… · /reconnect</text>
+              </Match>
+              <Match when={sync.recovery() === "failed"}>
+                <text fg={theme.error}>Remote · refresh failed · /reconnect</text>
+              </Match>
+              <Match when={sync.recovery() !== "idle"}>
+                <text fg={theme.warning}>Remote · {sync.recovery()}…</text>
+              </Match>
+            </Switch>
+          </Show>
           <pluginRuntime.Slot name="app_bottom" />
         </box>
         <pluginRuntime.Slot name="app" />
