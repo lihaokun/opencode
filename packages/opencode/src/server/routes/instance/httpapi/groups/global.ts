@@ -6,7 +6,7 @@ import "@opencode-ai/core/account"
 import "@/server/event"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
-import semver from "semver"
+import { parseVersion } from "@/installation/version-compare"
 import { described } from "./metadata"
 
 const GlobalHealth = Schema.Struct({
@@ -50,7 +50,7 @@ const GlobalEventSchema = Schema.Struct({
 
 export const GlobalUpgradeInput = Schema.Struct({
   target: Schema.String.check(
-    Schema.makeFilter((value) => (semver.valid(value) === null ? "Expected a semantic version" : undefined)),
+    Schema.makeFilter((value) => (parseVersion(value) === undefined ? "Expected a fork release version" : undefined)),
   ),
 })
 
