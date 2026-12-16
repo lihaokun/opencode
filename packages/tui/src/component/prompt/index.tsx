@@ -31,6 +31,7 @@ import { useExit } from "../../context/exit"
 import { promptOffsetWidth } from "../../prompt/display"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { usePromptHistory, type PromptInfo } from "../../prompt/history"
+import type { Submission } from "../../prompt/delivery"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { usePromptStash } from "../../prompt/stash"
@@ -45,6 +46,7 @@ import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogAlert } from "../../ui/dialog-alert"
+import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
 import { createFadeIn } from "../../util/signal"
@@ -79,7 +81,7 @@ export type PromptProps = {
    * to this callback ahead of the shell/slash/prompt branches, and hides the
    * agent/model readout, which no longer describes what a submit will do.
    */
-  onSubmitUserMessage?: (input: { text: string; parts: PromptInfo["parts"] }) => void
+  onSubmitUserMessage?: (input: { text: string; parts: PromptInfo["parts"] }) => Promise<unknown>
   ref?: (ref: PromptRef | undefined) => void
   hint?: JSX.Element
   right?: JSX.Element
@@ -629,6 +631,7 @@ export function Prompt(props: PromptProps) {
     set(prompt) {
       input.setText(prompt.input)
       setStore("prompt", prompt)
+      if (prompt.mode) setStore("mode", prompt.mode)
       restoreExtmarksFromParts(prompt.parts)
       input.gotoBufferEnd()
     },
@@ -767,8 +770,56 @@ export function Prompt(props: PromptProps) {
     )
   }
 
+  const uncertain = createMemo(() => sync.delivery.pending[props.sessionID ?? ""]?.state === "unknown")
+
+  async function resolveDelivery(restore: boolean) {
+    const sessionID = props.sessionID
+    if (!sessionID) return
+    const item = sync.delivery.pending[sessionID]
+    if (item?.state !== "unknown") return
+    const id = item.id
+    const ok = await DialogConfirm.show(
+      dialog,
+      restore ? "Restore unconfirmed input?" : "Dismiss unconfirmed input?",
+      restore
+        ? "It may already have run. Check the session before sending again. Restoring will only fill the input."
+        : "This removes the local reminder. It does not cancel any work on the server.",
+    )
+    if (!ok) return
+    if (restore) await sync.delivery.check(sessionID, id)
+    if (props.sessionID !== sessionID || input.isDestroyed) return
+    if (sync.delivery.pending[sessionID]?.id !== id) {
+      toast.show({ message: "Delivery already resolved. Check the session.", variant: "info" })
+      return
+    }
+    if (restore) {
+      if (input.plainText || store.prompt.parts.length) {
+        toast.show({ message: "Stash your current draft before restoring.", variant: "warning" })
+        return
+      }
+      ref.set(unwrap(item.draft))
+    }
+    sync.delivery.remove(sessionID, id)
+  }
+
   const stashCommands = createMemo(() =>
     [
+      {
+        name: "prompt.recover",
+        title: "Restore unconfirmed input",
+        category: "Prompt",
+        slashName: "recover",
+        enabled: uncertain(),
+        run: () => resolveDelivery(true),
+      },
+      {
+        name: "prompt.dismiss",
+        title: "Dismiss unconfirmed input",
+        category: "Prompt",
+        slashName: "dismiss",
+        enabled: uncertain(),
+        run: () => resolveDelivery(false),
+      },
       {
         title: "Stash prompt",
         name: "prompt.stash",
@@ -1005,6 +1056,19 @@ export function Prompt(props: PromptProps) {
       void exit()
       return true
     }
+    if (sdk.remote && sdk.connection() !== "connected") {
+      toast.show({ message: "Reconnecting. Your input has not been sent.", variant: "warning" })
+      return false
+    }
+    if (props.sessionID && sync.delivery.pending[props.sessionID]) {
+      toast.show({
+        message: uncertain()
+          ? "Check the previous input first: /recover or /dismiss"
+          : "Waiting for delivery confirmation",
+        variant: "warning",
+      })
+      return false
+    }
     const selectedModel = local.model.current()
     if (!selectedModel) {
       void promptModelWarning()
@@ -1030,6 +1094,8 @@ export function Prompt(props: PromptProps) {
     let sessionID = props.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
+      const initial = store.prompt.input
+      const mode = store.mode
       const selectedWorkspace = workspace.selection()
       const workspaceID = selectedWorkspace?.type === "existing" ? selectedWorkspace.workspaceID : undefined
 
@@ -1037,16 +1103,19 @@ export function Prompt(props: PromptProps) {
       if (move.pending() && !directory) return false
       finishMoveProgress = Boolean(move.progress())
 
-      const res = await sdk.client.session.create({
-        directory,
-        workspace: workspaceID,
-        agent: agent.name,
-        model: {
-          providerID: selectedModel.providerID,
-          id: selectedModel.modelID,
-          variant,
+      const res = await sdk.client.session.create(
+        {
+          directory,
+          workspace: workspaceID,
+          agent: agent.name,
+          model: {
+            providerID: selectedModel.providerID,
+            id: selectedModel.modelID,
+            variant,
+          },
         },
-      })
+        sdk.remote ? { signal: AbortSignal.any([sdk.signal, AbortSignal.timeout(30_000)]) } : undefined,
+      )
 
       if (res.error) {
         if (finishMoveProgress) move.finishSubmit()
@@ -1060,7 +1129,16 @@ export function Prompt(props: PromptProps) {
         return true
       }
 
+      if (input.isDestroyed) return false
       sessionID = res.data.id
+      // Session creation may take several seconds. A later edit was never
+      // submitted by the user; carry it into the new session without sending.
+      if (sdk.remote && (input.plainText !== initial || store.mode !== mode || sdk.connection() !== "connected")) {
+        if (finishMoveProgress) move.finishSubmit()
+        toast.show({ message: "Session created. Review your draft and press Enter to send.", variant: "info" })
+        route.navigate({ type: "session", sessionID, prompt: { ...unwrap(store.prompt), mode: store.mode } })
+        return false
+      }
     }
 
     // Step P6: paste expansion — the takeover branch consumes the same
@@ -1079,7 +1157,16 @@ export function Prompt(props: PromptProps) {
     const nonTextParts = store.prompt.parts.filter((part) => part.type !== "text")
 
     // Capture mode before it gets reset
-    const currentMode = store.mode
+    const draft = { input: store.prompt.input, parts: unwrap(store.prompt.parts), mode: store.mode }
+    const target = sessionID
+    function dispatch(kind: Submission, request: (messageID?: string) => Promise<unknown>) {
+      move.startSubmit()
+      if (sdk.remote) return sync.delivery.send(target, kind, draft, request)
+      void request().catch((error) => {
+        toast.show({ title: `Failed to send ${kind}`, message: errorMessage(error), variant: "error" })
+      })
+      return true
+    }
     const editorSelection = editorContext()
     const editorParts =
       editorSelection && editor.labelState() === "pending"
@@ -1101,26 +1188,22 @@ export function Prompt(props: PromptProps) {
     // Step P7: subagent view — the route owns submission. Identity is resolved
     // server-side from the target session (I1), so the shell/slash/prompt
     // branches below are unreachable here by construction.
-    if (props.onSubmitUserMessage) {
-      move.startSubmit()
-      props.onSubmitUserMessage({ text: inputText, parts: nonTextParts })
+    const submitUserMessage = props.onSubmitUserMessage
+    if (submitUserMessage) {
+      if (!dispatch("agent", () => submitUserMessage({ text: inputText, parts: nonTextParts }))) return false
     } else if (store.mode === "shell") {
-      move.startSubmit()
-      void sdk.client.session.shell({
-        sessionID,
-        agent: agent.name,
-        model: {
-          providerID: selectedModel.providerID,
-          modelID: selectedModel.modelID,
-        },
-        command: inputText,
-      })
+      const sent = dispatch("shell", (messageID) =>
+        sdk.client.session.shell(
+          { sessionID: target, messageID, agent: agent.name, model: selectedModel, command: inputText },
+          { throwOnError: true },
+        ),
+      )
+      if (!sent) return false
       setStore("mode", "normal")
     } else if (
       inputText.startsWith("/") &&
       sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
     ) {
-      move.startSubmit()
       // Parse command from first line, preserve multi-line content in arguments
       const firstLineEnd = inputText.indexOf("\n")
       const firstLine = firstLineEnd === -1 ? inputText : inputText.slice(0, firstLineEnd)
@@ -1128,51 +1211,42 @@ export function Prompt(props: PromptProps) {
       const restOfInput = firstLineEnd === -1 ? "" : inputText.slice(firstLineEnd + 1)
       const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
 
-      void sdk.client.session.command({
-        sessionID,
-        command: command.slice(1),
-        arguments: args,
-        agent: agent.name,
-        model: `${selectedModel.providerID}/${selectedModel.modelID}`,
-        variant,
-        parts: nonTextParts.filter((x) => x.type === "file"),
-      })
-    } else {
-      move.startSubmit()
-      sdk.client.session
-        .prompt(
+      const sent = dispatch("command", (messageID) =>
+        sdk.client.session.command(
           {
-            sessionID,
-            ...selectedModel,
+            sessionID: target,
+            messageID,
+            command: command.slice(1),
+            arguments: args,
             agent: agent.name,
-            model: selectedModel,
+            model: `${selectedModel.providerID}/${selectedModel.modelID}`,
             variant,
-            parts: [
-              ...editorParts,
-              {
-                type: "text",
-                text: inputText,
-              },
-              ...nonTextParts,
-            ],
+            parts: nonTextParts.filter((x) => x.type === "file"),
           },
           { throwOnError: true },
-        )
-        .catch((error) => {
-          toast.show({
-            title: "Failed to send prompt",
-            message: errorMessage(error),
-            variant: "error",
-          })
-        })
+        ),
+      )
+      if (!sent) return false
+    } else {
+      const sent = dispatch("prompt", (messageID) => {
+        const body = {
+          sessionID: target,
+          messageID,
+          agent: agent.name,
+          model: selectedModel,
+          variant,
+          parts: [...editorParts, { type: "text" as const, text: inputText }, ...nonTextParts],
+        }
+        // Let the server own execution even when the attach connection goes away.
+        if (sdk.remote) return sdk.client.session.promptAsync(body, { throwOnError: true })
+        return sdk.client.session.prompt(body, { throwOnError: true })
+      })
+      if (!sent) return false
       if (editorParts.length > 0) editor.markSelectionSent()
     }
     // Step P8: the shared tail — history record and input clear — runs for
     // every branch above, takeover included.
-    history.append({
-      ...store.prompt,
-      mode: currentMode,
-    })
+    history.append(draft)
     input.extmarks.clear()
     setStore("prompt", {
       input: "",

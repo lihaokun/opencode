@@ -24,14 +24,17 @@ import { createStore, produce, reconcile } from "solid-js/store"
 import { useProject } from "./project"
 import { useEvent } from "./event"
 import { useSDK } from "./sdk"
+import { createRecovery, RecoveryError, type RecoveryItem } from "./recovery"
+import { useRoute } from "./route"
 import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { useExit } from "./exit"
 import { useArgs } from "./args"
-import { batch, onMount } from "solid-js"
+import { batch, createSignal, onCleanup, onMount } from "solid-js"
 import path from "path"
 import { useKV } from "./kv"
 import { usePermission } from "./permission"
+import { createDelivery } from "../prompt/delivery"
 
 const emptyConsoleState: ConsoleState = {
   consoleManagedProviders: [],
@@ -142,10 +145,17 @@ export const {
     const event = useEvent()
     const project = useProject()
     const sdk = useSDK()
+    const route = useRoute()
+    const delivery = createDelivery(sdk.client, sdk.signal, sdk.reconnect)
+    const [recovery, setRecovery] = createSignal<"idle" | "syncing" | "retrying" | "failed">("idle")
+    const [recoveryError, setRecoveryError] = createSignal<string>()
+    let repair: AbortController | undefined
+    let changes: Set<string> | undefined
 
     const fullSyncedSessions = new Set<string>()
     const syncingSessions = new Map<string, Promise<void>>()
-    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
+    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string>; cancel: AbortController }>()
+    let streamConnected = false
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
@@ -163,18 +173,28 @@ export const {
       }
     }
 
-    function listSessions() {
+    function listSessions(signal?: AbortSignal) {
       return sdk.client.session
-        .list({ start: Date.now() - 30 * 24 * 60 * 60 * 1000, ...sessionListQuery() })
+        .list(
+          { start: Date.now() - 30 * 24 * 60 * 60 * 1000, ...sessionListQuery() },
+          { signal: signal ?? sdk.signal, throwOnError: !!signal },
+        )
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
     event.subscribe((event, { directory, workspace }) => {
       switch (event.type) {
+        // /global/event is live-only. Also repair a late first connection if
+        // attach already loaded a snapshot before the stream was available.
+        case "server.connected":
+          if (streamConnected || (sdk.remote && store.status !== "loading")) void resync()
+          streamConnected = true
+          break
         case "server.instance.disposed":
           void bootstrap()
           break
         case "permission.replied": {
+          changes?.add(event.properties.requestID)
           const requests = store.permission[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -191,6 +211,7 @@ export const {
 
         case "permission.asked": {
           const request = event.properties
+          changes?.add(request.id)
           if (permission.mode === "auto") {
             void sdk.client.permission.reply({
               requestID: request.id,
@@ -222,6 +243,7 @@ export const {
 
         case "question.replied":
         case "question.rejected": {
+          changes?.add(event.properties.requestID)
           const requests = store.question[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -238,6 +260,7 @@ export const {
 
         case "question.asked": {
           const request = event.properties
+          changes?.add(request.id)
           const requests = store.question[request.sessionID]
           if (!requests) {
             setStore("question", request.sessionID, [request])
@@ -259,14 +282,21 @@ export const {
         }
 
         case "todo.updated":
+          changes?.add(`todos:${event.properties.sessionID}`)
           setStore("todo", event.properties.sessionID, event.properties.todos)
           break
 
         case "session.diff":
+          changes?.add(`diff:${event.properties.sessionID}`)
           setStore("session_diff", event.properties.sessionID, event.properties.diff)
           break
 
         case "session.deleted": {
+          changes?.add("session")
+          fullSyncedSessions.delete(event.properties.info.id)
+          hydratingSessions.get(event.properties.info.id)?.cancel.abort()
+          hydratingSessions.delete(event.properties.info.id)
+          syncingSessions.delete(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             setStore(
@@ -279,6 +309,8 @@ export const {
           break
         }
         case "session.updated": {
+          changes?.add("session")
+          changes?.add(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             setStore("session", result.index, reconcile(event.properties.info))
@@ -310,11 +342,13 @@ export const {
         }
 
         case "session.status": {
+          changes?.add(`status:${event.properties.sessionID}`)
           setStore("session_status", event.properties.sessionID, event.properties.status)
           break
         }
 
         case "message.updated": {
+          delivery.observe(event.properties.info)
           touchMessage(event.properties.info.sessionID, event.properties.info.id)
           const messages = store.message[event.properties.info.sessionID]
           if (!messages) {
@@ -357,6 +391,7 @@ export const {
         case "message.removed": {
           touchMessage(event.properties.sessionID, event.properties.messageID)
           const messages = store.message[event.properties.sessionID]
+          if (!messages) break
           const index = messages.findIndex((message) => message.id === event.properties.messageID)
           if (index !== -1) {
             setStore(
@@ -413,6 +448,7 @@ export const {
         case "message.part.removed": {
           touchPart(event.properties.sessionID, event.properties.partID)
           const parts = store.part[event.properties.messageID]
+          if (!parts) break
           const result = search(parts, event.properties.partID, (part) => part.id)
           if (result.found) {
             setStore(
@@ -546,11 +582,192 @@ export const {
         })
     }
 
+    // Fetch a session into the store, or join a fetch already in flight. IDs in
+    // the tracker were updated by live events while the request was in flight
+    // and keep their current value instead of being overwritten by the snapshot.
+    function load(sessionID: string, refresh?: ReturnType<typeof createRecovery>) {
+      const inflight = syncingSessions.get(sessionID)
+      if (inflight && !refresh) return inflight
+      const tracker = { messages: new Set<string>(), parts: new Set<string>(), cancel: new AbortController() }
+      hydratingSessions.set(sessionID, tracker)
+      const signal = refresh?.signal ?? sdk.signal
+      const current = () => hydratingSessions.get(sessionID) === tracker && !signal.aborted
+      function read<T>(
+        item: RecoveryItem,
+        request: (options: { signal: AbortSignal; throwOnError?: boolean }) => Promise<T>,
+      ) {
+        return refresh ? refresh.read(item, request, tracker.cancel.signal) : request({ signal })
+      }
+      // Each snapshot can become usable while another read is backing off.
+      // Only retry the GET, never the store updates or delivery callbacks.
+      const history = read("history", async (options) => {
+        const result = await sdk.client.session.messages({ sessionID, limit: 100 }, options)
+        if (refresh && !Array.isArray(result.data)) throw new RecoveryError("history sync failed (invalid response)")
+        return result.data
+      }).then((messages) => {
+        if (!current() || !messages) return
+        setStore(
+          produce((draft) => {
+            const currentMessages = draft.message[sessionID] ?? []
+            const infos = messages.flatMap((message) => {
+              if (!tracker.messages.has(message.info.id)) return [message.info]
+              const current = currentMessages.find((item) => item.id === message.info.id)
+              return current ? [current] : []
+            })
+            infos.push(
+              ...currentMessages.filter(
+                (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
+              ),
+            )
+            infos.sort(compareMessage)
+            const removed = infos.slice(0, -100)
+            const visible = infos.slice(-100)
+            const visibleIDs = new Set(visible.map((message) => message.id))
+            for (const message of messages) {
+              if (!visibleIDs.has(message.info.id)) {
+                delete draft.part[message.info.id]
+                continue
+              }
+              const currentParts = draft.part[message.info.id] ?? []
+              const parts = message.parts.flatMap((part) => {
+                const current = currentParts.find((item) => item.id === part.id)
+                if (tracker.parts.has(part.id)) return current ? [current] : []
+                if (
+                  current &&
+                  (part.type === "text" || part.type === "reasoning") &&
+                  (current.type === "text" || current.type === "reasoning") &&
+                  part.text.length === 0 &&
+                  current.text.length > 0
+                ) {
+                  return [current]
+                }
+                return [part]
+              })
+              parts.push(
+                ...currentParts.filter(
+                  (part) => tracker.parts.has(part.id) && !parts.some((item) => item.id === part.id),
+                ),
+              )
+              draft.part[message.info.id] = parts
+            }
+            for (const message of removed) delete draft.part[message.id]
+            draft.message[sessionID] = visible
+          }),
+        )
+        fullSyncedSessions.add(sessionID)
+        for (const message of messages) delivery.observe(message.info)
+      })
+      const session = read("session", (options) =>
+        sdk.client.session.get({ sessionID }, { ...options, throwOnError: true }),
+      ).then(({ data }) => {
+        if (!current() || changes?.has(sessionID)) return
+        const match = search(store.session, sessionID, (s) => s.id)
+        if (match.found) return setStore("session", match.index, reconcile(data))
+        setStore(
+          "session",
+          produce((draft) => {
+            draft.splice(match.index, 0, data)
+          }),
+        )
+      })
+      const todos = read("todos", async (options) => sdk.client.session.todo({ sessionID }, options)).then(
+        ({ data }) => {
+          if (current() && data && !changes?.has(`todos:${sessionID}`)) setStore("todo", sessionID, data)
+        },
+      )
+      const diff = read("diff", async (options) => sdk.client.session.diff({ sessionID }, options)).then(({ data }) => {
+        if (current() && data && !changes?.has(`diff:${sessionID}`)) setStore("session_diff", sessionID, data)
+      })
+      const task = Promise.allSettled([history, session, todos, diff])
+        .then((results) => {
+          // An obsolete load must not invalidate a newer snapshot or navigate home.
+          if (hydratingSessions.get(sessionID) !== tracker) return
+          if (results[0].status === "rejected") fullSyncedSessions.delete(sessionID)
+          const failure = results.find((result) => result.status === "rejected")
+          if (failure) throw failure.reason
+        })
+        .finally(() => {
+          if (hydratingSessions.get(sessionID) !== tracker) return
+          syncingSessions.delete(sessionID)
+          hydratingSessions.delete(sessionID)
+        })
+      syncingSessions.set(sessionID, task)
+      return task
+    }
+
+    onCleanup(() => repair?.abort())
+
+    async function resync() {
+      repair?.abort()
+      const controller = new AbortController()
+      repair = controller
+      const refresh = createRecovery({
+        signal: controller.signal,
+        fetch: sdk.fetch,
+        onRetry(reason) {
+          setRecoveryError(reason)
+          setRecovery(reason ? "retrying" : "syncing")
+        },
+      })
+      const { read, signal } = refresh
+      const changed = new Set<string>()
+      changes = changed
+      setRecoveryError(undefined)
+      setRecovery("syncing")
+      const workspace = project.workspace.current()
+      const visible = route.data.type === "session" ? route.data.sessionID : undefined
+      // A command can start AND finish in the gap. Never infer that the visible
+      // session is fresh merely because both sides report idle.
+      const results = await Promise.allSettled([
+        visible && visible !== "dummy" ? load(visible, refresh) : undefined,
+        read("session list", (options) => listSessions(options.signal)).then((list) => {
+          if (!signal.aborted && !changed.has("session")) setStore("session", reconcile(list))
+        }),
+        read("status", (options) => sdk.client.session.status({ workspace }, options)).then(async ({ data }) => {
+          if (signal.aborted) return
+          for (const id of Object.keys(store.session_status)) {
+            if (changed.has(`status:${id}`)) data[id] = store.session_status[id]
+          }
+          setStore("session_status", reconcile(data))
+          const busy = []
+          for (const id of fullSyncedSessions) {
+            if (id === visible) continue
+            const last = store.message[id]?.at(-1)
+            if (last?.role === "user" || (last && !last.time.completed) || ["busy", "retry"].includes(data[id]?.type)) {
+              busy.push(load(id, refresh))
+            } else {
+              fullSyncedSessions.delete(id) // Refresh inactive sessions on their next visit.
+            }
+          }
+          const failed = (await Promise.allSettled(busy)).find((result) => result.status === "rejected")
+          if (failed) throw failed.reason
+        }),
+        read("permissions", (options) => sdk.client.permission.list({ workspace }, options)).then(({ data }) => {
+          if (!signal.aborted) setStore("permission", reconcile(mergeRequests(data, store.permission, changed)))
+        }),
+        read("questions", (options) => sdk.client.question.list({ workspace }, options)).then(({ data }) => {
+          if (!signal.aborted) setStore("question", reconcile(mergeRequests(data, store.question, changed)))
+        }),
+      ])
+      if (controller.signal.aborted) return
+      changes = undefined
+      const failure = results.find((result) => result.status === "rejected")
+      if (!signal.aborted && !failure) {
+        setRecovery("idle")
+        return
+      }
+      setRecoveryError(failure?.reason instanceof RecoveryError ? failure.reason.message : "refresh failed")
+      setRecovery("failed")
+    }
+
     onMount(() => {
       void bootstrap()
     })
 
     const result = {
+      recovery,
+      recoveryError,
+      delivery,
       data: store,
       set: setStore,
       get status() {
@@ -588,77 +805,7 @@ export const {
         },
         async sync(sessionID: string) {
           if (fullSyncedSessions.has(sessionID)) return
-          const syncing = syncingSessions.get(sessionID)
-          if (syncing) return syncing
-          const tracker = { messages: new Set<string>(), parts: new Set<string>() }
-          hydratingSessions.set(sessionID, tracker)
-          const task = (async () => {
-            const [session, messages, todo, diff] = await Promise.all([
-              sdk.client.session.get({ sessionID }, { throwOnError: true }),
-              sdk.client.session.messages({ sessionID, limit: 100 }),
-              sdk.client.session.todo({ sessionID }),
-              sdk.client.session.diff({ sessionID }),
-            ])
-            setStore(
-              produce((draft) => {
-                const match = search(draft.session, sessionID, (s) => s.id)
-                if (match.found) draft.session[match.index] = session.data!
-                if (!match.found) draft.session.splice(match.index, 0, session.data!)
-                draft.todo[sessionID] = todo.data ?? []
-                const currentMessages = draft.message[sessionID] ?? []
-                const infos = (messages.data ?? []).flatMap((message) => {
-                  if (!tracker.messages.has(message.info.id)) return [message.info]
-                  const current = currentMessages.find((item) => item.id === message.info.id)
-                  return current ? [current] : []
-                })
-                infos.push(
-                  ...currentMessages.filter(
-                    (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
-                  ),
-                )
-                infos.sort(compareMessage)
-                const removed = infos.slice(0, -100)
-                const visible = infos.slice(-100)
-                const visibleIDs = new Set(visible.map((message) => message.id))
-                for (const message of messages.data ?? []) {
-                  if (!visibleIDs.has(message.info.id)) {
-                    delete draft.part[message.info.id]
-                    continue
-                  }
-                  const currentParts = draft.part[message.info.id] ?? []
-                  const parts = message.parts.flatMap((part) => {
-                    const current = currentParts.find((item) => item.id === part.id)
-                    if (tracker.parts.has(part.id)) return current ? [current] : []
-                    if (
-                      current &&
-                      (part.type === "text" || part.type === "reasoning") &&
-                      (current.type === "text" || current.type === "reasoning") &&
-                      part.text.length === 0 &&
-                      current.text.length > 0
-                    ) {
-                      return [current]
-                    }
-                    return [part]
-                  })
-                  parts.push(
-                    ...currentParts.filter(
-                      (part) => tracker.parts.has(part.id) && !parts.some((item) => item.id === part.id),
-                    ),
-                  )
-                  draft.part[message.info.id] = parts
-                }
-                for (const message of removed) delete draft.part[message.id]
-                draft.message[sessionID] = visible
-                draft.session_diff[sessionID] = diff.data ?? []
-              }),
-            )
-            fullSyncedSessions.add(sessionID)
-          })().finally(() => {
-            syncingSessions.delete(sessionID)
-            hydratingSessions.delete(sessionID)
-          })
-          syncingSessions.set(sessionID, task)
-          return task
+          await load(sessionID)
         },
       },
       bootstrap,
@@ -666,3 +813,21 @@ export const {
     return result
   },
 })
+
+function mergeRequests<T extends { id: string; sessionID: string }>(
+  snapshot: T[],
+  current: Record<string, T[]>,
+  changed: ReadonlySet<string>,
+) {
+  // A live event supersedes only its own request. A reply can arrive before
+  // the first time we see the request, so its absence must win too.
+  const requests = [
+    ...snapshot.filter((request) => !changed.has(request.id)),
+    ...Object.values(current).flatMap((list) => list.filter((request) => changed.has(request.id))),
+  ]
+  const grouped: Record<string, T[]> = {}
+  for (const request of requests.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    ;(grouped[request.sessionID] ??= []).push(request)
+  }
+  return grouped
+}
