@@ -169,12 +169,122 @@ test("reload even an idle visible session; a failed snapshot cannot blank the sc
     await sync.session.sync(sessionID)
     emit(connected("evt_gap"))
     await wait(() => sync.recovery() === "retrying")
+    expect(sync.recoveryError()).toBe("history sync failed (HTTP 503)")
     expect(sync.data.part[messageID][0]).toMatchObject({ text: "snapshot 1" })
     emit(connected("evt_restored"))
     await wait(() => reads === 3 && sync.recovery() === "idle")
+    expect(sync.recoveryError()).toBeUndefined()
     expect(sync.data.part[messageID][0]).toMatchObject({ text: "snapshot 3" })
     expect(sync.data.permission[sessionID][0].id).toBe("per_gap")
     expect(sync.data.question[sessionID][0].id).toBe("que_gap")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a permission refresh failure identifies the operation without exposing the response body", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const { app, emit, sync } = await mount((url) => {
+    if (url.pathname === "/permission") return json({ message: "private server details" }, { status: 403 })
+    return undefined
+  }, tmp.path)
+  try {
+    emit(connected("evt_initial"))
+    emit(connected("evt_reconnect"))
+    await wait(() => sync.recovery() === "retrying")
+    expect(sync.recoveryError()).toBe("permissions sync failed (HTTP 403)")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+for (const failed of ["message", "diff"]) {
+  test(`only the failed ${failed} read retries; the other seven snapshots are kept`, async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const root = `/session/${sessionID}`
+    const paths = [
+      root,
+      `${root}/message`,
+      `${root}/todo`,
+      `${root}/diff`,
+      "/session",
+      "/session/status",
+      "/permission",
+      "/question",
+    ]
+    const calls: string[] = []
+    const { app, emit, route, sync } = await mount((url) => {
+      const path = url.pathname
+      if (!paths.includes(path)) return undefined
+      const first = !calls.includes(path)
+      calls.push(path)
+      if (path === `${root}/${failed}` && first) return json({}, { status: 503 })
+      if (path === root) return json(session)
+      if (path === "/session") return json([session])
+      if (path === `${root}/message`) return json([{ info: assistant, parts: [] }])
+      if (path === `${root}/diff`) return json([{ file: "snapshot.txt" }])
+      if (path === `${root}/todo`) return json([])
+      return undefined
+    }, tmp.path)
+    try {
+      calls.length = 0 // Ignore initial bootstrap reads.
+      route.navigate({ type: "session", sessionID })
+      emit(connected("evt_initial"))
+      emit(connected("evt_reconnect"))
+      await wait(() => sync.recovery() === "retrying")
+      if (failed === "message") {
+        expect(sync.data.session_diff[sessionID]?.[0].file).toBe("snapshot.txt")
+      } else {
+        expect(sync.data.message[sessionID]?.[0].id).toBe(messageID)
+        emit({
+          directory: session.directory,
+          payload: { id: "evt_diff", type: "session.diff", properties: { sessionID, diff: [] } },
+        })
+      }
+      await wait(() => sync.recovery() === "idle", 5000)
+      expect(sync.recoveryError()).toBeUndefined()
+      expect(calls.toSorted()).toEqual([...paths, `${root}/${failed}`].toSorted())
+      expect(sync.data.message[sessionID][0].id).toBe(messageID)
+      if (failed === "diff") expect(sync.data.session_diff[sessionID]).toEqual([])
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+}
+
+test("a permission retry can finish while the original history download is still in flight", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const history = Promise.withResolvers<Response>()
+  let downloads = 0
+  let permissions = 0
+  const { app, emit, route, sync } = await mount((url) => {
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname.endsWith("/message")) {
+      downloads++
+      return history.promise
+    }
+    if (url.pathname.endsWith("/todo") || url.pathname.endsWith("/diff")) return json([])
+    if (url.pathname === "/permission") {
+      if (++permissions === 1) return json({}, { status: 503 })
+      return json([{ id: "per_missed", sessionID }])
+    }
+    return undefined
+  }, tmp.path)
+  try {
+    route.navigate({ type: "session", sessionID })
+    emit(connected("evt_initial"))
+    emit(connected("evt_reconnect"))
+    await wait(() => sync.data.permission[sessionID]?.[0]?.id === "per_missed", 5000)
+    expect(sync.recovery()).toBe("syncing")
+    expect(sync.recoveryError()).toBeUndefined()
+    history.resolve(json([{ info: assistant, parts: [] }]))
+    await wait(() => sync.recovery() === "idle")
+    expect(sync.data.message[sessionID][0].id).toBe(messageID)
+    expect(downloads).toBe(1)
+    expect(permissions).toBe(2)
   } finally {
     app.renderer.destroy()
   }

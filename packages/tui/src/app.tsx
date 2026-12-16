@@ -1154,10 +1154,13 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
                 <text fg={theme.warning}>Remote · {sdk.connection()}… · /reconnect</text>
               </Match>
               <Match when={sync.recovery() === "failed"}>
-                <text fg={theme.error}>Remote · refresh failed · /reconnect</text>
+                <text fg={theme.error}>Remote · connected · {sync.recoveryError()} · /reconnect</text>
               </Match>
-              <Match when={sync.recovery() !== "idle"}>
-                <text fg={theme.warning}>Remote · {sync.recovery()}…</text>
+              <Match when={sync.recovery() === "retrying"}>
+                <text fg={theme.warning}>Remote · connected · {sync.recoveryError()} · retrying…</text>
+              </Match>
+              <Match when={sync.recovery() === "syncing"}>
+                <text fg={theme.warning}>Remote · connected · syncing…</text>
               </Match>
             </Switch>
           </Show>

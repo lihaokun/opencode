@@ -24,6 +24,7 @@ import { createStore, produce, reconcile } from "solid-js/store"
 import { useProject } from "./project"
 import { useEvent } from "./event"
 import { useSDK } from "./sdk"
+import { createRecovery, RecoveryError, type RecoveryItem } from "./recovery"
 import { useRoute } from "./route"
 import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
@@ -147,13 +148,13 @@ export const {
     const route = useRoute()
     const delivery = createDelivery(sdk.client, sdk.signal, sdk.reconnect)
     const [recovery, setRecovery] = createSignal<"idle" | "syncing" | "retrying" | "failed">("idle")
+    const [recoveryError, setRecoveryError] = createSignal<string>()
     let repair: AbortController | undefined
-    let retry: ReturnType<typeof setTimeout> | undefined
     let changes: Set<string> | undefined
 
     const fullSyncedSessions = new Set<string>()
     const syncingSessions = new Map<string, Promise<void>>()
-    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
+    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string>; cancel: AbortController }>()
     let streamConnected = false
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
@@ -281,16 +282,19 @@ export const {
         }
 
         case "todo.updated":
+          changes?.add(`todos:${event.properties.sessionID}`)
           setStore("todo", event.properties.sessionID, event.properties.todos)
           break
 
         case "session.diff":
+          changes?.add(`diff:${event.properties.sessionID}`)
           setStore("session_diff", event.properties.sessionID, event.properties.diff)
           break
 
         case "session.deleted": {
           changes?.add("session")
           fullSyncedSessions.delete(event.properties.info.id)
+          hydratingSessions.get(event.properties.info.id)?.cancel.abort()
           hydratingSessions.delete(event.properties.info.id)
           syncingSessions.delete(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
@@ -581,32 +585,31 @@ export const {
     // Fetch a session into the store, or join a fetch already in flight. IDs in
     // the tracker were updated by live events while the request was in flight
     // and keep their current value instead of being overwritten by the snapshot.
-    function load(sessionID: string, signal?: AbortSignal) {
+    function load(sessionID: string, refresh?: ReturnType<typeof createRecovery>) {
       const inflight = syncingSessions.get(sessionID)
-      if (inflight && !signal) return inflight
-      const tracker = { messages: new Set<string>(), parts: new Set<string>() }
+      if (inflight && !refresh) return inflight
+      const tracker = { messages: new Set<string>(), parts: new Set<string>(), cancel: new AbortController() }
       hydratingSessions.set(sessionID, tracker)
-      const options = { signal: signal ?? sdk.signal }
-      const task = (async () => {
-        const [session, messages, todo, diff] = await Promise.all([
-          sdk.client.session.get({ sessionID }, { ...options, throwOnError: true }),
-          sdk.client.session.messages({ sessionID, limit: 100 }, options),
-          sdk.client.session.todo({ sessionID }, options),
-          sdk.client.session.diff({ sessionID }, options),
-        ])
-        if (hydratingSessions.get(sessionID) !== tracker || options.signal.aborted) return
-        // A failed read is not an empty transcript. Leave the last good view in place.
-        if (signal && !messages.data) throw new Error("Could not refresh session messages")
+      const signal = refresh?.signal ?? sdk.signal
+      const current = () => hydratingSessions.get(sessionID) === tracker && !signal.aborted
+      function read<T>(
+        item: RecoveryItem,
+        request: (options: { signal: AbortSignal; throwOnError?: boolean }) => Promise<T>,
+      ) {
+        return refresh ? refresh.read(item, request, tracker.cancel.signal) : request({ signal })
+      }
+      // Each snapshot can become usable while another read is backing off.
+      // Only retry the GET, never the store updates or delivery callbacks.
+      const history = read("history", async (options) => {
+        const result = await sdk.client.session.messages({ sessionID, limit: 100 }, options)
+        if (refresh && !Array.isArray(result.data)) throw new RecoveryError("history sync failed (invalid response)")
+        return result.data
+      }).then((messages) => {
+        if (!current() || !messages) return
         setStore(
           produce((draft) => {
-            const match = search(draft.session, sessionID, (s) => s.id)
-            if (match.found && !changes?.has(sessionID)) draft.session[match.index] = session.data
-            if (!match.found) draft.session.splice(match.index, 0, session.data)
-            if (todo.data) draft.todo[sessionID] = todo.data
-            if (diff.data) draft.session_diff[sessionID] = diff.data
-            if (!messages.data) return
             const currentMessages = draft.message[sessionID] ?? []
-            const infos = messages.data.flatMap((message) => {
+            const infos = messages.flatMap((message) => {
               if (!tracker.messages.has(message.info.id)) return [message.info]
               const current = currentMessages.find((item) => item.id === message.info.id)
               return current ? [current] : []
@@ -620,7 +623,7 @@ export const {
             const removed = infos.slice(0, -100)
             const visible = infos.slice(-100)
             const visibleIDs = new Set(visible.map((message) => message.id))
-            for (const message of messages.data) {
+            for (const message of messages) {
               if (!visibleIDs.has(message.info.id)) {
                 delete draft.part[message.info.id]
                 continue
@@ -651,17 +654,37 @@ export const {
             draft.message[sessionID] = visible
           }),
         )
-        if (messages.data) {
-          fullSyncedSessions.add(sessionID)
-          for (const message of messages.data) delivery.observe(message.info)
-        }
-      })()
-        .catch((error) => {
-          // A newer connection owns this session. An old failed GET must not
-          // send the user back to the home screen or invalidate the new load.
+        fullSyncedSessions.add(sessionID)
+        for (const message of messages) delivery.observe(message.info)
+      })
+      const session = read("session", (options) =>
+        sdk.client.session.get({ sessionID }, { ...options, throwOnError: true }),
+      ).then(({ data }) => {
+        if (!current() || changes?.has(sessionID)) return
+        const match = search(store.session, sessionID, (s) => s.id)
+        if (match.found) return setStore("session", match.index, reconcile(data))
+        setStore(
+          "session",
+          produce((draft) => {
+            draft.splice(match.index, 0, data)
+          }),
+        )
+      })
+      const todos = read("todos", async (options) => sdk.client.session.todo({ sessionID }, options)).then(
+        ({ data }) => {
+          if (current() && data && !changes?.has(`todos:${sessionID}`)) setStore("todo", sessionID, data)
+        },
+      )
+      const diff = read("diff", async (options) => sdk.client.session.diff({ sessionID }, options)).then(({ data }) => {
+        if (current() && data && !changes?.has(`diff:${sessionID}`)) setStore("session_diff", sessionID, data)
+      })
+      const task = Promise.allSettled([history, session, todos, diff])
+        .then((results) => {
+          // An obsolete load must not invalidate a newer snapshot or navigate home.
           if (hydratingSessions.get(sessionID) !== tracker) return
-          fullSyncedSessions.delete(sessionID)
-          throw error
+          if (results[0].status === "rejected") fullSyncedSessions.delete(sessionID)
+          const failure = results.find((result) => result.status === "rejected")
+          if (failure) throw failure.reason
         })
         .finally(() => {
           if (hydratingSessions.get(sessionID) !== tracker) return
@@ -672,30 +695,35 @@ export const {
       return task
     }
 
-    onCleanup(() => {
-      repair?.abort()
-      clearTimeout(retry)
-    })
+    onCleanup(() => repair?.abort())
 
-    async function resync(attempt = 0) {
-      clearTimeout(retry)
+    async function resync() {
       repair?.abort()
       const controller = new AbortController()
       repair = controller
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+      const refresh = createRecovery({
+        signal: controller.signal,
+        fetch: sdk.fetch,
+        onRetry(reason) {
+          setRecoveryError(reason)
+          setRecovery(reason ? "retrying" : "syncing")
+        },
+      })
+      const { read, signal } = refresh
       const changed = new Set<string>()
       changes = changed
+      setRecoveryError(undefined)
       setRecovery("syncing")
       const workspace = project.workspace.current()
       const visible = route.data.type === "session" ? route.data.sessionID : undefined
       // A command can start AND finish in the gap. Never infer that the visible
       // session is fresh merely because both sides report idle.
       const results = await Promise.allSettled([
-        visible && visible !== "dummy" ? load(visible, signal) : undefined,
-        listSessions(signal).then((list) => {
+        visible && visible !== "dummy" ? load(visible, refresh) : undefined,
+        read("session list", (options) => listSessions(options.signal)).then((list) => {
           if (!signal.aborted && !changed.has("session")) setStore("session", reconcile(list))
         }),
-        sdk.client.session.status({ workspace }, { signal, throwOnError: true }).then(async ({ data }) => {
+        read("status", (options) => sdk.client.session.status({ workspace }, options)).then(async ({ data }) => {
           if (signal.aborted) return
           for (const id of Object.keys(store.session_status)) {
             if (changed.has(`status:${id}`)) data[id] = store.session_status[id]
@@ -706,32 +734,30 @@ export const {
             if (id === visible) continue
             const last = store.message[id]?.at(-1)
             if (last?.role === "user" || (last && !last.time.completed) || ["busy", "retry"].includes(data[id]?.type)) {
-              busy.push(load(id, signal))
+              busy.push(load(id, refresh))
             } else {
               fullSyncedSessions.delete(id) // Refresh inactive sessions on their next visit.
             }
           }
-          await Promise.allSettled(busy)
+          const failed = (await Promise.allSettled(busy)).find((result) => result.status === "rejected")
+          if (failed) throw failed.reason
         }),
-        sdk.client.permission.list({ workspace }, { signal, throwOnError: true }).then(({ data }) => {
+        read("permissions", (options) => sdk.client.permission.list({ workspace }, options)).then(({ data }) => {
           if (!signal.aborted) setStore("permission", reconcile(mergeRequests(data, store.permission, changed)))
         }),
-        sdk.client.question.list({ workspace }, { signal, throwOnError: true }).then(({ data }) => {
+        read("questions", (options) => sdk.client.question.list({ workspace }, options)).then(({ data }) => {
           if (!signal.aborted) setStore("question", reconcile(mergeRequests(data, store.question, changed)))
         }),
       ])
       if (controller.signal.aborted) return
       changes = undefined
-      if (!signal.aborted && results.every((result) => result.status === "fulfilled")) {
+      const failure = results.find((result) => result.status === "rejected")
+      if (!signal.aborted && !failure) {
         setRecovery("idle")
         return
       }
-      if (attempt >= 3) {
-        setRecovery("failed")
-        return
-      }
-      setRecovery("retrying")
-      retry = setTimeout(() => void resync(attempt + 1), 2000 * 2 ** attempt)
+      setRecoveryError(failure?.reason instanceof RecoveryError ? failure.reason.message : "refresh failed")
+      setRecovery("failed")
     }
 
     onMount(() => {
@@ -740,6 +766,7 @@ export const {
 
     const result = {
       recovery,
+      recoveryError,
       delivery,
       data: store,
       set: setStore,
