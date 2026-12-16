@@ -48,16 +48,95 @@
 
 ### 4. 窗口已经退出，或 SSH 隧道也断了
 
-`/reconnect` 是 TUI 内的命令，不负责启动 SSH。若使用 Fermat 的 `opencode-remote` 包装脚本，可在另一个本地终端执行以下命令（不是在 TUI 输入框中执行）：
+**原窗口还在**：先在另一个终端恢复 SSH 隧道，再回到原窗口等待自动重连，或执行 `/reconnect`。这样可以保留当前草稿。
 
-```bash
-opencode-remote status
-opencode-remote reconnect --session ses_...  # 用实际会话 ID 替换占位符
-```
-
-第二条会复用或恢复本地隧道并打开**新的 TUI**。仅在确定要回到最近会话时，用 `opencode-remote reconnect --continue`。若远端服务本身没运行，使用 `opencode-remote start --session ses_...`。
+**原窗口已经退出**：恢复隧道后，用 `fcode attach` 加 `--session` 打开原会话。只有确定要回到最近会话时才用 `--continue`。具体命令见下方 [SSH 连接示例](#ssh-连接示例)。
 
 待确认记录只保存在当前 TUI 进程内。另开窗口或退出后，新窗口不会继承旧窗口的 `/recover` 状态。先核对远端会话，再在空输入框按 `↑` 查找已提交的输入历史；历史记录不是送达凭证。未提交的草稿请在退出前自行保存。
+
+## SSH 连接示例
+
+假设本地能用 `ssh devbox` 登录远端，项目在远端的 `/srv/example`。下文用本地 `127.0.0.1:14096` 转发到远端 `127.0.0.1:4096`。请替换 SSH 主机别名和项目路径。两端均使用 Bash 和 `fcode`，本地客户端需包含本补丁。
+
+**1. 远端启动服务。** 登录远端后，建议先执行 `tmux new -s fcode-serve`，再在里面运行以下命令。服务只监听远端回环地址。输入自选的服务密码（与 SSH 登录密码无关），启动后按 `Ctrl+B` 再按 `D` 离开 tmux，让服务在 SSH 断线后继续运行。
+
+```bash
+IFS= read -rsp '服务密码: ' password; printf '\n'
+OPENCODE_SERVER_PASSWORD="${password:?密码不能为空}" fcode serve --hostname 127.0.0.1 --port 4096
+```
+
+**2. 本地终端 A 建立隧道。** 保持此命令运行。若 SSH 退出，重新执行同一条命令即可恢复转发。
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:14096:127.0.0.1:4096 devbox
+```
+
+**3. 本地终端 B 打开 TUI。** 输入第 1 步设置的服务密码。`--dir` 指向**远端**项目目录。要继续指定会话，在命令末尾追加 `--session ses_...`，替换为实际会话 ID。
+
+```bash
+IFS= read -rsp '服务密码: ' password; printf '\n'
+OPENCODE_SERVER_PASSWORD="${password:?密码不能为空}" \
+  fcode attach http://127.0.0.1:14096 --dir /srv/example
+```
+
+<details>
+<summary>可选：用 opencode-remote 脚本管理隧道和重连</summary>
+
+以下是脱敏精简版，替代第 2、3 步。`opencode-remote` 是示例脚本，需自行保存，不随 `fcode` 安装。它用本地 `tmux` 在后台运行 `autossh`，最后仍调用 `fcode attach`。远端服务按第 1 步单独管理。
+
+本地需安装 `tmux` 和 `autossh`，并确认 `ssh -o BatchMode=yes devbox true` 能免交互登录。若已手动建立隧道，先在终端 A 按 `Ctrl+C` 释放端口。将以下内容保存为本地 `opencode-remote`，修改开头的 `host` 和 `project`：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+host=devbox
+project=/srv/example
+port=14096
+socket="$HOME/.ssh/fcode-%C-$port"
+
+tm() { tmux -L fcode-example -f /dev/null "$@"; }
+connected() { ssh -S "$socket" -O check "$host" >/dev/null 2>&1; }
+
+case "${1:-}" in
+  status) exec ssh -S "$socket" -O check "$host" ;;
+  stop-tunnel) tm send-keys -t '=tunnel' C-c; exit ;;
+  up|reconnect)
+    if ! tm has-session -t '=tunnel' 2>/dev/null; then
+      tm new-session -d -s tunnel env AUTOSSH_GATETIME=0 autossh -M 0 -NT \
+        -o BatchMode=yes -o ExitOnForwardFailure=yes -o ControlMaster=yes -S "$socket" \
+        -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+        -L "127.0.0.1:$port:127.0.0.1:4096" "$host"
+    fi
+    for _ in {1..15}; do connected && break; sleep 1; done
+    connected || { printf 'SSH 尚未就绪，请检查连接后重试。\n' >&2; exit 1; }
+    if [[ $1 == up ]]; then exit 0; fi
+    ;;
+  attach) connected || { printf '请先运行 up 建立隧道。\n' >&2; exit 1; } ;;
+  *) printf '用法: %s up|status|stop-tunnel|attach|reconnect [--session ID|--continue]\n' "$0" >&2; exit 2 ;;
+esac
+shift
+IFS= read -rsp '服务密码: ' OPENCODE_SERVER_PASSWORD; printf '\n'
+: "${OPENCODE_SERVER_PASSWORD:?密码不能为空}"
+export OPENCODE_SERVER_PASSWORD
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+exec fcode attach "http://127.0.0.1:$port" --dir "$project" "$@"
+```
+
+在本地终端按需执行下列命令。`status` 只检查 SSH 连接；如果 SSH 已连通但 `attach` 失败，请检查远端服务和两端的服务密码。
+
+```bash
+bash ./opencode-remote up                         # 仅建立或复用隧道，保留原 TUI
+bash ./opencode-remote status                     # 检查 SSH 连接
+bash ./opencode-remote attach                     # 用现有隧道打开 TUI
+bash ./opencode-remote reconnect --session ses_... # 恢复隧道并新开 TUI，替换会话 ID
+bash ./opencode-remote stop-tunnel                # 只停止示例隧道
+```
+
+**留在原窗口**时用 `up` 恢复隧道，再在 TUI 内用 `/reconnect`。**需要新窗口**时才用脚本的 `reconnect`。
+
+</details>
 
 ## 恢复边界
 
