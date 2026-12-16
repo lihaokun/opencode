@@ -15,9 +15,6 @@
     "dev": "bun run ./src/index.ts",
     "dev:temporary": "bun run ./src/temporary.ts"
   },
-  "bin": {
-    "opencode": "./bin/opencode"
-  },
   "exports": {
     "./*": "./src/*.ts"
   },

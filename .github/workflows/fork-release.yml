@@ -50,9 +50,9 @@ permissions:
 
 env:
   ASSETS: >-
-    opencode-linux-x64 opencode-linux-arm64
-    opencode-darwin-x64 opencode-darwin-arm64
-    opencode-windows-x64
+    fcode-linux-x64 fcode-linux-arm64
+    fcode-darwin-x64 fcode-darwin-arm64
+    fcode-windows-x64
 
 jobs:
   release:
@@ -79,7 +79,7 @@ jobs:
           SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
           git fetch -q origin main dev
           # fmv<N> or fmv<N>.<M>; see the header for what the numbers mean.
-          RELEASE='^v[0-9]+\.[0-9]+\.[0-9]+-fmv[0-9]+(\.(0|[1-9][0-9]*))?'
+          RELEASE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fmv(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?'
           if git merge-base --is-ancestor "$SHA" origin/main; then
             CHANNEL=stable
             if ! [[ "$TAG" =~ ${RELEASE}$ ]]; then
@@ -111,7 +111,7 @@ jobs:
           sed "s/__RELEASE_TAG__/$TAG/g" >> notes.md <<'INSTALL'
           ## 安装本版本
 
-          需要 **Python 3.9+**。脚本自动选包、校验 SHA-256、安装 `opencode` 和 `rg`、配置用户 PATH；默认关闭官方自动更新与 `opencode` / `opencode-go` provider，保留自定义配置。
+          需要 **Python 3.9+**。脚本自动选包、校验 SHA-256、安装 `fcode` 和 `rg`、配置用户 PATH；默认写入 `autoupdate: false` 并禁用 `opencode` / `opencode-go` 官方 provider，保留自定义配置（`fcode` 自身的更新只读本 fork 的 release，想开启可改回 `true`）。
 
           **macOS / Linux：**
 
@@ -127,7 +127,7 @@ jobs:
           python .\fm-install.py --version __RELEASE_TAG__
           ```
 
-          安装后重开终端，运行 `opencode --version` 确认版本。更新 fork 请继续使用安装脚本，不使用 `opencode upgrade`。
+          安装后重开终端，运行 `fcode --version` 确认版本。`fcode upgrade` 会从本 fork 的 release 更新；也可以重新运行本脚本。
 
           [完整安装说明、平台要求与源码构建](https://github.com/lihaokun/opencode/blob/__RELEASE_TAG__/FORK_INSTALL.md)。
           INSTALL
@@ -147,7 +147,7 @@ jobs:
       - name: Build every target
         run: ./packages/opencode/script/build.ts
         env:
-          OPENCODE_CHANNEL: dev
+          OPENCODE_CHANNEL: latest
           OPENCODE_VERSION: ${{ steps.tag.outputs.version }}
 
       # build.ts does not bundle ripgrep -- upstream declares it a package
@@ -198,7 +198,7 @@ jobs:
               exit 1
             fi
             # The whole <key>/ directory, not its contents: an archive that
-            # unpacks to opencode-linux-x64/bin/opencode is what the existing
+            # unpacks to fcode-linux-x64/bin/fcode is what the existing
             # releases carry and what their install instructions name. It also
             # keeps package.json, and bin/rg beside the binary -- without that
             # ripgrep the program downloads one at runtime instead.
@@ -207,7 +207,7 @@ jobs:
               *)         tar -czf "out/$key.tar.gz" -C dist "$key" ;;
             esac
           done
-          (cd out && sha256sum opencode-* > sha256sums.txt)
+          (cd out && sha256sum fcode-* > sha256sums.txt)
           ls -l out
 
       # A release that already exists (created in the UI, or a rebuild through

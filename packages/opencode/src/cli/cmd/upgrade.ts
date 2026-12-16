@@ -1,74 +1,86 @@
 import type { Argv } from "yargs"
 import { UI } from "../ui"
-import * as prompts from "@clack/prompts"
-import { Installation } from "../../installation"
+import { intro, log, outro, spinner } from "@clack/prompts"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { Installation } from "../../installation"
+import { compareVersion, parseVersion } from "../../installation/version-compare"
 
 export const UpgradeCommand = {
   command: "upgrade [target]",
-  describe: "upgrade opencode to the latest or a specific version",
+  describe: "upgrade fcode to the latest or a specific release",
   builder: (yargs: Argv) => {
-    return yargs
-      .positional("target", {
-        describe: "version to upgrade to, for ex '0.1.48' or 'v0.1.48'",
-        type: "string",
-      })
-      .option("method", {
-        alias: "m",
-        describe: "installation method to use",
-        type: "string",
-        choices: ["curl", "npm", "pnpm", "bun", "brew", "choco", "scoop"],
-      })
+    return yargs.positional("target", {
+      describe: "version to upgrade to, for ex '1.18.31-fmv2.1' or 'v1.18.31-fmv2.1'",
+      type: "string",
+    })
   },
-  handler: async (args: { target?: string; method?: string }) => {
+  handler: async (args: { target?: string }) => {
     UI.empty()
     UI.println(UI.logo("  "))
     UI.empty()
-    prompts.intro("Upgrade")
-    const detectedMethod = await Installation.method()
-    const method = (args.method as Installation.Method) ?? detectedMethod
+    intro("Upgrade")
+    const method = await Installation.method().catch((error: unknown) => {
+      log.error(`cannot determine the installation method: ${error instanceof Error ? error.message : String(error)}`)
+      outro("Done")
+      return undefined
+    })
+    if (method === undefined) return
     if (method === "unknown") {
-      prompts.log.error(`opencode is installed to ${process.execPath} and may be managed by a package manager`)
-      const install = await prompts.select({
-        message: "Install anyways?",
-        options: [
-          { label: "Yes", value: true },
-          { label: "No", value: false },
-        ],
-        initialValue: false,
-      })
-      if (!install) {
-        prompts.outro("Done")
+      log.warn("fcode was not installed from a release; self-upgrade is unavailable")
+      outro("Done")
+      return
+    }
+
+    const current = parseVersion(InstallationVersion)
+    const raw =
+      args.target ??
+      (await Installation.latest(current?.channel ?? "stable").catch((error: unknown) => {
+        log.error(error instanceof Error ? error.message : String(error))
+        outro("Done")
+        return undefined
+      }))
+    if (raw === undefined) return
+
+    const parsed = parseVersion(raw)
+    if (!parsed) {
+      log.error(`unknown version format: ${raw}`)
+      outro("Done")
+      return
+    }
+
+    // Only an explicit target authorizes a downgrade or a channel change.
+    const target = raw.replace(/^v/, "")
+    if (!args.target && current) {
+      if (parsed.channel !== current.channel) {
+        log.warn(`fcode upgrade skipped: expected a ${current.channel} release, received ${parsed.channel} (${target})`)
+        outro("Done")
+        return
+      }
+      const order = compareVersion(parsed, current)
+      if (order === 0) {
+        log.warn(`fcode upgrade skipped: ${target} is already installed`)
+        outro("Done")
+        return
+      }
+      if (order < 0) {
+        log.warn(`fcode upgrade skipped: ${InstallationVersion} is newer than the latest release ${target}`)
+        outro("Done")
         return
       }
     }
-    prompts.log.info("Using method: " + method)
-    const target = args.target ? args.target.replace(/^v/, "") : await Installation.latest()
 
-    if (InstallationVersion === target) {
-      prompts.log.warn(`opencode upgrade skipped: ${target} is already installed`)
-      prompts.outro("Done")
-      return
-    }
-
-    prompts.log.info(`From ${InstallationVersion} → ${target}`)
-    const spinner = prompts.spinner()
-    spinner.start("Upgrading...")
-    const err = await Installation.upgrade(method, target).catch((err) => err)
+    log.info(`Installed: ${InstallationVersion}`)
+    log.info(`Upgrading to: ${target}`)
+    const progress = spinner()
+    progress.start("Upgrading...")
+    const err: unknown = await Installation.upgrade(method, target).catch((err) => err)
     if (err) {
-      spinner.stop("Upgrade failed", 1)
-      if (err instanceof Installation.UpgradeFailedError) {
-        // necessary because choco only allows install/upgrade in elevated terminals
-        if (method === "choco" && err.stderr.includes("not running from an elevated command shell")) {
-          prompts.log.error("Please run the terminal as Administrator and try again")
-        } else {
-          prompts.log.error(err.stderr)
-        }
-      } else if (err instanceof Error) prompts.log.error(err.message)
-      prompts.outro("Done")
+      progress.stop("Upgrade failed", 1)
+      log.error(err instanceof Error ? err.message : String(err))
+      outro("Done")
       return
     }
-    spinner.stop("Upgrade complete")
-    prompts.outro("Done")
+    progress.stop("Upgrade complete — restart fcode to run the new version")
+    outro("Done")
   },
 }
