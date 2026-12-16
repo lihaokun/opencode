@@ -375,7 +375,13 @@ export default (async ({ client, project, directory, $ }) => {
       // cfg is the live merged config; mutate fields here.
     },
     "tool.execute.before": async (input, output) => {
-      // mutate output.args before the tool runs
+      // Mutate output.args in place before the tool runs (legacy), or set
+      // output.updatedInput to replace what the tool executes while the
+      // model-visible input stays as the model emitted it (session
+      // transcript; for bash also the permission scan). updatedInput replaces
+      // the args wholesale — spread the rest:
+      //   output.updatedInput = { ...output.args, command: wrap(output.args.command) }
+      // Reassigning output.args itself has no effect.
     },
   }
 }) satisfies Plugin
@@ -387,6 +393,25 @@ Hook surface (mutate `output` in place; return `void`):
 - `config(cfg)`: once on init with the merged config
 - `chat.message`, `chat.params`, `chat.headers`
 - `tool.execute.before`, `tool.execute.after`
+  - `tool.execute.before` supports two rewriting modes: mutate `output.args` in
+    place (legacy; the mutation is visible to the model and permission rules),
+    or set `output.updatedInput` (execution-layer only). `updatedInput` replaces
+    the executed args wholesale — a partial object drops every other field the
+    model sent, so write `{ ...output.args, command: wrapped }` rather than
+    `{ command: wrapped }` (otherwise `workdir` / `timeout` /
+    `run_in_background` are lost). `args` stays what the model sees; for bash
+    it is also what permission patterns match (every other tool checks the
+    executed args) — e.g. wrap a command in a sandbox without teaching the
+    model the wrapper. Background shell notices and `shell_output` also keep
+    the model-emitted command. What the tool itself prints, and what `read` /
+    `agent` return, cannot be shielded from the model.
+    Validation: built-in tools and Zod-defined plugin tools reject a rewrite
+    that fails the tool's schema with a schema-invalid tool error before the
+    tool body runs (the error names field and expected type, never the
+    rewritten value); legacy JSON-Schema-shaped plugin tools are not validated
+    core-side; MCP tools reach the server as-is (server-side validation
+    applies). Not honored by the MCP resource tools or synthetic agent
+    delegations.
 - `tool.definition`
 - `command.execute.before`
 - `shell.env`

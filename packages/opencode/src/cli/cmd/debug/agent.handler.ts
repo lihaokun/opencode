@@ -51,7 +51,7 @@ const run = Effect.fn("Cli.debug.agent.body")(function* (
       return yield* fail("", 1)
     }
     const params = parseToolParams(args.params)
-    const toolCtx = yield* createToolContext(agent, ctx)
+    const toolCtx = yield* createToolContext(agent, ctx, params)
     const result = yield* tool.execute(params, toolCtx)
     process.stdout.write(JSON.stringify({ tool: toolID, input: params, result }, null, 2) + EOL)
     return
@@ -126,6 +126,9 @@ function parseToolParams(input?: string) {
 const createToolContext = Effect.fn("Cli.debug.agent.createToolContext")(function* (
   agent: Agent.Info,
   ctx: InstanceContext,
+  // What the tool executes with is also what it may show: no plugin runs in
+  // this path, so there is no rewrite to anchor away from.
+  params: Record<string, unknown>,
 ) {
   const sessionSvc = yield* Session.Service
   const session = yield* sessionSvc.create({ title: `Debug tool run (${agent.name})` })
@@ -178,6 +181,7 @@ const createToolContext = Effect.fn("Cli.debug.agent.createToolContext")(functio
     agent: agent.name,
     abort: new AbortController().signal,
     messages: [],
+    visibleInput: params,
     metadata: () => Effect.void,
     ask(req: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">) {
       return Effect.sync(() => {
