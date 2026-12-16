@@ -193,7 +193,7 @@ export const {
           void bootstrap()
           break
         case "permission.replied": {
-          changes?.add("permission")
+          changes?.add(event.properties.requestID)
           const requests = store.permission[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -209,8 +209,8 @@ export const {
         }
 
         case "permission.asked": {
-          changes?.add("permission")
           const request = event.properties
+          changes?.add(request.id)
           if (permission.mode === "auto") {
             void sdk.client.permission.reply({
               requestID: request.id,
@@ -242,7 +242,7 @@ export const {
 
         case "question.replied":
         case "question.rejected": {
-          changes?.add("question")
+          changes?.add(event.properties.requestID)
           const requests = store.question[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -258,8 +258,8 @@ export const {
         }
 
         case "question.asked": {
-          changes?.add("question")
           const request = event.properties
+          changes?.add(request.id)
           const requests = store.question[request.sessionID]
           if (!requests) {
             setStore("question", request.sessionID, [request])
@@ -714,10 +714,10 @@ export const {
           await Promise.allSettled(busy)
         }),
         sdk.client.permission.list({ workspace }, { signal, throwOnError: true }).then(({ data }) => {
-          if (!signal.aborted && !changed.has("permission")) setStore("permission", reconcile(groupRequests(data)))
+          if (!signal.aborted) setStore("permission", reconcile(mergeRequests(data, store.permission, changed)))
         }),
         sdk.client.question.list({ workspace }, { signal, throwOnError: true }).then(({ data }) => {
-          if (!signal.aborted && !changed.has("question")) setStore("question", reconcile(groupRequests(data)))
+          if (!signal.aborted) setStore("question", reconcile(mergeRequests(data, store.question, changed)))
         }),
       ])
       if (controller.signal.aborted) return
@@ -787,9 +787,19 @@ export const {
   },
 })
 
-function groupRequests<T extends { id: string; sessionID: string }>(requests: T[]) {
+function mergeRequests<T extends { id: string; sessionID: string }>(
+  snapshot: T[],
+  current: Record<string, T[]>,
+  changed: ReadonlySet<string>,
+) {
+  // A live event supersedes only its own request. A reply can arrive before
+  // the first time we see the request, so its absence must win too.
+  const requests = [
+    ...snapshot.filter((request) => !changed.has(request.id)),
+    ...Object.values(current).flatMap((list) => list.filter((request) => changed.has(request.id))),
+  ]
   const grouped: Record<string, T[]> = {}
-  for (const request of requests.toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+  for (const request of requests.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     ;(grouped[request.sessionID] ??= []).push(request)
   }
   return grouped

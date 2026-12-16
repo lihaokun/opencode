@@ -205,19 +205,19 @@ export function Session() {
     const rootID = session()?.parentID ?? session()?.id
     return rootID ? collectSubtree(sync.data.session, rootID) : []
   })
-  const permissions = createMemo(() => {
-    if (session()?.parentID) return []
-    return descendants().flatMap((id) => sync.data.permission[id] ?? [])
-  })
-  const questions = createMemo(() => {
-    if (session()?.parentID) return []
-    return descendants().flatMap((id) => sync.data.question[id] ?? [])
-  })
-  // Permission and question requests never appear in a child view (they are
-  // collected at the root), so dropping the parentID condition only opens the
-  // input for subagent sessions — which is Step P5's prerequisite for Step P7.
-  const visible = createMemo(() => permissions().length === 0 && questions().length === 0)
-  const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
+  // Collect requests at the root. Backfilling an older request on reconnect
+  // must not switch the target of a prompt the user is already answering.
+  function activeRequest<T extends { id: string }>(list: (id: string) => T[] | undefined) {
+    return createMemo<T | undefined>((current) => {
+      if (session()?.parentID) return
+      const requests = descendants().flatMap((id) => list(id) ?? [])
+      return requests.find((request) => request.id === current?.id) ?? requests[0]
+    })
+  }
+  const permission = activeRequest((id) => sync.data.permission[id])
+  const question = activeRequest((id) => sync.data.question[id])
+  const visible = createMemo(() => !permission() && !question())
+  const disabled = () => !visible()
 
   const pending = createMemo(() => {
     const completed = messages().findLastIndex((message) => message.role === "assistant" && message.time.completed)
@@ -1237,17 +1237,15 @@ export function Session() {
                 </For>
               </scrollbox>
               <box flexShrink={0}>
-                <Show when={permissions().length > 0}>
-                  <PermissionPrompt
-                    request={permissions()[0]}
-                    directory={sync.session.get(permissions()[0].sessionID)?.directory}
-                  />
+                <Show when={permission()} keyed>
+                  {(request) => (
+                    <PermissionPrompt request={request} directory={sync.session.get(request.sessionID)?.directory} />
+                  )}
                 </Show>
-                <Show when={permissions().length === 0 && questions().length > 0}>
-                  <QuestionPrompt
-                    request={questions()[0]}
-                    directory={sync.session.get(questions()[0].sessionID)?.directory}
-                  />
+                <Show when={!permission() && question()} keyed>
+                  {(request) => (
+                    <QuestionPrompt request={request} directory={sync.session.get(request.sessionID)?.directory} />
+                  )}
                 </Show>
                 <Show when={visible()}>
                   <pluginRuntime.Slot

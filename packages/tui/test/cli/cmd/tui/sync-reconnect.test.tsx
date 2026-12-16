@@ -180,6 +180,74 @@ test("reload even an idle visible session; a failed snapshot cannot blank the sc
   }
 })
 
+test("a live permission and a missed permission in the same session can be handled in sequence", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const snapshot = Promise.withResolvers<Response>()
+  const { app, emit, sync } = await mount(
+    (url) => (url.pathname === "/permission" ? snapshot.promise : undefined),
+    tmp.path,
+  )
+  const first = { id: "per_1", sessionID, permission: "read", patterns: ["a.txt"], metadata: {}, always: [] }
+  const second = { ...first, id: "per_2", patterns: ["b.txt"] }
+  const reply = (requestID: string) =>
+    emit({
+      directory: session.directory,
+      payload: {
+        id: `evt_${requestID}`,
+        type: "permission.replied",
+        properties: { sessionID, requestID, reply: "once" },
+      },
+    })
+  try {
+    emit(connected("evt_initial"))
+    emit(connected("evt_reconnect"))
+    await wait(() => sync.recovery() === "syncing")
+    reply("per_done")
+    emit({ directory: session.directory, payload: { id: "evt_live", type: "permission.asked", properties: second } })
+    await wait(() => sync.data.permission[sessionID]?.[0]?.id === second.id)
+
+    snapshot.resolve(json([{ ...first, id: "per_done" }, first]))
+    await wait(() => sync.recovery() === "idle")
+    expect(sync.data.permission[sessionID].map((r) => r.id)).toEqual([first.id, second.id])
+    reply(first.id)
+    await wait(() => sync.data.permission[sessionID]?.[0]?.id === second.id)
+    reply(second.id)
+    await wait(() => sync.data.permission[sessionID]?.length === 0)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("live questions in another session do not hide missed questions or revive resolved ones", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const snapshot = Promise.withResolvers<Response>()
+  const { app, emit, sync } = await mount(
+    (url) => (url.pathname === "/question" ? snapshot.promise : undefined),
+    tmp.path,
+  )
+  const missed = { sessionID, id: "que_gap", questions: [] }
+  const live = { ...missed, sessionID: "ses_other", id: "que_live" }
+  const send = (payload: GlobalEvent["payload"]) => emit({ directory: session.directory, payload })
+  try {
+    emit(connected("evt_initial"))
+    emit(connected("evt_reconnect"))
+    await wait(() => sync.recovery() === "syncing")
+    send({ id: "evt_reply", type: "question.replied", properties: { sessionID, requestID: "que_done", answers: [] } })
+    send({ id: "evt_reject", type: "question.rejected", properties: { sessionID, requestID: "que_skip" } })
+    send({ id: "evt_live", type: "question.asked", properties: live })
+    await wait(() => sync.data.question[live.sessionID]?.[0]?.id === live.id)
+
+    snapshot.resolve(json([missed, { ...missed, id: "que_done" }, { ...missed, id: "que_skip" }, live]))
+    await wait(() => sync.recovery() === "idle")
+    expect(sync.data.question[sessionID]).toEqual([missed])
+    expect(sync.data.question[live.sessionID]).toEqual([live])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("a scheduled prompt is confirmed by the matching persisted user message after reconnect", async () => {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")
