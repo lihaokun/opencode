@@ -82,6 +82,7 @@ export const EditTool = Tool.define(
             : path.join(instance.directory, params.filePath)
           yield* assertExternalDirectoryEffect(ctx, filePath)
 
+          let output = "Edit applied successfully."
           let diff = ""
           let contentOld = ""
           let contentNew = ""
@@ -130,7 +131,9 @@ export const EditTool = Tool.define(
               const old = convertToLineEnding(normalizeLineEndings(params.oldString), ending)
               const replacement = convertToLineEnding(normalizeLineEndings(params.newString), ending)
 
-              const next = Bom.split(replace(contentOld, old, replacement, params.replaceAll))
+              const edit = applyEdit(contentOld, old, replacement, params.replaceAll)
+              if (edit.warning) output += `\n${edit.warning}`
+              const next = Bom.split(edit.content)
               const desiredBom = source.bom || next.bom
               contentNew = next.text
 
@@ -193,7 +196,6 @@ export const EditTool = Tool.define(
             },
           })
 
-          let output = "Edit applied successfully."
           yield* lsp.touchFile(filePath, "document")
           const diagnostics = yield* lsp.diagnostics()
           const normalizedFilePath = FSUtil.normalizePath(filePath)
@@ -216,14 +218,13 @@ export const EditTool = Tool.define(
 
 export type Replacer = (content: string, find: string) => Generator<string, void, unknown>
 
-// Similarity thresholds for block anchor fallback matching
-const SINGLE_CANDIDATE_SIMILARITY_THRESHOLD = 0.65
-const MULTIPLE_CANDIDATES_SIMILARITY_THRESHOLD = 0.65
+const BLOCK_ANCHOR_SIMILARITY_THRESHOLD = 0.65
 
 /**
  * Levenshtein distance algorithm implementation
  */
 function levenshtein(a: string, b: string): number {
+  if (a === b) return 0
   // Handle empty strings
   if (a === "" || b === "") {
     return Math.max(a.length, b.length)
@@ -289,171 +290,61 @@ export const BlockAnchorReplacer: Replacer = function* (content, find) {
   const originalLines = content.split("\n")
   const searchLines = find.split("\n")
 
-  if (searchLines.length < 3) {
-    return
-  }
-
   if (searchLines[searchLines.length - 1] === "") {
     searchLines.pop()
   }
+  if (searchLines.length < 3) return
 
   const firstLineSearch = searchLines[0].trim()
   const lastLineSearch = searchLines[searchLines.length - 1].trim()
   const searchBlockSize = searchLines.length
   const maxLineDelta = Math.max(1, Math.floor(searchBlockSize * 0.25))
 
-  // Collect all candidate positions where both anchors match
-  const candidates: Array<{ startLine: number; endLine: number }> = []
+  // Yield every plausible block. Picking a winner here would hide ambiguity
+  // from the caller, including ties between two different source locations.
   for (let i = 0; i < originalLines.length; i++) {
-    if (originalLines[i].trim() !== firstLineSearch) {
-      continue
-    }
-
-    // Look for the matching last line after this first line
-    for (let j = i + 2; j < originalLines.length; j++) {
-      if (originalLines[j].trim() === lastLineSearch) {
-        const actualBlockSize = j - i + 1
-        if (Math.abs(actualBlockSize - searchBlockSize) <= maxLineDelta) {
-          candidates.push({ startLine: i, endLine: j })
-        }
-        break // Only match the first occurrence of the last line
+    if (originalLines[i].trim() !== firstLineSearch) continue
+    const limit = Math.min(originalLines.length, i + searchBlockSize + maxLineDelta)
+    for (let end = i + 2; end < limit; end++) {
+      if (originalLines[end].trim() !== lastLineSearch) continue
+      const size = end - i + 1
+      if (size < searchBlockSize - maxLineDelta) break
+      const middle = Math.min(searchBlockSize, size) - 2
+      const threshold = BLOCK_ANCHOR_SIMILARITY_THRESHOLD * middle
+      let similarity = 0
+      for (let j = 1; j <= middle; j++) {
+        const a = originalLines[i + j].trim()
+        const b = searchLines[j].trim()
+        const length = Math.max(a.length, b.length)
+        if (length) similarity += 1 - levenshtein(a, b) / length
+        if (similarity >= threshold) break
       }
+      if (similarity >= threshold) yield originalLines.slice(i, end + 1).join("\n")
+      break // Use the first closing anchor for each opening line.
     }
-  }
-
-  // Return immediately if no candidates
-  if (candidates.length === 0) {
-    return
-  }
-
-  // Handle single candidate scenario (using relaxed threshold)
-  if (candidates.length === 1) {
-    const { startLine, endLine } = candidates[0]
-    const actualBlockSize = endLine - startLine + 1
-
-    let similarity = 0
-    const linesToCheck = Math.min(searchBlockSize - 2, actualBlockSize - 2) // Middle lines only
-
-    if (linesToCheck > 0) {
-      for (let j = 1; j < searchBlockSize - 1 && j < actualBlockSize - 1; j++) {
-        const originalLine = originalLines[startLine + j].trim()
-        const searchLine = searchLines[j].trim()
-        const maxLen = Math.max(originalLine.length, searchLine.length)
-        if (maxLen === 0) {
-          continue
-        }
-        const distance = levenshtein(originalLine, searchLine)
-        similarity += (1 - distance / maxLen) / linesToCheck
-
-        // Exit early when threshold is reached
-        if (similarity >= SINGLE_CANDIDATE_SIMILARITY_THRESHOLD) {
-          break
-        }
-      }
-    } else {
-      // No middle lines to compare, just accept based on anchors
-      similarity = 1.0
-    }
-
-    if (similarity >= SINGLE_CANDIDATE_SIMILARITY_THRESHOLD) {
-      let matchStartIndex = 0
-      for (let k = 0; k < startLine; k++) {
-        matchStartIndex += originalLines[k].length + 1
-      }
-      let matchEndIndex = matchStartIndex
-      for (let k = startLine; k <= endLine; k++) {
-        matchEndIndex += originalLines[k].length
-        if (k < endLine) {
-          matchEndIndex += 1 // Add newline character except for the last line
-        }
-      }
-      yield content.substring(matchStartIndex, matchEndIndex)
-    }
-    return
-  }
-
-  // Calculate similarity for multiple candidates
-  let bestMatch: { startLine: number; endLine: number } | null = null
-  let maxSimilarity = -1
-
-  for (const candidate of candidates) {
-    const { startLine, endLine } = candidate
-    const actualBlockSize = endLine - startLine + 1
-
-    let similarity = 0
-    const linesToCheck = Math.min(searchBlockSize - 2, actualBlockSize - 2) // Middle lines only
-
-    if (linesToCheck > 0) {
-      for (let j = 1; j < searchBlockSize - 1 && j < actualBlockSize - 1; j++) {
-        const originalLine = originalLines[startLine + j].trim()
-        const searchLine = searchLines[j].trim()
-        const maxLen = Math.max(originalLine.length, searchLine.length)
-        if (maxLen === 0) {
-          continue
-        }
-        const distance = levenshtein(originalLine, searchLine)
-        similarity += 1 - distance / maxLen
-      }
-      similarity /= linesToCheck // Average similarity
-    } else {
-      // No middle lines to compare, just accept based on anchors
-      similarity = 1.0
-    }
-
-    if (similarity > maxSimilarity) {
-      maxSimilarity = similarity
-      bestMatch = candidate
-    }
-  }
-
-  // Threshold judgment
-  if (maxSimilarity >= MULTIPLE_CANDIDATES_SIMILARITY_THRESHOLD && bestMatch) {
-    const { startLine, endLine } = bestMatch
-    let matchStartIndex = 0
-    for (let k = 0; k < startLine; k++) {
-      matchStartIndex += originalLines[k].length + 1
-    }
-    let matchEndIndex = matchStartIndex
-    for (let k = startLine; k <= endLine; k++) {
-      matchEndIndex += originalLines[k].length
-      if (k < endLine) {
-        matchEndIndex += 1
-      }
-    }
-    yield content.substring(matchStartIndex, matchEndIndex)
   }
 }
 
 export const WhitespaceNormalizedReplacer: Replacer = function* (content, find) {
   const normalizeWhitespace = (text: string) => text.replace(/\s+/g, " ").trim()
   const normalizedFind = normalizeWhitespace(find)
+  if (!normalizedFind) return
 
   // Handle single line matches
   const lines = content.split("\n")
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (normalizeWhitespace(line) === normalizedFind) {
+  for (const line of lines) {
+    const normalized = normalizeWhitespace(line)
+    if (normalized === normalizedFind) {
       yield line
-    } else {
-      // Only check for substring matches if the full line doesn't match
-      const normalizedLine = normalizeWhitespace(line)
-      if (normalizedLine.includes(normalizedFind)) {
-        // Find the actual substring in the original line that matches
-        const words = find.trim().split(/\s+/)
-        if (words.length > 0) {
-          const pattern = words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+")
-          try {
-            const regex = new RegExp(pattern)
-            const match = line.match(regex)
-            if (match) {
-              yield match[0]
-            }
-          } catch {
-            // Invalid regex pattern, skip
-          }
-        }
-      }
+      continue
     }
+    if (!normalized.includes(normalizedFind)) continue
+    // Look ahead so even overlapping occurrences are considered.
+    const pattern = normalizedFind
+      .split(" ")
+      .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("\\s+")
+    for (const match of line.matchAll(new RegExp(`(?=(${pattern}))`, "g"))) yield match[1]
   }
 
   // Handle multi-line matches
@@ -680,6 +571,10 @@ export function trimDiff(diff: string): string {
 }
 
 export function replace(content: string, oldString: string, newString: string, replaceAll = false): string {
+  return applyEdit(content, oldString, newString, replaceAll).content
+}
+
+function applyEdit(content: string, oldString: string, newString: string, replaceAll = false) {
   if (oldString === newString) {
     throw new Error("No changes to apply: oldString and newString are identical.")
   }
@@ -689,43 +584,95 @@ export function replace(content: string, oldString: string, newString: string, r
     )
   }
 
-  let notFound = true
+  if (replaceAll) {
+    if (!content.includes(oldString)) {
+      throw new Error("Could not find oldString in the file. replaceAll requires an exact match.")
+    }
+    return { content: content.replaceAll(oldString, () => newString) }
+  }
 
-  for (const replacer of [
-    SimpleReplacer,
-    LineTrimmedReplacer,
-    BlockAnchorReplacer,
-    WhitespaceNormalizedReplacer,
-    IndentationFlexibleReplacer,
-    EscapeNormalizedReplacer,
-    TrimmedBoundaryReplacer,
-    ContextAwareReplacer,
-    MultiOccurrenceReplacer,
-  ]) {
+  // Ambiguous exact matches are terminal. A looser search must never choose
+  // a third location just because its indentation happens to be unique.
+  const exact = locate(content, oldString)
+  if (exact) return { content: content.slice(0, exact.start) + newString + content.slice(exact.end) }
+
+  const match = findFallback(content, oldString)
+  if (!match) {
+    throw new Error(
+      "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.",
+    )
+  }
+
+  // Line-based strategies split on LF, leaving the CR of a CRLF terminator
+  // in the candidate. Consume the entire terminator only if it was requested.
+  let end = match.end
+  if (content[end] === "\n" && content[end - 1] !== "\n") {
+    if (oldString.endsWith("\n")) end++
+    else if (content[end - 1] === "\r") end--
+  }
+  return {
+    content: content.slice(0, match.start) + newString + content.slice(end),
+    warning: `Warning: Non-exact match used (${match.method}).\nMatched lines: ${lineRange(content, match)}.`,
+  }
+}
+
+type Span = { start: number; end: number }
+
+function locate(content: string, text: string) {
+  const start = content.indexOf(text)
+  if (start === -1) return
+  const span = { start, end: start + text.length }
+  const second = content.indexOf(text, start + 1)
+  if (second !== -1) throw ambiguous(content, span, { start: second, end: second + text.length })
+  return span
+}
+
+const fallbacks = {
+  "line-trimmed": LineTrimmedReplacer,
+  "block-anchor": BlockAnchorReplacer,
+  "whitespace-normalized": WhitespaceNormalizedReplacer,
+  "indentation-flexible": IndentationFlexibleReplacer,
+  "escape-normalized": EscapeNormalizedReplacer,
+  "trimmed-boundary": TrimmedBoundaryReplacer,
+  "context-aware": ContextAwareReplacer,
+}
+
+function findFallback(content: string, oldString: string) {
+  if (!oldString.trim()) return
+  let match: (Span & { method: string; offset: number; trimmed: string }) | undefined
+  for (const [method, replacer] of Object.entries(fallbacks)) {
     for (const search of replacer(content, oldString)) {
-      const index = content.indexOf(search)
-      if (index === -1) continue
-      notFound = false
+      const trimmed = search.trim()
+      if (!trimmed) continue
+      const span = locate(content, search)
+      if (!span) continue
       if (isDisproportionateMatch(search, oldString)) {
         throw new Error(
           "Refusing replacement because the matched span is much larger than oldString. Re-read the file and provide the full exact oldString for the intended replacement.",
         )
       }
-      if (replaceAll) {
-        return content.replaceAll(search, newString)
-      }
-      const lastIndex = content.lastIndexOf(search)
-      if (index !== lastIndex) continue
-      return content.substring(0, index) + newString + content.substring(index + search.length)
+      // Different strategies can include different amounts of surrounding
+      // whitespace at the same location. Keep the first strategy's span.
+      const offset = span.start + search.indexOf(trimmed)
+      if (match && (match.offset !== offset || match.trimmed !== trimmed)) throw ambiguous(content, match, span)
+      match ??= { ...span, method, offset, trimmed }
     }
   }
+  return match
+}
 
-  if (notFound) {
-    throw new Error(
-      "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.",
-    )
-  }
-  throw new Error("Found multiple matches for oldString. Provide more surrounding context to make the match unique.")
+function lineRange(content: string, span: Span) {
+  const prefix = content.slice(0, span.start)
+  const first = prefix.split("\n").length
+  const last = first + content.slice(span.start, span.end - 1).split("\n").length - 1
+  if (first === last) return `${first} (column ${span.start - prefix.lastIndexOf("\n")})`
+  return `${first}-${last}`
+}
+
+function ambiguous(content: string, first: Span, second: Span) {
+  return new Error(
+    `Found multiple matches for oldString. Matching locations: lines ${lineRange(content, first)}, ${lineRange(content, second)}. Provide more surrounding context to make the match unique.`,
+  )
 }
 
 function isDisproportionateMatch(search: string, oldString: string) {
