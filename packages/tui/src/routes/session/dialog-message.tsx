@@ -45,6 +45,22 @@ export function DialogMessage(props: {
   const toast = useToast()
   const redoShortcut = useCommandShortcut("session.redo")
 
+  // The active revert boundary, if any. Messages at or after it are hidden
+  // from the user (the session route does not render them); the store still
+  // holds them until the next prompt cleans them up.
+  const revertBoundary = createMemo(() => sync.session.get(props.sessionID)?.revert)
+  // True when the selected message is hidden by the active revert. Reverting
+  // from a hidden message is meaningless — the server would move the boundary
+  // onto a message the user already accepted as gone — so the Revert action
+  // is dropped from the menu for it (review of PR #88, round 3: the timeline
+  // can open DialogMessage on the boundary or later messages).
+  const hiddenByRevert = createMemo(() => {
+    const boundary = revertBoundary()
+    const msg = message()
+    if (!boundary || !msg) return false
+    return compareMessageToRevert(msg, boundary) >= 0
+  })
+
   // Counts the messages a revert from here would remove, assistants included
   // (the server's boundary lands on this user message and cleanup removes it
   // and everything after it regardless of role). Only messages that are
@@ -54,7 +70,7 @@ export function DialogMessage(props: {
   // would overstate what this revert changes.
   const revertedCount = createMemo(() => {
     const all = sync.data.message[props.sessionID] ?? []
-    const boundary = sync.session.get(props.sessionID)?.revert
+    const boundary = revertBoundary()
     const visible = boundary ? all.filter((x) => compareMessageToRevert(x, boundary) < 0) : all
     const index = visible.findIndex((x) => x.id === props.messageID)
     if (index === -1) return 0
@@ -150,6 +166,8 @@ export function DialogMessage(props: {
           title: "Revert",
           value: "session.revert",
           description: "undo messages and file changes",
+          // DialogSelect filters `disabled: true` options out of the list.
+          disabled: hiddenByRevert(),
           onSelect: (dialog) => {
             const msg = message()
             if (!msg) return

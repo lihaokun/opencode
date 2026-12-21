@@ -15,6 +15,7 @@ import * as DialogModule from "../../../src/ui/dialog"
 import * as ThemeModule from "../../../src/context/theme"
 import * as ToastModule from "../../../src/ui/toast"
 import * as DialogMessageModule from "../../../src/routes/session/dialog-message"
+import * as DialogTimelineModule from "../../../src/routes/session/dialog-timeline"
 import * as KvModule from "../../../src/context/kv"
 import * as ConfigModule from "../../../src/config"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
@@ -45,18 +46,29 @@ const userMessage = (overrides: Partial<Message> = {}): Message =>
 const assistantMessage = (overrides: Partial<Message> = {}): Message =>
   ({ ...userMessage(), role: "assistant", ...overrides }) as Message
 
-async function mountDialogMessage(input: { messages: Message[]; openMessageID?: string; revert?: object }) {
+async function mountDialogMessage(input: {
+  messages: Message[]
+  parts?: Record<string, Array<{ id: string; sessionID: string; messageID: string; type: "text"; text: string }>>
+  openMessageID?: string
+  revert?: object
+  timeline?: boolean
+}) {
   const revertCalls: string[] = []
-  const tmp = await tmpdir()
+  await using tmp = await tmpdir()
   const state = path.join(tmp.path, "state")
   await mkdir(state, { recursive: true })
   await Bun.write(path.join(state, "kv.json"), "{}")
 
   function Opener(props2: { messageID: string }) {
+    const dialog = DialogModule.useDialog()
     onMount(() => {
-      DialogModule.useDialog().replace(() => (
-        <DialogMessageModule.DialogMessage messageID={props2.messageID} sessionID="ses_1" />
-      ))
+      dialog.replace(() =>
+        input.timeline ? (
+          <DialogTimelineModule.DialogTimeline sessionID="ses_1" onMove={() => {}} />
+        ) : (
+          <DialogMessageModule.DialogMessage messageID={props2.messageID} sessionID="ses_1" />
+        ),
+      )
     })
     return null
   }
@@ -83,7 +95,7 @@ async function mountDialogMessage(input: { messages: Message[]; openMessageID?: 
     const syncStub = {
       data: {
         message: { ses_1: input.messages },
-        part: {},
+        part: input.parts ?? {},
       },
       // The dialog reads session.revert to count only visible messages; the
       // stub answers for the one session the harness mounts.
@@ -321,6 +333,67 @@ test("an active revert hides the already-reverted tail from the count", async ()
     const frame = app.captureCharFrame()
     expect(frame).toContain("2 messages (starting with this one)")
     expect(frame).not.toContain("4 messages")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a message hidden by the active revert has no Revert action", async () => {
+  // Review of PR #88 (round 3): opening the menu on the revert boundary (or a
+  // later message — the timeline used to list them) offered "Revert" with a
+  // "This will remove 0 messages" confirm. The action is dropped instead.
+  const mounted = await mountDialogMessage({
+    messages: [userMessage(), userMessage({ id: "msg_2", time: { created: Date.now() + 2 } })],
+    openMessageID: "msg_2",
+    revert: { messageID: "msg_2", messageTimeCreated: Date.now() + 2 },
+  })
+  const { app, revertCalls } = mounted
+
+  try {
+    await wait(app, () => app.captureCharFrame().includes("Message Actions"))
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Copy")
+    expect(frame).not.toContain("Revert")
+    expect(revertCalls).toEqual([])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("the timeline lists only messages not hidden by the active revert", async () => {
+  // Review of PR #88 (round 3): DialogTimeline listed every user message,
+  // including the revert boundary and the tail after it, and opening one of
+  // those offered "Revert" with a "0 messages" confirm. Hidden messages are
+  // filtered out of the timeline.
+  const text = (messageID: string, value: string) => ({
+    id: `part_${messageID}`,
+    sessionID: "ses_1",
+    messageID,
+    type: "text" as const,
+    text: value,
+  })
+  const mounted = await mountDialogMessage({
+    messages: [
+      userMessage(),
+      userMessage({ id: "msg_2", time: { created: Date.now() + 2 } }),
+      userMessage({ id: "msg_3", time: { created: Date.now() + 4 } }),
+    ],
+    parts: {
+      msg_1: [text("msg_1", "first question")],
+      msg_2: [text("msg_2", "second question")],
+      msg_3: [text("msg_3", "third question")],
+    },
+    revert: { messageID: "msg_3", messageTimeCreated: Date.now() + 4 },
+    timeline: true,
+  })
+  const { app } = mounted
+
+  try {
+    await wait(app, () => app.captureCharFrame().includes("Timeline"))
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("first question")
+    expect(frame).toContain("second question")
+    expect(frame).not.toContain("third question")
   } finally {
     app.renderer.destroy()
   }
