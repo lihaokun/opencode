@@ -82,6 +82,31 @@ describe("AnthropicMessages output limit fallback", () => {
     }),
   )
 
+  // `limits` absent altogether (Anthropic.model(...) without route.with limits)
+  // used to collapse into the 4096 default before the budget check, so a
+  // budget of 16000 went out with max_tokens 4096 — a guaranteed 400.
+  it.effect("missing limits with a thinking budget also grows the fallback (#105)", () =>
+    Effect.gen(function* () {
+      const prepared = yield* prepare(undefined, 16_000)
+      expect(prepared.body.max_tokens).toBe(16_000 + 4_096)
+    }),
+  )
+
+  it.effect("non-positive generation maxTokens falls back instead of writing 0 (#105)", () =>
+    Effect.gen(function* () {
+      const model = anthropicRoute(0).model({ id: "custom-anthropic-model" })
+      const prepared = yield* LLMClient.prepare<AnthropicMessagesBody>(
+        LLM.request({
+          model,
+          system: "You are concise.",
+          messages: [Message.user("hi")],
+          generation: { maxTokens: 0 },
+        }),
+      )
+      expect(prepared.body.max_tokens).toBe(4096)
+    }),
+  )
+
   it.effect("known limit is passed through untouched even with a thinking budget", () =>
     Effect.gen(function* () {
       const prepared = yield* prepare(64_000, 16_000)

@@ -6244,7 +6244,8 @@ describe("ProviderTransform.maxOutputTokens", () => {
 })
 
 describe("ProviderTransform.outputTokenMaxSource", () => {
-  const model = (output: number) => ({ limit: { output }, capabilities: { reasoning: true } }) as any
+  const model = (output: number) =>
+    ({ limit: { output }, capabilities: { reasoning: true } }) as unknown as Provider.Model
   const core = (output: number, override?: number) => ProviderTransform.maxOutputTokens(model(output), override)
 
   test("reports the server default when no limit and no override exist", () => {
@@ -6625,17 +6626,20 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
   })
 
   test("skips budget normalization entirely when the output envelope is unknown (#98)", () => {
-    // Unknown envelope: no clamping, no validation, no mutation — the numeric
-    // budget is an explicit user choice and there is nothing to fit it into.
+    // Unknown envelope: no clamping and no mutation — the numeric budget is an
+    // explicit user choice and there is nothing to fit it into. Snapshot the
+    // input first: a same-reference return would make toEqual vacuous.
     const unknownEnvelope = model({ limit: { context: 200_000, output: 0 } })
     const options = { thinking: { type: "enabled", budgetTokens: 31_999 } }
+    const snapshot = structuredClone(options)
     const normalized = ProviderTransform.normalizeReasoningBudget({
       model: unknownEnvelope,
       variant: "high",
       options,
       maxOutputTokens: undefined,
     })
-    expect(normalized).toEqual(options)
+    expect(options).toEqual(snapshot)
+    expect(normalized).toEqual(snapshot)
 
     // transport math must not run against an unknown envelope (no NaN on wire)
     expect(
@@ -6645,6 +6649,45 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
         maxOutputTokens: undefined,
       }),
     ).toBeUndefined()
+  })
+
+  // Validity that does not depend on the envelope still applies when it is
+  // unknown: a non-finite / non-positive budget is a configuration error, and
+  // the provider's documented minimum is a property of the API, not of the
+  // output limit (#105 review).
+  test("still rejects malformed budgets when the output envelope is unknown (#105)", () => {
+    const unknownEnvelope = model({ limit: { context: 200_000, output: 0 } })
+    for (const budgetTokens of [0, -1, Number.NaN, 1_024.5]) {
+      expect(() =>
+        ProviderTransform.normalizeReasoningBudget({
+          model: unknownEnvelope,
+          variant: "high",
+          options: { thinking: { type: "enabled", budgetTokens } },
+          maxOutputTokens: undefined,
+        }),
+      ).toThrow(/positive integer/)
+    }
+  })
+
+  test("still enforces the provider minimum when the output envelope is unknown (#105)", () => {
+    const unknownEnvelope = model({ limit: { context: 200_000, output: 0 } })
+    expect(() =>
+      ProviderTransform.normalizeReasoningBudget({
+        model: unknownEnvelope,
+        variant: "high",
+        options: { thinking: { type: "enabled", budgetTokens: 512 } },
+        maxOutputTokens: undefined,
+      }),
+    ).toThrow(/below the provider minimum/)
+    // At the Anthropic minimum the budget is legal and passes through untouched.
+    expect(
+      ProviderTransform.normalizeReasoningBudget({
+        model: unknownEnvelope,
+        variant: "high",
+        options: { thinking: { type: "enabled", budgetTokens: 1_024 } },
+        maxOutputTokens: undefined,
+      }),
+    ).toEqual({ thinking: { type: "enabled", budgetTokens: 1_024 } })
   })
 })
 

@@ -108,6 +108,32 @@ fallback，在前序修复（Issue #1/#2）只放开 reasoning 路径后，仍�
 属其明确记录的遗留面（该文档第四部分新规则保留 `output=0 → fallback` 分支
 并注明"历史遗留"）。
 
+### 2.1 第二轮评审发现的四处回归（PR #105 review 2）
+
+第一轮实施移除 32k 后，在四处下游引入了新缺陷。共同的根因是**「32k 常量
+消失」改变了下游隐式依赖的数值区间**，而第一轮论证只核对了 wire 形状与
+原有用例逐值不变，没有枚举「`maxOutputTokens` 返回值域变化后，consumer 的
+不变量是否仍成立」：
+
+1. **`usable()` 归零（P1）**：无 `limit.input` 时 `usable = context − envelope`。
+目录中 297 个非推理模型的形状是 `output ≥ context`（"无单独输出上限"的目录
+约定，如 kimi-k2 128k/128k），另有 609 个推理模型在 dev 上已如此。旧 32k 夹逼
+让 `context − 32k > 0`；移除后 `envelope = context`，`usable = 0` →
+`willOverflow: size ≥ 0` 恒真 → 压缩 → `full ≥ 0` 仍真 → `stopForInput()`，
+首轮即中止（合并树实测 `turn 1 never completed`）。另有 50 个小上下文模型
+（ctx ≤ 20k）在 20k 缓冲下同样为 0（dev 上亦然，预存）。第一轮测试全用
+`output < context` 的 fixture，未覆盖该形状。
+2. **`reserve` 丢失 override（P1）**：第一轮把 input 分支的 reserve 改为直读
+`limit.output`，`outputTokenMax` 不再参与：`input=15k, output=32k, override=4k`
+从 dev 的 10,904 跌到 0。
+3. **`normalizeReasoningBudget` 早返回（P1）**：`maxOutputTokens` 为 undefined
+时整体 `return input.options`，把本不依赖 envelope 的校验（有限正整数、provider
+最小下限 1024）一并跳过，`budgetTokens = 512 / 0 / -1 / NaN` 直接透传。
+4. **native Anthropic `limits` 缺失（P1）**：`limits?.output ?? 4096` 把「缺失」
+折成「已知 4096」，`outputLimit > 0` 分支绕过了 budget 加回：`limits` 缺失 +
+`budget_tokens = 16000` 发出 `max_tokens: 4096`（必 400）；`generation.maxTokens = 0`
+原样写出 0。第一轮的测试 `anthropicRoute(undefined)` 恰未带 budget，假绿。
+
 ---
 
 ## 第三部分：参考实现对照
@@ -152,9 +178,11 @@ Ensures:
     limit.output = 0 时返回 outputTokenMax（显式覆盖对未知额度同样生效——
     这是既有逃生通道，回归测试 L6221 "override 48000 → 48000" 锚定，不得
     因 undefined 语义被切断）
+  - 「已知额度」= `knownOutputLimit(limit.output)`：有限正数才算已知（0 是目录
+    的未知形状，负数/NaN/Infinity 为畸形值，一律按未知处理）
   - outputTokenMax 不存在时：
-      limit.output > 0 → 恰返回 limit.output（不再按 reasoning 分叉）
-      limit.output = 0 → 返回 undefined
+      已知额度 → 恰返回 limit.output（不再按 reasoning 分叉）
+      否则 → 返回 undefined
   - 已知额度（limit.output > 0）时返回值 ≤ limit.output（已知额度是服务
     能力边界，永远不被客户端放大）；undefined 不是数值，不受此界约束，也不
     得被下游当作 0 或任何数值解释
@@ -165,11 +193,11 @@ Ensures:
 | # | 位置 | 改动 |
 |---|---|---|
 | 1 | `transform.ts:1507` `maxOutputTokens` | 返回类型 `number \| undefined`，按 4.1 规约重写 |
-| 2 | `request.ts:97-112` | `coreMaxOutputTokens` 可为 undefined：`normalizeReasoningBudget` 在 envelope 为 undefined 时跳过预算夹逼（无已知上限，不推理预算合法性，不 fail）；`transportMaxOutputTokens` envelope 为 undefined 时直接返回 undefined（预算相减无意义） |
+| 2 | `request.ts:97-112` | `coreMaxOutputTokens` 可为 undefined：`normalizeReasoningBudget` 在 envelope 为 undefined 时**只跳过依赖 envelope 的夹逼**（safeCap/wireCap、Anthropic 隐式预算检查），仍执行与 envelope 无关的校验——数值 budget 须为有限正整数、须 ≥ 已知 provider minimum（这些是 API 性质，不是输出上限的性质；评审轮 2 修正）；`transportMaxOutputTokens` envelope 为 undefined 时直接返回 undefined（预算相减无意义） |
 | 3 | AI SDK 路径 `llm.ts:328` | `streamText({ maxOutputTokens: undefined })` 已有类型通道（`CallSettings.maxOutputTokens?`），SDK 丢键不发送；codex/cerebras/copilot 插件已用同一形态，无改动 |
-| 4 | native 路径 | `native-request.ts` generation 构造已有 undefined 剔除；协议层 `openai-chat/openai-responses/gemini` 均 `generation?.maxTokens` 透传省略（Bedrock `inferenceConfig` 在全 undefined 时整体省略，Gemini/OpenAI JSON 丢键）。**例外：Anthropic Messages 协议必填，且有两处独立处理**：(a) AI-SDK 路径——SDK 对未知模型回落 4096 + compatibility warning，若有 numeric thinking budget 则 wire = 4096 + budget（适配器声明组合，非静默）；(b) native 路径——`anthropic-messages.ts:510` 的 `?? 4096` 兜底**在 `defaults.limits.output = 0` 时不生效**（`??` 不跳过 0，而 `native-request.ts:162` 无条件传 `output: model.limit.output`），直接省略 envelope 会发出 `max_tokens: 0`。因此该行需加 0 值守卫（`0 → 4096`，与 ai-sdk 侧回落对齐并告警）。 Anthropic 要求 `max_tokens > budget_tokens`：未知额度回落值还须把 thinking budget 加上去（`max(4096, budget + 4096)`，与 ai-sdk 侧未知模型的 `4096 + budget` 同一总数），否则带 budget 的未知模型请求会 400（评审轮补充）。已知额度路径的 generation 值已由调用方按 budget 调整，协议层不动。实施时两者都必须有 wire 断言，不能只测 ai-sdk 侧 |
-| 5 | `overflow.ts:10-34` | 解耦 `maxOutputTokens`，两个分支语义不同，分别处理：(a) `reserved`（L15-16，供 `limit.input` 分支用）：规则改为 `min(COMPACTION_BUFFER, limit.output)`（未知 `COMPACTION_BUFFER`），**不再经过 `maxOutputTokens`/override**——reserve 是压缩头寸，按模型声明能力预留，与客户端上限解耦；常规形态（无 override，或 override ≥ output）数值与现状等价，仅 override < output < 20k 的罕见组合下 reserve 变大（usable 收紧，方向保守）。(b) 无 `limit.input` 分支（L19）：现状是 `context - 完整 output envelope`（如 200k 上下文 / 131k 输出 ⇒ usable=68,928，不减 20k）。新逻辑：经 `maxOutputTokens`（override 仍生效）：已知额度保持 `context - limit.output`；未知额度（无 override）以 `context - COMPACTION_BUFFER` 兜底（预检是本地启发式，有界的本地常数合法；与 wire 注入不同，它不声称来自模型能力）。既有测试 L376-395 三个数值锚定该分支行为，改造后必须逐值相等 |
-| 6 | 诊断日志 | `request.ts` 在 `chat.params` 插件 hook **之后** logInfo 一条（hook 可改写/清空 `maxOutputTokens`，之前的日志会把已被插件清掉的值报成 core 来源）：`provider/model`、最终生效值 `params.maxOutputTokens ?? "omitted"`、core 值 `coreMaxOutputTokens ?? "omitted"`（区分 Anthropic 减 budget 前后的两个数）、来源 ∈ {`explicit-flag`, `model-declared`, `omitted-server-default`, `plugin-override`}。`plugin-override` = hook 返回值 ≠ hook 入参；其余三桶与 issue 期望行为的对应："用户覆盖"→`explicit-flag`；"目录 + provider metadata"→`model-declared`（两者在 `provider.ts` 合并进同一字段，请求时不可区分，区分两者不影响"不把未知伪装成已知"的验收义务）；"服务端默认"→`omitted-server-default`。可测性：来源判定抽成纯函数 `outputTokenMaxSource(model, override, transport, effective)`导出（四个入参显式传、不用默认参数——`effective` 显式 `undefined` 必须表示"插件清掉了"而非回落到 `transport`），日志只打印其结果；测试断言纯函数而非捕获日志（现有测试 harness 无 log 捕获设施） |
+| 4 | native 路径 | `native-request.ts` generation 构造已有 undefined 剔除；协议层 `openai-chat/openai-responses/gemini` 均 `generation?.maxTokens` 透传省略（Bedrock `inferenceConfig` 在全 undefined 时整体省略，Gemini/OpenAI JSON 丢键）。**例外：Anthropic Messages 协议必填，且有两处独立处理**：(a) AI-SDK 路径——SDK 对未知模型回落 4096 + compatibility warning，若有 numeric thinking budget 则 wire = 4096 + budget（适配器声明组合，非静默）；(b) native 路径——`anthropic-messages.ts:510` 的 `?? 4096` 兜底**在 `defaults.limits.output = 0` 时不生效**（`??` 不跳过 0，而 `native-request.ts:162` 无条件传 `output: model.limit.output`），直接省略 envelope 会发出 `max_tokens: 0`。因此协议层须区分**配置值**与**兜底值**：`knownOutputLimit = configured 有限且 > 0 ? configured : undefined`（缺失 `limits`、0、负数、NaN 都是未知，`?? 4096` 把缺失折成已知 4096 是评审轮 2 抓到的缺陷）；`resolved = (generation.maxTokens 有限且 > 0 ? 它 : undefined) ?? knownOutputLimit ?? max(4096, budget + 4096)`。Anthropic 要求 `max_tokens > budget_tokens`，兜底值随 thinking budget 增长，与 ai-sdk 侧未知模型的 `4096 + budget` 同一总数；已知额度路径的 generation 值由调用方按 budget 调整，协议层不动。既无可用电位也无合法 `maxTokens` 时打一条 warning（含两个原始值）。实施时两条路径都必须有 wire 断言，不能只测 ai-sdk 侧 |
+| 5 | `overflow.ts` `usable` | 评审轮 2 重写。`envelope = maxOutputTokens(model, override)`（未知 → undefined）；`reserve = cfg.reserved ?? min(COMPACTION_BUFFER, envelope ?? COMPACTION_BUFFER)`。**有 `limit.input`**：`usable = max(0, input − reserve)`——override 重新参与 reserve（评审轮 2 修复，恢复 dev 语义：`input=15k/output=32k/override=4k → 10,904`）。**无 `limit.input`**：envelope 已知且 `< context` → `context − envelope`（不变）；否则（未知、或 `output ≥ context` 的"无单独输出上限"目录形状）→ `max(0, context − min(reserve, floor(context / 2)))`——派生 reserve 以半窗为上限，保证 `usable > 0`；显式 `cfg.reserved` 原样使用。该兜底治三类归零：297 个本 PR 回归的非推理模型、609 个 dev 上已归零的推理模型、50 个 `ctx ≤ 20k` 的小上下文模型（合并树目录全量复算：`usable = 0` 从 906 降到 0）。既有三个数值锚定（272_000 / 252_000 / 336_000）逐值不变 |
+| 6 | 诊断日志 | `request.ts` 在 `chat.params` 插件 hook **之后** logInfo 一条，记录的是**传输输入层**参数（core 交给 LLM client 的值；适配器层替换——如 Anthropic 补 4096 或 `4096 + budget`——不在此日志内，由适配器自己告警；hook 可改写/清空 `maxOutputTokens`，之前的日志会把已被插件清掉的值报成 core 来源）：`provider/model`、最终生效值 `params.maxOutputTokens ?? "omitted"`、core 值 `coreMaxOutputTokens ?? "omitted"`（区分 Anthropic 减 budget 前后的两个数）、来源 ∈ {`explicit-flag`, `model-declared`, `omitted-server-default`, `plugin-override`}。`plugin-override` = hook 返回值 ≠ hook 入参；其余三桶与 issue 期望行为的对应："用户覆盖"→`explicit-flag`；"目录 + provider metadata"→`model-declared`（两者在 `provider.ts` 合并进同一字段，请求时不可区分，区分两者不影响"不把未知伪装成已知"的验收义务）；"服务端默认"→`omitted-server-default`。可测性：来源判定抽成纯函数 `outputTokenMaxSource(model, override, transport, effective)`导出（四个入参显式传、不用默认参数——`effective` 显式 `undefined` 必须表示"插件清掉了"而非回落到 `transport`），日志只打印其结果；测试断言纯函数而非捕获日志（现有测试 harness 无 log 捕获设施） |
 | 7 | `transform.ts:2025` `budgetVariants` / `:2157` `catalogOutputLimit` | **保留 32k**：这是用户主动选 numeric variant 时的预算建议构造，属"用户已选择参与"的场景，且这些预算经显式变体进入请求，非静默限制。文档记录其与 `maxOutputTokens` 语义分叉的理由 |
 | 8 | `session/llm.ts:33` re-export | 删除（全仓无 consumer，grep 确认）；`OUTPUT_TOKEN_MAX` 常量保留在 `transform.ts` 供 §4.2-7 使用 |
 
@@ -199,6 +227,12 @@ Ensures:
   `budget_tokens: B`（满足 `max_tokens > budget_tokens`，与 ai-sdk 侧未知模型同一总数）。
 - 插件在 `chat.params` 清掉 `maxOutputTokens`（codex/cerebras/copilot）：日志
   `source=plugin-override`、`maxOutputTokens=omitted`、`core=<原值>`。
+- 目录形状 `output ≥ context`（kimi-k2 128k/128k）：`usable = context − min(20k, floor(ctx/2))`
+  （128k → 108k），首轮正常到达 provider，连续两轮完成（prompt 级回归）。
+- `input=15k, output=32k, override=4k`：`usable = 10,904`（与 dev 一致）。
+- envelope 未知 + `budgetTokens = 512/0/-1/NaN`：本地 fail（provider minimum / positive integer）。
+- native Anthropic `limits` 缺失 + `budget_tokens = 16000`：wire `max_tokens: 20096`；
+  `generation.maxTokens = 0`：回落 4096 而非写出 0。
 
 ---
 
@@ -209,35 +243,42 @@ Ensures:
 协议省略字段），"未知"不再可能在 wire 上具体化为任意数值。32k 常量仅存于
 variant 预算建议（用户显式参与场景），静默路径为零。
 
-**不变量保持**：
+**不变量保持**（评审轮 2 后重写——第一轮论证漏掉了 `usable() > 0`，正是 P1 回归的来源）：
 
-- `返回值非 undefined 时 ≤ limit.output`：新规则已知额度直返，恒成立；override
-  路径 `min` 保持；override + 未知额度返回 override（escape hatch，见 4.1
-  规约注记）。现状中被 `min(limit.output, 32k)` 满足的该性质由更弱
-  （更少截断）的边界替代——上限方向单向放宽，无放大。
-- `normalizeReasoningBudget` 契约：envelope undefined ⇒ 无 numeric budget
-  path 夹逼义务（其夹逼目的就是"预算装进 envelope"，envelope 不存在时义务
-  消失），含 L1696-1703 的 Anthropic 隐式预算 fail 检查（`undefined <= 1024`
-  为 false，天然不触发）；envelope 存在时全部现有 fail 分支保留（正整数检查
-  等仅对已知 envelope 生效）。用户显式选 numeric variant 时 budget 不再被
-  envelope 夹逼——budget 本身是显式选择，非静默注入，与 4.2-7 同一理据。
-- `transportMaxOutputTokens`：envelope undefined 时**先于** budget 相减
-  early-return，杜绝 `undefined - budget = NaN` 进 wire。副作用组合：AI-SDK
-  Anthropic 路径 envelope undefined + options 带 numeric budget ⇒ SDK 计算
-  `4096 + budget`（适配器声明行为，见 4.2-4）。
-- Anthropic 必填适配器：ai-sdk 侧 SDK 回落（4096 + warning）与 native 侧
-  0 值守卫回落（4.2-4b）都是适配器层的**显式**来源，满足"不把未知伪装成
-  已知"——伪装发生在客户端静默注入，不发生在适配器声明回落。
-- `usable()` 两分支分别论证（详见 4.2-5）：`reserved` 分支按模型声明能力预留
-  （`min(20k, limit.output)` / 未知 20k），不再经过 `maxOutputTokens`——常规
-  形态数值与现状等价；唯一偏离是 override < output < 20k 的组合下 reserve 变大
-  （usable 收紧，保守侧，不会漏检）。无 input 分支已知额度保持
-  `context - limit.output` 逐值不变（L376/L394 测试锚定），未知额度从
-  `context - 32k` 变为 `context - 20k`——usable 升高 12k，压缩预检**推迟**
-  12k。方向说明：预检保留区是为输出留的头寸，模型真实输出能力未知时 32k
-  与 20k 都是无依据的猜测，取与 `limit.input` 分支一致的 `COMPACTION_BUFFER`
-  只是为了两分支共用同一个本地常数；这不是"更保守"而是"少假装知道"，
-  真实溢出仍由 provider 的 context-overflow 错误兜底（既有恢复链路）。
+- `maxOutputTokens`：返回值非 undefined 时 ≤ 已知额度（已知额度直返；override
+  走 `min`）；override + 未知额度返回 override（escape hatch，见 4.1）。`knownOutputLimit`
+  把 0/负数/NaN/Infinity 统一归入未知，使「未知 ⇒ undefined」在畸形输入下仍成立。
+- `normalizeReasoningBudget`：校验分两层。(a) envelope 无关层——数值 budget 有限正整数
+  （任何 envelope 下都成立，先于一切执行）；(b) envelope 相关层——safeCap/wireCap 夹逼与
+  Anthropic 隐式预算检查，仅 envelope 已知时执行。provider minimum 的位置：envelope 已知时
+  保持在原夹逼循环内的位置（`variant = max` 分支会**替换** budget，替换前不应因原值 below-minimum
+  失败——第一轮重排曾把该检查提前，被自己识破）；envelope 未知时没有替换，原值即发出，故在
+  早返回前执行。两层互不重叠，已知 envelope 路径与第一轮前的控制流逐行相同。
+- `transportMaxOutputTokens`：envelope undefined 时先于 budget 相减 early-return，
+  杜绝 NaN 进 wire（不变）。
+- **`usable()` 的三条不变量**（4.2-5）：
+  - I1 `context > 0 ⇒ usable > 0`（除非显式 `cfg.reserved ≥ context`，那是用户选择）。
+    证明：有 input 时 `usable = input − reserve`，reserve ≤ min(20k, envelope)，当
+    `input ≤ reserve` 时可能 ≤ 0——这是**声明了 input 上限的模型**的真实约束（input 分支
+    在 dev 上同样可为 0，本修复不改变该分支语义，只恢复 override 参与）。无 input 时：
+    envelope 已知且 `< context` ⇒ `context − envelope > 0`；否则
+    `context − min(reserve, floor(context/2)) ≥ context − floor(context/2) ≥ 0`，
+    等号仅在 `context ≤ 1` 时成立。合并树目录全量复算 `usable = 0` 为 0 个。
+  - I2 `usable ≤ context`：所有分支都是 `context − 非负数`。
+  - I3 已知 envelope `< context` 时 `usable = context − envelope` 与第一轮前逐值相同
+    （272_000 / 252_000 / 336_000 三锚点）。
+  - reserve 对 override 单调：override 变小 ⇒ envelope 变小 ⇒ reserve 变小 ⇒ usable 变大
+    （input 分支）/ 不变（无 input 分支，envelope < context 时 usable = context − envelope 变大）。
+- Anthropic 必填适配器：`resolved = requested ?? known ?? max(4096, budget + 4096)`。
+  `max_tokens > budget_tokens` 恒成立：requested/known 由调用方保证（已知路径的 envelope
+  已扣 budget）；兜底显式加 budget。缺失 `limits` 不再被折成已知 4096。
+
+**无回归引入**：受影响面 = `maxOutputTokens` 全部调用方（request prep、overflow）、
+`normalizeReasoningBudget` 调用方、native Anthropic 协议。已知 envelope 且 `output < context`
+的模型：wire 与 usable 逐值不变；已知 envelope 且 `output ≥ context` 的模型：wire 不变
+（直返 output），usable 从 0（本 PR 第一轮）/ dev 的 `context − 32k` 变为 `context − min(20k, ctx/2)`
+——相对 dev 收紧 ≤ 12k，相对归零是修复。第六部分回归清单兜底，其中 prompt 级双轮用例
+是第一轮缺失的端到端锚点。
 
 **无回归引入**：受影响面 = `maxOutputTokens` 全部调用方（request prep、
 overflow）与两个测试组；reasoning 已知额度路径（前序修复的验证面）行为
@@ -263,31 +304,36 @@ undefined。第六部分回归清单兜底。
 | 新增 | 诊断来源纯函数：`outputTokenMaxSource` 三桶断言——无额度无覆盖 ⇒ `omitted-server-default`；已声明额度 ⇒ `model-declared`；flags 覆盖 ⇒ `explicit-flag`（含 override+未知 ⇒ `explicit-flag`） | 已加（transform.test.ts 独立 describe，3 断言组） |
 | 新增（评审轮） | **native Anthropic 未知额度 + thinking budget**：`limits.output = 0` + `budgetTokens = 16000` ⇒ body `max_tokens === 20096` 且 `thinking.budget_tokens === 16000`；sub-4096 budget（1024）⇒ `5120`；已知额度 64000 + budget 16000 ⇒ `max_tokens === 64000`（已知路径不动）。RED 验证：去掉 budget 加回后前两例实际发 4096 | 已加（`anthropic-output-limit.test.ts` 扩至 6 例，falsify 通过） |
 | 新增（评审轮） | `outputTokenMaxSource` 第四桶：插件清掉值（transport 131072 → effective undefined）⇒ `plugin-override`；插件写入值（undefined → 8192）⇒ `plugin-override`；减 budget 后的 transport 值原样返回 ⇒ 仍为 core 桶 | 已加（transform.test.ts） |
+| 新增（评审轮 2） | **`usable()` 归零回归**：`output ≥ context`（128k/128k 推理/非推理 → 108_000；100k/200k → 80_000）、小上下文（8k/未知 → 4_000；480/480 → 240）、`output = -1` 按未知（→ 108_000）、override 参与 input 分支 reserve（`input=15k/output=32k/override=4k → 10_904`，未知 + override 同值）、显式 `compaction.reserved` 原样使用（128k/5000 → 123_000；8k/5000 → 3_000）。RED 先行：当前代码分别得 0 / 0 / 128001 / 0 / 0 | 已加（compaction.test.ts `usable` 组 15 例，全绿） |
+| 新增（评审轮 2） | **prompt 级双轮回归**：`sharedWindowCfg`（`output === context = 100k`，无 input）连续两轮 `prompt.prompt → llm.text → loop`，每轮 finish=stop 且无 error，第二轮请求到达 provider。RED 先行表现为 `turn 1 never completed`（预检中止，provider 未被调用）；falsify：把无 input 分支改回 `max(0, context − envelope)` 立刻 RED | 已加（prompt.test.ts） |
+| 新增（评审轮 2） | `normalizeReasoningBudget` envelope 未知时的基础校验：`budgetTokens = 0 / -1 / NaN / 1024.5` ⇒ throw `/positive integer/`；`512`（< Anthropic 1024）⇒ throw `/below the provider minimum/`；`1024` 原样透传。RED 先行：两条 `did not throw`；falsify：去掉早返回前的 minimum 检查该用例即 RED。另：skip 用例改为先 `structuredClone` 快照再 `toEqual`，避免同引用返回恒真 | 已加（transform.test.ts） |
+| 新增（评审轮 2） | native Anthropic：`limits` **缺失** + `budget = 16000` ⇒ `max_tokens 20096`（RED 先行得 4096）；`generation.maxTokens = 0` ⇒ 回落 4096 而非写出 0（RED 先行得 0） | 已加（anthropic-output-limit.test.ts 扩至 8 例） |
 | 回归 | 既有 `finish=length → MessageOutputLengthError` 断言全部保持通过（不新增，不放松）；request-prep 组（known-limit Anthropic envelope 组合）逐值不变 | 已跑：session 套件 731 pass / 0 fail（含全部 length 终态用例） |
 
 ## 第七部分：代码更新清单
 
 | 文件 | 函数 / 行号 | 改动概述 | 状态（修复后回填） |
 |------|------------|---------|------------------|
-| `packages/opencode/src/provider/transform.ts` | `maxOutputTokens` / L1507 | 返回 `number \| undefined`，删两条 32k fallback 路径；override + 未知 ⇒ override | 已改：commit `0ecd670535` |
+| `packages/opencode/src/provider/transform.ts` | `maxOutputTokens` / `knownOutputLimit`（新增） | 返回 `number \| undefined`，删两条 32k fallback 路径；override + 未知 ⇒ override；评审轮 2：`knownOutputLimit` 把 0/负数/NaN/Infinity 统一归入未知 | 已改：commit `0ecd670535` + 评审轮 2 |
 | `packages/opencode/src/provider/transform.ts` | `outputTokenMaxSource` / L1525（新增） | 诊断来源纯函数：`explicit-flag` / `model-declared` / `omitted-server-default` / `plugin-override`（评审轮加第四桶；四入参显式传，无默认参数） | 已改 |
-| `packages/opencode/src/provider/transform.ts` | `normalizeReasoningBudget` / L1643 | envelope undefined 时整体 skip（隐式预算检查天然不触发：`undefined <= 1024` 为 false）；`reasoningBudgetError` 入参类型同步放宽 | 已改 |
+| `packages/opencode/src/provider/transform.ts` | `normalizeReasoningBudget` | 评审轮 2 重排：有限正整数校验前置（任何 envelope）；envelope 未知时另执行 provider minimum 检查后早返回（浅拷贝）；envelope 已知路径控制流与重排前逐行相同（minimum 检查留在夹逼循环内 `variant = max` 分支之后） | 已改（评审轮 2） |
 | `packages/opencode/src/provider/transform.ts` | `transportMaxOutputTokens` / L1731 | envelope undefined 时先于 budget 相减 early-return，杜绝 NaN | 已改 |
-| `packages/llm/src/protocols/anthropic-messages.ts` | L506-527 | 0 值守卫 + 未知额度时 thinking budget 加到 4096 回落值上（`max(4096, budget + 4096)`）；`lowerThinking` 提前到 body 构造前以取 budget；已知额度路径不动 | 已改（评审轮补充 budget 加回） |
+| `packages/llm/src/protocols/anthropic-messages.ts` | `fromRequest` | `knownOutputLimit`（configured 有限正数）与兜底值分离；`resolved = requested(有限正数) ?? known ?? max(4096, budget + 4096)`；既无可用电位也无合法 maxTokens 时 warning（含原始值）；`lowerThinking` 提前 | 已改（评审轮 1 + 2） |
 | `packages/opencode/src/session/llm/request.ts` | L97-160 | undefined 贯通 + `chat.params` **之后** `logInfo("llm output limit")`（最终 `params.maxOutputTokens ?? "omitted"`、`core` 字段、source 四桶，评审轮从 hook 前移到 hook 后） | 已改 |
-| `packages/opencode/src/session/overflow.ts` | `usable` / L10-30 | 两分支分别解耦（4.2-5）：reserve 已知 `min(20k, limit.output)` / 未知 20k；无 input 分支 `context - limit.output` / `context - 20k` | 已改 |
+| `packages/opencode/src/session/overflow.ts` | `usable` | 评审轮 2 重写（4.2-5）：envelope 经 `maxOutputTokens`（含 override）；reserve = `reserved ?? min(20k, envelope ?? 20k)`；无 input 分支 envelope 已知且 `< context` → `context − envelope`，否则 `context − min(reserve, floor(ctx/2))`，显式 reserved 原样 | 已改（评审轮 2） |
 | `packages/opencode/src/session/llm.ts` | L33 | 删除 `OUTPUT_TOKEN_MAX` re-export（全仓无 consumer，grep 确认） | 已改 |
 | `packages/opencode/test/provider/transform.test.ts` | maxOutputTokens / outputTokenMaxSource / normalizeReasoningBudget describe | helper 矩阵按新契约改写 + undefined 断言 + 来源四桶；评审轮去掉两处多余的 `undefined as unknown as number`、normalize 工厂 `as any` → `as unknown as Provider.Model` | 已改 |
 | `packages/opencode/test/session/llm.test.ts` | wire 用例区 | 新增 3 条 wire 级用例（无 limit 不发送 / 非 reasoning 全额 / override+未知生效） | 已改 |
-| `packages/opencode/test/session/compaction.test.ts` | `usable` 组 | 未知额度两分支用例 + 既有数值锚定保持 | 已改 |
-| `packages/llm/test/anthropic-output-limit.test.ts` | 新文件 | native Anthropic 0 值守卫 ×3 + budget 加回 ×3（协议级 prepare 断言 wire body）；star import 改命名导入（AGENTS.md） | 已改（替代原计划的 `llm-native.test.ts`，理由见第六部分） |
+| `packages/opencode/test/session/compaction.test.ts` | `usable` 组 | 未知额度两分支用例 + 既有数值锚定保持 + 评审轮 2 的 5 组归零/override/reserved 用例 | 已改 |
+| `packages/opencode/test/session/prompt.test.ts` | `sharedWindowCfg` + 双轮用例 | 评审轮 2 新增：`output === context` 模型连续两轮到达 provider（预检不中止） | 已改（评审轮 2） |
+| `packages/llm/test/anthropic-output-limit.test.ts` | 新文件 | native Anthropic 0 值守卫 ×3 + budget 加回 ×3 + 评审轮 2（limits 缺失 + budget → 20096；maxTokens=0 → 4096）共 8 例；star import 改命名导入（AGENTS.md） | 已改（替代原计划的 `llm-native.test.ts`，理由见第六部分） |
 
 ## 第八部分：文档更新清单
 
 | 文档路径 | 要改什么 | 状态（修复后回填） |
 |---------|---------|------------------|
 | `docs/fixes/subagent-fix-output-length.md` | 第四部分"新规则"保留的 `output=0 → OUTPUT_TOKEN_MAX fallback` 分支标注被本修复取代（防止后人按旧文档恢复） | 已改（标注 deprecated 指向本文档） |
-| `CLAUDE.md` 已知限制 | 追加一条：`OUTPUT_TOKEN_MAX` 仅存于 variant 预算建议；`maxOutputTokens` undefined 语义 = 不发送参数（服务端默认生效）；native Anthropic 协议 0 值守卫回落 4096 | 已改 |
+| `AGENTS.md` | 新增「Provider Output Limits」一节（仓库内跟踪的 agent 契约文件；`CLAUDE.md` 是本地 exclude 文件，评审者不可见——评审轮 2 指出）：`maxOutputTokens` undefined 语义、`knownOutputLimit`、override 语义、`usable()` 预检不变量、`normalizeReasoningBudget` 两层校验、适配器必填字段的声明责任 | 已改（评审轮 2） |
 | `docs/devlog/2026-11-02-provider-output-token-max-fallback.md` | 修复日志 + 度量表 | 已改 |
 
 本修复触及对外行为契约（wire 请求形状、`maxOutputTokens` 签名），文档清单

@@ -508,21 +508,28 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
   const generation = request.generation
   const toolSchemaCompatibility = request.model.compatibility?.toolSchema
   const thinking = yield* lowerThinking(request)
-  // max_tokens is mandatory on Anthropic Messages. Callers pass limit.output
-  // straight through, where 0 is the "unknown" shape — `?? 4096` does not fire
-  // for it (0 is not nullish), so guard it explicitly and declare the
-  // adapter-level fallback instead of writing a fabricated 0 onto the wire.
-  const outputLimit = request.model.defaults?.limits?.output ?? request.model.route.defaults.limits?.output ?? 4096
-  // Anthropic requires max_tokens > budget_tokens. With an unknown limit the
-  // 4096 fallback alone would be rejected once a thinking budget is present, so
-  // the budget is added on top — the same total the AI SDK adapter derives for
-  // unknown models (4096 + budget). Known-limit requests already carry the
-  // budget-adjusted envelope from the caller and are left untouched.
+  // max_tokens is mandatory on Anthropic Messages. A configured output limit is
+  // only a real bound when it is a finite positive number: 0 is the "unknown"
+  // shape and a missing `limits` is the default facade form, and neither may
+  // be mistaken for a declared 4096 (`?? 4096` conflated the two). The
+  // adapter-level fallback is declared explicitly instead of writing a
+  // fabricated 0 onto the wire.
+  const configured = request.model.defaults?.limits?.output ?? request.model.route.defaults.limits?.output
+  const knownOutputLimit = configured !== undefined && Number.isFinite(configured) && configured > 0 ? configured : undefined
+  const requested = generation?.maxTokens
+  const requestedMaxTokens = requested !== undefined && Number.isFinite(requested) && requested > 0 ? requested : undefined
+  // Anthropic requires max_tokens > budget_tokens. The fallback therefore grows
+  // by the thinking budget — the same total the AI SDK adapter derives for
+  // unknown models (4096 + budget). A known limit is passed through unchanged:
+  // this transport does not add the budget back on top of the caller's value
+  // (unlike the AI SDK adapter), which leaves the wire total one budget below
+  // the caller's envelope — a pre-existing difference documented in
+  // docs/fixes/provider-fix-output-token-max-fallback.md §4.3, not changed here.
   const budget = thinking?.budget_tokens ?? 0
-  const resolvedMaxTokens = generation?.maxTokens ?? (outputLimit > 0 ? outputLimit : Math.max(4096, budget + 4096))
-  if (generation?.maxTokens === undefined && outputLimit === 0) {
+  const resolvedMaxTokens = requestedMaxTokens ?? knownOutputLimit ?? Math.max(4096, budget + 4096)
+  if (requestedMaxTokens === undefined && knownOutputLimit === undefined) {
     yield* Effect.logWarning(
-      `Anthropic Messages: unknown output limit for "${request.model.id}"; using the adapter default max_tokens ${resolvedMaxTokens}.`,
+      `Anthropic Messages: no usable output limit for "${request.model.id}" (limits.output=${configured ?? "missing"}, maxTokens=${requested ?? "missing"}); using the adapter default max_tokens ${resolvedMaxTokens}.`,
     )
   }
   // Allocate the 4-breakpoint budget in invalidation order: tools → system →

@@ -7,28 +7,29 @@ import type { MessageV2 } from "./message-v2"
 
 const COMPACTION_BUFFER = 20_000
 
+// Preflight heuristic for the token budget a request may occupy before the
+// session compacts. Nothing here reaches the wire: the reserve is a bounded
+// local allowance for output, derived from the model's declared output limit
+// when there is one (honouring an explicit runtime cap) and from the
+// compaction buffer otherwise.
 export function usable(input: { cfg: ConfigV1.Info; model: Provider.Model; outputTokenMax?: number }) {
   const context = input.model.limit.context
   if (context === 0) return 0
 
-  // Preflight heuristic reserve. With a known output limit the reserve keeps
-  // the explicit compaction reservation ceiling; with an unknown limit the
-  // bounded local buffer stands in for the missing envelope — this never goes
-  // on the wire, so a bounded local constant is legitimate here.
-  const reserve =
-    input.cfg.compaction?.reserved ??
-    (() => {
-      const output = input.model.limit.output
-      return output === 0 ? COMPACTION_BUFFER : Math.min(COMPACTION_BUFFER, output)
-    })()
+  const envelope = ProviderTransform.maxOutputTokens(input.model, input.outputTokenMax)
+  const explicit = input.cfg.compaction?.reserved
+  const reserve = explicit ?? Math.min(COMPACTION_BUFFER, envelope ?? COMPACTION_BUFFER)
 
   if (input.model.limit.input) return Math.max(0, input.model.limit.input - reserve)
-  // No input limit: reserve the full output envelope when known, otherwise
-  // fall back to the compaction buffer. Compared with the former 32k envelope
-  // this lowers the reserve by 12k, so the preflight triggers 12k later — a
-  // heuristic either way, since the model's real output capacity is unknown.
-  const envelope = ProviderTransform.maxOutputTokens(input.model, input.outputTokenMax)
-  return Math.max(0, context - (envelope ?? COMPACTION_BUFFER))
+  // Without a declared input limit the whole output envelope is held back —
+  // unless that would consume the window: an unknown limit, or a limit that
+  // spans the context (the catalog's "no separate output cap" shape, e.g.
+  // output === context), falls back to the derived reserve capped at half the
+  // window so usable never collapses to zero and blocks the first turn. An
+  // explicit `reserved` is the user's number and is used as is.
+  if (envelope !== undefined && envelope < context) return context - envelope
+  if (explicit !== undefined) return Math.max(0, context - explicit)
+  return Math.max(0, context - Math.min(reserve, Math.floor(context / 2)))
 }
 
 export function isOverflow(input: {

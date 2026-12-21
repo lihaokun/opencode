@@ -24,8 +24,9 @@
 - **M2 请求贯通**：`overflow.usable` 两分支分别解耦——reserve 已知
   `min(20k, limit.output)` / 未知 20k；无 input 分支已知 `context -
   limit.output` / 未知 `context - 20k`（usable 升高 12k，预检推迟）。新增诊断
-  纯函数 `outputTokenMaxSource`（三桶：`explicit-flag` / `model-declared` /
-  `omitted-server-default`）+ request prep 后 `logInfo("llm output limit")`。
+  纯函数 `outputTokenMaxSource` + request prep 后 `logInfo("llm output limit")`
+  （初版三桶；评审轮 1 改为 hook 后记录 + 第四桶 `plugin-override`，评审轮 2
+  重写 `usable()`，见下文评审轮小节）。
 - **M3 native Anthropic 守卫**：`anthropic-messages.ts` 协议层
   `resolvedMaxTokens = generation?.maxTokens ?? (outputLimit > 0 ? outputLimit
   : 4096)`，未知模型回落适配器默认时 `logWarning` 显式声明来源。
@@ -121,6 +122,48 @@
 - 处置：本 PR 不改 harness（范围控制）；CI 修复方向是给 Linux unit 分片也加
   `--max-concurrency`（或 `cliIt` 用有界并发），另开 PR。
 
+## 评审轮 2（2026-12-15，CHANGES_REQUESTED：4 P1 + 3 P2）
+
+四条 P1 全部核实成立，都是第一轮引入的回归，共同根因：**移除 32k 改变了
+`maxOutputTokens` 的返回值域，而第一轮的"不变量保持"论证只核对了 wire 形状与
+既有用例逐值不变，没有枚举 consumer 在新值域下的不变量**。
+
+1. **`usable()` 归零（最严重）**：目录里 297 个非推理模型是 `output ≥ context`
+   （"无单独输出上限"的目录约定），旧 32k 夹逼让 `context − 32k > 0`；移除后
+   `usable = 0` → `willOverflow: size ≥ 0` 恒真 → 首轮 `stopForInput()`。合并树
+   全量复算：`usable = 0` 共 906 个（297 本 PR 回归 + 609 dev 上就归零的推理
+   模型），另 50 个 `ctx ≤ 20k` 小上下文模型在 20k 缓冲下同样归零（预存）。
+   第一轮 fixture 全是 `output < context`，没覆盖。修法按 reviewer：无 input 分支
+   envelope 未知或 `≥ context` 时回落 `context − min(reserve, floor(ctx/2))`，
+   显式 `compaction.reserved` 原样；修后目录 `usable = 0` 为 0 个。
+2. **input 分支丢 override**：第一轮把 reserve 改为直读 `limit.output`，
+   `input=15k/output=32k/override=4k` 从 10,904 跌到 0。修法：reserve 经
+   `maxOutputTokens`（含 override），恢复 dev 语义。
+3. **`normalizeReasoningBudget` 早返回吞掉基础校验**：`512/0/-1/NaN` 透传。
+   修法：有限正整数校验前置（任何 envelope）；envelope 未知时另执行 provider
+   minimum 检查。**自己踩的坑**：第一版重排把 minimum 检查提到最前，但
+   `variant = max` 分支会**替换** budget，替换前不应因原值 below-minimum 失败——
+   604 全绿是因为没有用例覆盖该组合，靠重读控制流发现；改为已知 envelope 路径
+   保持原顺序，只在未知路径早返回前检查。
+4. **native Anthropic `limits` 缺失仍发 `4096 ≤ budget`**：`?? 4096` 把缺失折成
+   已知，绕过 budget 加回；`generation.maxTokens = 0` 原样写出。修法：
+   `knownOutputLimit` 分离配置值与兜底值，`resolved = requested ?? known ?? max(4096, B+4096)`。
+   第一轮测试 `anthropicRoute(undefined)` 恰未带 budget，假绿。
+
+P2：`outputTokenMaxSource` 测试工厂 cast 收紧；skip 用例先 `structuredClone` 再
+`toEqual`；日志注释标明记录的是传输输入层参数；`CLAUDE.md` 是本地 exclude
+文件（仓库只跟踪 `AGENTS.md`），契约改写进 AGENTS.md 新节「Provider Output Limits」；
+devlog 三桶描述同步；协议注释对齐 §4.3。
+
+验证：全部新用例 RED 先行（`usable` 5 组分别得 0/0/128001/0/0；prompt 双轮
+`turn 1 never completed`；normalize 两条 did not throw；协议 4096/0），每条修复
+后转绿并对关键项 falsify（双轮用例：改回 `max(0, context − envelope)` 立刻 RED；
+minimum 用例：去掉早返回前检查立刻 RED）。
+
+另一次操作事故：falsify 后用 `git checkout -- <file>` 还原，把同文件里未提交的
+其他改动一并抹掉，靠上一步打印的 diff 重做。falsification 应在独立副本/worktree
+做，或先 commit 再 falsify。
+
 ## 度量
 
 | 指标           | 数值                   |
@@ -129,8 +172,8 @@
 | 修改代码行数   | ~45（净变更中非新增部分） |
 | 删除代码行数   | 51                     |
 | 涉及文件数     | 11（源码 6 + 测试 4 + 文档 3，CLAUDE.md 与 devlog 另计） |
-| 新增测试用例数 | 19（helper 9 + wire 3 + 协议 6 + compaction 1） |
+| 新增测试用例数 | 28（helper 11 + wire 3 + 协议 8 + compaction 5 + prompt 1） |
 | 测试通过率     | opencode provider 752/756（4 失败为存量 gateway mock 问题）、session 731/738+1todo、llm 包 303/303（+30 skip） |
-| 发现 bug 数    | 6（初稿方案 2、类型遗漏 1、评审轮 3：日志位置、native budget 400、方向措辞） |
-| 修复 bug 数    | 6                      |
-| 迭代轮次       | 设计 5 轮（文档评审）/实现 1 轮/修复 1 轮（类型 + 测试超时）/评审修复 1 轮 |
+| 发现 bug 数    | 10（初稿方案 2、类型遗漏 1、评审轮 1：3、评审轮 2：4 处回归） |
+| 修复 bug 数    | 10                     |
+| 迭代轮次       | 设计 5 轮/实现 1 轮/修复 1 轮/评审修复 2 轮 |

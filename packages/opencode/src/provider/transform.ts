@@ -1504,17 +1504,23 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
   return { [key]: normalized }
 }
 
+// A declared output limit is only usable when it is a finite positive number;
+// 0 is the catalog's "unknown" and anything else non-positive is malformed.
+export function knownOutputLimit(output: number | undefined): number | undefined {
+  return output !== undefined && Number.isFinite(output) && output > 0 ? output : undefined
+}
+
 export function maxOutputTokens(model: Provider.Model, outputTokenMax?: number): number | undefined {
+  const declared = knownOutputLimit(model.limit.output)
   // An explicit runtime cap is an override: with a known output limit it can
   // only clamp it down; with an unknown limit it is the only known bound.
   if (outputTokenMax !== undefined) {
-    return model.limit.output === 0 ? outputTokenMax : Math.min(model.limit.output, outputTokenMax)
+    return declared === undefined ? outputTokenMax : Math.min(declared, outputTokenMax)
   }
   // Unknown output limit: omit the client parameter entirely and let the
   // server default apply — injecting a fabricated constant would masquerade
   // an unknown as a known capability.
-  if (model.limit.output === 0) return undefined
-  return model.limit.output
+  return declared
 }
 
 // Diagnostic provenance for the effective output limit: where the value sent
@@ -1536,7 +1542,7 @@ export function outputTokenMaxSource(
 ): "explicit-flag" | "model-declared" | "omitted-server-default" | "plugin-override" {
   if (effective !== transport) return "plugin-override"
   if (outputTokenMax !== undefined) return "explicit-flag"
-  return model.limit.output === 0 ? "omitted-server-default" : "model-declared"
+  return knownOutputLimit(model.limit.output) === undefined ? "omitted-server-default" : "model-declared"
 }
 
 const NUMERIC_REASONING_BUDGET_PATHS = [
@@ -1655,10 +1661,6 @@ export function normalizeReasoningBudget(input: {
   options: Record<string, any>
   maxOutputTokens: number | undefined
 }): Record<string, any> {
-  // No known output envelope: there is nothing to fit the reasoning budget
-  // into, so skip clamping and validation entirely — the client is not in a
-  // position to judge budget legality without a declared envelope.
-  if (input.maxOutputTokens === undefined) return input.options
   const bounds = reasoningBudgetBounds(input.model)
   const minimum = bounds.minimum
   const maximum = bounds.maximum
@@ -1673,6 +1675,33 @@ export function normalizeReasoningBudget(input: {
     })
   }
 
+  let result = { ...input.options }
+
+  // A numeric budget must be a finite positive integer whether or not the
+  // output envelope is known.
+  for (const path of NUMERIC_REASONING_BUDGET_PATHS) {
+    const existing = getPath(input.options, path)
+    if (typeof existing !== "number") continue
+    if (!Number.isFinite(existing) || !Number.isInteger(existing) || existing <= 0) {
+      fail(`the value at ${path.join(".")} must be a positive integer`)
+    }
+  }
+
+  // No known output envelope: nothing to fit the budget into, so the
+  // envelope-dependent clamps below are skipped and the budget is sent as
+  // chosen. The provider's documented minimum is a property of the API, not
+  // of the envelope, and nothing downstream replaces the value, so it is
+  // enforced here as well.
+  if (input.maxOutputTokens === undefined) {
+    for (const path of NUMERIC_REASONING_BUDGET_PATHS) {
+      const existing = getPath(input.options, path)
+      if (typeof existing === "number" && minimum !== undefined && existing < minimum) {
+        fail(`the existing value at ${path.join(".")} is below the provider minimum`)
+      }
+    }
+    return result
+  }
+
   if (!Number.isInteger(input.maxOutputTokens) || input.maxOutputTokens <= 0) {
     fail("the output envelope must be a positive integer")
   }
@@ -1683,14 +1712,10 @@ export function normalizeReasoningBudget(input: {
   const reserve = Math.max(4_096, Math.ceil(input.maxOutputTokens * 0.1))
   const safeCap = input.maxOutputTokens - reserve
   const wireCap = Math.min(input.maxOutputTokens - 1, maximum ?? Number.POSITIVE_INFINITY)
-  let result = { ...input.options }
 
   for (const path of NUMERIC_REASONING_BUDGET_PATHS) {
     const existing = getPath(input.options, path)
     if (typeof existing !== "number") continue
-    if (!Number.isFinite(existing) || !Number.isInteger(existing) || existing <= 0) {
-      fail(`the value at ${path.join(".")} must be a positive integer`)
-    }
 
     if (wireCap < (minimum ?? 1)) {
       fail("the output envelope cannot contain a legal reasoning budget and a visible token")
