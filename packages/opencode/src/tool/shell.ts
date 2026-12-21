@@ -719,7 +719,9 @@ export const ShellTool = Tool.define(
                 sessionID: ctx.sessionID,
                 parts: [{ type: "text", text: backgroundPreview(body, yield* trunc.limits(), 1).output }],
               },
-              "current",
+              // Nobody typed this: over an active revert it must not settle the
+              // revert (which would delete the reverted messages for good).
+              { identity: "current", overRevert: "defer" },
             )
             .pipe(
               Effect.catchCauseIf(

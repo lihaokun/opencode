@@ -115,7 +115,9 @@ describe("session action routes", () => {
           type: "agent",
           title: "hang",
           metadata: { parentSessionId: root.id, sessionId: child.id },
-          run: Deferred.await(release),
+          // A Deferred resolves its await with void; the job's run must yield a
+          // string like every other background run here.
+          run: Deferred.await(release).pipe(Effect.as("done")),
         })
 
         const res = yield* requestInDirectory(`/session/${root.id}/abort${query}`, test.directory, {

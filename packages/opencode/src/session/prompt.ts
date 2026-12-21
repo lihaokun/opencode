@@ -126,8 +126,17 @@ export interface Interface {
    * only the fork leaves the target executing inside the sender's instance,
    * reading and writing in the wrong project. Both callers — the HTTP handler
    * and agent_send — go through here so neither can take half again.
+   *
+   * `overRevert: "defer"` is for deliveries nobody typed — a shell or subagent
+   * completion notice. Over an active revert such a notice is persisted but
+   * not consumed: the next message the user actually sends settles the revert
+   * and runs. Without this the notice would run `revert.cleanup` on its own,
+   * physically deleting the reverted messages and taking `/redo` away.
    */
-  readonly deliverAsync: (input: PromptInput, identity?: "current") => Effect.Effect<void>
+  readonly deliverAsync: (
+    input: PromptInput,
+    options?: { identity?: "current"; overRevert?: "defer" },
+  ) => Effect.Effect<void>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
@@ -176,7 +185,8 @@ const layer = Layer.effect(
         cancel: (sessionID: SessionID) => cancel(sessionID),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         prompt: (input: PromptInput) => prompt(input).pipe(Effect.catch(Effect.die)),
-        deliverAsync: (input: PromptInput, identity?: "current") => deliverAsync(input, identity),
+        deliverAsync: (input: PromptInput, options?: { identity?: "current"; overRevert?: "defer" }) =>
+          deliverAsync(input, options),
       } satisfies AgentManagement.AgentPromptOps
     })
 
@@ -188,7 +198,10 @@ const layer = Layer.effect(
       yield* state.cancel(sessionID, options)
     })
 
-    const deliverAsync = Effect.fn("SessionPrompt.deliverAsync")(function* (input: PromptInput, identity?: "current") {
+    const deliverAsync = Effect.fn("SessionPrompt.deliverAsync")(function* (
+      input: PromptInput,
+      options?: { identity?: "current"; overRevert?: "defer" },
+    ) {
       const target = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       const here = yield* InstanceState.context
 
@@ -215,7 +228,7 @@ const layer = Layer.effect(
       // Same directory means this instance already is the target's, and loading
       // it again would be a detour to the same place.
       if (target.directory === here.directory) {
-        yield* report(prompt(input, identity))
+        yield* report(prompt(input, options))
         return
       }
 
@@ -235,7 +248,7 @@ const layer = Layer.effect(
           ),
         )
       }
-      yield* report(store.value.provide({ directory: target.directory }, prompt(input, identity)))
+      yield* report(store.value.provide({ directory: target.directory }, prompt(input, options)))
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -1208,12 +1221,21 @@ const layer = Layer.effect(
       return { info, parts }
     }, Effect.scoped)
 
-    const prompt: (input: PromptInput, identity?: "current") => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
-      "SessionPrompt.prompt",
-    )(function* (input: PromptInput, identity?: "current") {
+    const prompt: (
+      input: PromptInput,
+      options?: { identity?: "current"; overRevert?: "defer" },
+    ) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn("SessionPrompt.prompt")(function* (
+      input: PromptInput,
+      options?: { identity?: "current"; overRevert?: "defer" },
+    ) {
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      yield* revert.cleanup(session)
-      const message = yield* createUserMessage(input, identity === "current" ? session : undefined)
+      // A notice nobody typed (overRevert: "defer") lands on a reverted session
+      // without settling the revert: it is persisted and left for the user's
+      // next message, which runs cleanup and consumes it together. Otherwise
+      // the notice itself would run cleanup and take /redo away.
+      const deferred = options?.overRevert === "defer" && session.revert !== undefined
+      if (!deferred) yield* revert.cleanup(session)
+      const message = yield* createUserMessage(input, options?.identity === "current" ? session : undefined)
       yield* sessions.touch(input.sessionID)
 
       const permissions: PermissionV1.Rule[] = []
@@ -1225,6 +1247,7 @@ const layer = Layer.effect(
         yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
       }
 
+      if (deferred) return message
       if (input.noReply === true) return message
       return yield* loop({ sessionID: input.sessionID })
     })
@@ -2162,41 +2185,47 @@ const layer = Layer.effect(
         // model, and a variant captured when the child was created would revert
         // a parent that switched mid-flight.
         const parent = yield* sessions.get(parentID)
-        yield* prompt({
-          sessionID: parentID,
-          // Never fall back to the child's agent type. Doing so switches the
-          // parent to the subagent's definition and persists it — including
-          // that definition's model, which is how a subagent pinned to a broken
-          // model used to take its parent down. Omitting it lets
-          // createUserMessage pick the default agent, which is the right answer
-          // for a session that never bound one.
-          agent: parent.agent,
-          model: parent.model ? { providerID: parent.model.providerID, modelID: parent.model.id } : undefined,
-          variant: parent.model?.variant === "default" ? undefined : parent.model?.variant,
-          parts: [
-            {
-              type: "text",
-              synthetic: true,
-              text: AgentDelegation.renderOutput({
-                sessionID: child.id,
-                state: outcome.kind === "completed" ? "completed" : "error",
-                summary,
-                text: outcome.text,
-                ...(ended ? { run: ended.number, ended: AgentRun.formatInstant(ended.ended_at) } : {}),
-              }),
-              // The TUI renders one line from this metadata and never parses
-              // the model-facing text above. The sender is for the record of
-              // the parent's next run, which this report wakes (Step S13).
-              metadata: {
-                kind: AgentManagement.NOTIFICATION_METADATA_KIND,
-                summary,
-                sender: child.id,
-                ...(typeof name === "string" ? { sender_name: name } : {}),
-                ...(child.agent === undefined ? {} : { sender_agent: child.agent }),
+        yield* prompt(
+          {
+            sessionID: parentID,
+            // Never fall back to the child's agent type. Doing so switches the
+            // parent to the subagent's definition and persists it — including
+            // that definition's model, which is how a subagent pinned to a broken
+            // model used to take its parent down. Omitting it lets
+            // createUserMessage pick the default agent, which is the right answer
+            // for a session that never bound one.
+            agent: parent.agent,
+            model: parent.model ? { providerID: parent.model.providerID, modelID: parent.model.id } : undefined,
+            variant: parent.model?.variant === "default" ? undefined : parent.model?.variant,
+            parts: [
+              {
+                type: "text",
+                synthetic: true,
+                text: AgentDelegation.renderOutput({
+                  sessionID: child.id,
+                  state: outcome.kind === "completed" ? "completed" : "error",
+                  summary,
+                  text: outcome.text,
+                  ...(ended ? { run: ended.number, ended: AgentRun.formatInstant(ended.ended_at) } : {}),
+                }),
+                // The TUI renders one line from this metadata and never parses
+                // the model-facing text above. The sender is for the record of
+                // the parent's next run, which this report wakes (Step S13).
+                metadata: {
+                  kind: AgentManagement.NOTIFICATION_METADATA_KIND,
+                  summary,
+                  sender: child.id,
+                  ...(typeof name === "string" ? { sender_name: name } : {}),
+                  ...(child.agent === undefined ? {} : { sender_agent: child.agent }),
+                },
               },
-            },
-          ],
-        })
+            ],
+          },
+          // Nobody typed this report: over an active revert on the parent it
+          // must not settle the revert (that would delete the reverted
+          // messages for good). Same rule as the shell completion notice.
+          { overRevert: "defer" },
+        )
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logError("run-end notice failed", { "session.id": child.id, parentID, cause }),

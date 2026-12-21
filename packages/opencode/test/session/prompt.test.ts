@@ -4668,6 +4668,56 @@ it.instance("cancel records MessageAbortedError on interrupted process", () =>
   }),
 )
 
+// A completion notice nobody typed must not settle an active revert (PR #88
+// review, round 3). esc leaves a shell or subagent running; if its completion
+// notice then ran revert.cleanup, the reverted messages would be deleted for
+// good and /redo could not bring them back. The notice is persisted and left
+// for the user's next message, which settles the revert and consumes both.
+it.instance("a deferred notice over an active revert neither cleans up nor runs", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const first = yield* seed(chat.id)
+    const second = yield* seed(chat.id, { userText: "undo me", assistantText: "gone soon" })
+    // Snapshots may be disabled in this fixture (no git); the revert marker
+    // and the message rows are what this test is about, so the snapshot id
+    // is not required.
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    yield* revert.revert({ sessionID: chat.id, messageID: second.user.id })
+    const reverted = yield* sessions.get(chat.id)
+    expect(reverted.revert?.messageID).toBe(second.user.id)
+    const count = (yield* sessions.messages({ sessionID: chat.id })).length
+    expect(count).toBe(4)
+
+    yield* prompt.deliverAsync(
+      { sessionID: chat.id, parts: [{ type: "text", text: "[shell task finished] shell_x · exit 0" }] },
+      { identity: "current", overRevert: "defer" },
+    )
+    // The notice is written, the revert marker still stands, nothing ran.
+    yield* Effect.sleep("200 millis")
+    const after = yield* sessions.get(chat.id)
+    expect(after.revert?.messageID).toBe(second.user.id)
+    expect((yield* sessions.messages({ sessionID: chat.id })).length).toBe(5)
+    expect(yield* llm.calls).toBe(0)
+
+    // The user's next real message settles the revert: the two reverted
+    // messages and the deferred notice go, and the turn runs.
+    yield* llm.push(reply().text("fresh start").stop())
+    yield* prompt.prompt({ sessionID: chat.id, parts: [{ type: "text", text: "continue" }] })
+    const settled = yield* sessions.get(chat.id)
+    expect(settled.revert).toBeUndefined()
+    const remaining = yield* sessions.messages({ sessionID: chat.id })
+    expect(remaining.map((m) => m.info.id)).toEqual(expect.arrayContaining([first.user.id, first.assistant.id]))
+    expect(remaining.some((m) => m.info.id === second.user.id || m.info.id === second.assistant.id)).toBe(false)
+    expect(yield* llm.calls).toBeGreaterThan(0)
+    if (before) yield* snapshot.restore(before)
+  }),
+)
+
 // Abort without cascade keeps the tree's background jobs running (#87): the
 // agent job is a stand-in for a delegation (same metadata shape AgentLifecycle
 // writes — job id = child session id, parentSessionId = caller), and the shell

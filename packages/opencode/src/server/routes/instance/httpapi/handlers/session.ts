@@ -72,7 +72,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       cancel: (sessionID) => promptSvc.cancel(sessionID),
       resolvePromptParts: (template) => promptSvc.resolvePromptParts(template),
       prompt: (input) => promptSvc.prompt(input).pipe(Effect.catch(Effect.die)),
-      deliverAsync: (input, identity) => promptSvc.deliverAsync(input, identity),
+      deliverAsync: (input, options) => promptSvc.deliverAsync(input, options),
     }
     const scope = yield* Scope.Scope
 
