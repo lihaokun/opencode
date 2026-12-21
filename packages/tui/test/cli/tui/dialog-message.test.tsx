@@ -3,7 +3,7 @@ import { testRender, useRenderer } from "@opentui/solid"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { OpencodeKeymapProvider, registerOpencodeKeymap } from "../../../src/keymap"
 import { expect, test } from "bun:test"
-import { onMount, type ParentProps } from "solid-js"
+import { onCleanup, onMount, type ParentProps } from "solid-js"
 import { tmpdir } from "../../fixture/fixture"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
@@ -66,7 +66,16 @@ async function mountDialogMessage(input: { messages: Message[]; openMessageID?: 
     const resolvedConfig = createTuiResolvedConfig({ plugin_enabled: {} })
     const keymap = createDefaultOpenTuiKeymap(renderer)
     const off = registerOpencodeKeymap(keymap, renderer, resolvedConfig)
-    onMount(() => off)
+    onCleanup(off)
+    // The confirm copy names the redo shortcut through useCommandShortcut,
+    // which reads the registered binding for session.redo — in the app that
+    // binding is the Session route's. Register it here so the dialog under
+    // test sees the real key (<leader>r) rather than an empty string.
+    const offRedo = keymap.registerLayer({
+      commands: [{ name: "session.redo", title: "Redo", run() {} }],
+      bindings: resolvedConfig.keybinds.gather("session", ["session.redo"]),
+    })
+    onCleanup(offRedo)
     return <OpencodeKeymapProvider keymap={keymap}>{props2.children}</OpencodeKeymapProvider>
   }
 
@@ -169,9 +178,34 @@ test("choosing Revert opens a confirm dialog and only reverts after confirm", as
     await chooseRevert(app)
     await wait(app, () => app.captureCharFrame().includes("Confirm Revert"))
     expect(revertCalls).toEqual([])
+    // Confirm starts on Cancel (review of PR #88, round 3): reaching
+    // Confirm takes a deliberate left/right first.
+    app.mockInput.pressKey("ARROW_RIGHT")
+    await Bun.sleep(30)
     app.mockInput.pressEnter()
     await wait(app, () => revertCalls.length === 1)
     expect(revertCalls[0]).toContain("/session/ses_1/revert")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a second return on the confirm dialog cancels instead of reverting", async () => {
+  // Review of PR #88 (round 3): return on the Revert menu item opened the
+  // confirm dialog with Confirm already active, so a habitual second return
+  // committed an irreversible revert. Return now lands on Cancel.
+  const mounted = await mountDialogMessage({
+    messages: [userMessage(), userMessage({ id: "msg_2" })],
+  })
+  const { app, revertCalls } = mounted
+
+  try {
+    await chooseRevert(app)
+    await wait(app, () => app.captureCharFrame().includes("Confirm Revert"))
+    app.mockInput.pressEnter()
+    await wait(app, () => !app.captureCharFrame().includes("Confirm Revert"))
+    await Bun.sleep(100)
+    expect(revertCalls).toEqual([])
   } finally {
     app.renderer.destroy()
   }
@@ -186,10 +220,8 @@ test("canceling the confirm dialog leaves the session untouched", async () => {
   try {
     await chooseRevert(app)
     await wait(app, () => app.captureCharFrame().includes("Confirm Revert"))
-    // Move to Cancel, then press return: nothing is reverted.
-    app.mockInput.pressKey("ARROW_LEFT")
-    await Bun.sleep(30)
-    app.mockInput.pressEnter()
+    // Escape closes the dialog without an answer: nothing is reverted.
+    app.mockInput.pressEscape()
     await Bun.sleep(100)
     expect(revertCalls).toEqual([])
   } finally {
@@ -208,7 +240,10 @@ test("confirm copy names the count and the undo key", async () => {
     await wait(app, () => app.captureCharFrame().includes("Confirm Revert"))
     const frame = app.captureCharFrame()
     expect(frame).toContain("3 messages (starting with this one)")
-    expect(frame).toContain("<leader>r")
+    // The redo key is read from the live keymap (session.redo's registered
+    // binding), not hard-coded — here the default <leader>r renders as
+    // "ctrl+x r".
+    expect(frame).toContain("restore with ctrl+x r (or /redo)")
   } finally {
     app.renderer.destroy()
   }

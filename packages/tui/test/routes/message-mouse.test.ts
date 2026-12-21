@@ -50,21 +50,20 @@ describe("messageMouseAction", () => {
 
 describe("revertConfirmMessage", () => {
   test("singular wording for one message names it as included", () => {
-    const text = revertConfirmMessage({ reverted: 1, stale: false })
+    const text = revertConfirmMessage({ reverted: 1, stale: false, redo: "<leader>r" })
     expect(text).toContain("1 message (starting with this one)")
-    expect(text).toContain("<leader>r")
-    expect(text).toContain("/redo")
+    expect(text).toContain("restore with <leader>r (or /redo)")
     expect(text).not.toContain("7 days")
   })
 
   test("plural wording for several messages names them as included", () => {
-    const text = revertConfirmMessage({ reverted: 3, stale: false })
+    const text = revertConfirmMessage({ reverted: 3, stale: false, redo: "<leader>r" })
     expect(text).toContain("3 messages (starting with this one)")
     expect(text).not.toContain("7 days")
   })
 
   test("stale messages add the snapshot warning", () => {
-    const text = revertConfirmMessage({ reverted: 2, stale: true })
+    const text = revertConfirmMessage({ reverted: 2, stale: true, redo: "<leader>r" })
     expect(text).toContain("older than 7 days")
     expect(text).toContain("snapshot may have been pruned")
   })
@@ -72,7 +71,7 @@ describe("revertConfirmMessage", () => {
   test("no doubled period between the recover hint and the stale line", () => {
     // Review of PR #88 (round 2): the template appended "." after a recover
     // sentence that already ended in one.
-    expect(revertConfirmMessage({ reverted: 2, stale: true })).not.toContain("..")
-    expect(revertConfirmMessage({ reverted: 2, stale: false })).not.toContain("..")
+    expect(revertConfirmMessage({ reverted: 2, stale: true, redo: "<leader>r" })).not.toContain("..")
+    expect(revertConfirmMessage({ reverted: 2, stale: false, redo: "<leader>r" })).not.toContain("..")
   })
 })

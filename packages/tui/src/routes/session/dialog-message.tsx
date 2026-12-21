@@ -9,18 +9,23 @@ import type { DialogContext } from "../../ui/dialog"
 import type { PromptInfo } from "../../component/prompt/history"
 import { stripPromptPartIDs as strip } from "../../prompt/part"
 import { compareMessageToRevert } from "../../util/session"
+import type { Message } from "@opencode-ai/sdk/v2"
+import { useToast } from "../../ui/toast"
+import { useCommandShortcut } from "../../keymap"
 
 /** Snapshot diffs are pruned after 7 days (Snapshot.prune), so reverting an
  * older message may not be able to restore file changes. The confirm dialog
  * says so instead of failing silently. */
 const SNAPSHOT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
-export function revertConfirmMessage(input: { reverted: number; stale: boolean }) {
+export function revertConfirmMessage(input: { reverted: number; stale: boolean; redo: string }) {
   const base =
     input.reverted === 1
       ? "This will remove 1 message (starting with this one) and restore the file changes made in it."
       : `This will remove ${input.reverted} messages (starting with this one) and restore the file changes made in them.`
-  const recover = "You can restore with <leader>r (or /redo) before sending a new message."
+  // The redo key comes from the live keymap (useCommandShortcut), so a user
+  // who rebound session.redo is told the right key instead of <leader>r.
+  const recover = `You can restore with ${input.redo} (or /redo) before sending a new message.`
   const staleLine = input.stale
     ? " This message is older than 7 days: its snapshot may have been pruned, and file changes may not be restorable."
     : ""
@@ -37,6 +42,8 @@ export function DialogMessage(props: {
   const message = createMemo(() => sync.data.message[props.sessionID]?.find((x) => x.id === props.messageID))
   const route = useRoute()
   const clipboard = useClipboard()
+  const toast = useToast()
+  const redoShortcut = useCommandShortcut("session.redo")
 
   // Counts the messages a revert from here would remove, assistants included
   // (the server's boundary lands on this user message and cleanup removes it
@@ -54,14 +61,18 @@ export function DialogMessage(props: {
     return visible.length - index
   })
 
-  const revert = async (dialog: DialogContext) => {
-    const msg = message()
-    if (!msg) return
-
-    void sdk.client.session.revert({
+  const revert = async (dialog: DialogContext, msg: Message) => {
+    const result = await sdk.client.session.revert({
       sessionID: props.sessionID,
       messageID: msg.id,
     })
+    // A busy session answers 409; the server kept everything. Reporting
+    // beats silently overwriting the prompt draft with the reverted text.
+    if (result.error) {
+      const error = result.error
+      toast.error(new Error("message" in error ? error.message : "Could not revert the session"))
+      return
+    }
 
     if (props.setPrompt) {
       const parts = sync.data.part[msg.id]
@@ -143,12 +154,21 @@ export function DialogMessage(props: {
             const msg = message()
             if (!msg) return
             const stale = msg.time.created < Date.now() - SNAPSHOT_RETENTION_MS
-            void DialogConfirm.show(dialog, "Confirm Revert", revertConfirmMessage({ reverted: revertedCount(), stale })).then(
-              (confirmed) => {
-                if (!confirmed) return
-                void revert(dialog)
-              },
-            )
+            // Review of PR #88 (round 3): return starts on cancel, so the
+            // return that opened this dialog followed by another one lands
+            // on cancel — a revert cannot be undone by habit-pressing enter.
+            // The message is captured here: `dialog.replace` in show()
+            // unmounts DialogMessage, and reading message() in .then() would
+            // read a disposed memo.
+            void DialogConfirm.show(
+              dialog,
+              "Confirm Revert",
+              revertConfirmMessage({ reverted: revertedCount(), stale, redo: redoShortcut() }),
+              { initialActive: "cancel" },
+            ).then((confirmed) => {
+              if (!confirmed) return
+              void revert(dialog, msg)
+            })
           },
         },
       ]}

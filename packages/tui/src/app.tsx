@@ -1090,12 +1090,9 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     const skipped = kv.get("skipped_version")
     if (skipped && !isVersionGreater(version, skipped)) return
 
-    const choice = await DialogConfirm.show(
-      dialog,
-      `Update Available`,
-      `A new release v${version} is available. Would you like to update now?`,
-      "skip",
-    )
+    const choice = await DialogConfirm.show(dialog, `Update Available`, `A new release v${version} is available. Would you like to update now?`, {
+      label: "skip",
+    })
 
     if (choice === false) {
       kv.set("skipped_version", version)
