@@ -9,9 +9,10 @@ import { MouseButton } from "@opentui/core"
  * (opentui CliRenderer.processSingleMouseEvent):
  *
  * - `consumedByCopy`: the selection-copy happens on the right-button *down*
- *   (the message row's onMouseDown), because that is the last moment the
- *   selection still exists. When the down copied, the press is spent and the
- *   matching up must not also open the menu.
+ *   (the session route's onMouseDown, which sees every press in the route),
+ *   because that is the last moment the selection still exists. When the down
+ *   copied, the press is spent and the matching up must not also open the
+ *   menu.
  * - the `selectionText` copy branch is defensive only: on the up there is
  *   normally no selection left to see. Keep it so a renderer that stops
  *   clearing on down degrades to copy-instead-of-menu rather than opening a

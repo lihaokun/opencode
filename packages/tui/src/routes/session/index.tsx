@@ -204,8 +204,16 @@ export function Session() {
   })
   onCleanup(() => setEpilogue())
   // Set on a right-button down that copied the selection; the matching up
-  // clears it instead of opening the message menu.
+  // clears it instead of opening the message menu. Tracked on the session
+  // route's outer box rather than per message row: a press that starts
+  // outside any row (or on a different row) and ends on a user message must
+  // not be mistaken for that row's own press (review of PR #88, round 3).
   let rightPressCopied = false
+  const rightPress = (event: MouseEvent) => {
+    if (event.button !== MouseButton.RIGHT) return
+    rightPressCopied =
+      Boolean(renderer.getSelection()?.getSelectedText()) && Selection.copy(renderer, toast, clipboard)
+  }
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
   const descendants = createMemo(() => {
     const rootID = session()?.parentID ?? session()?.id
@@ -1137,7 +1145,15 @@ export function Session() {
         }}
       >
         <box flexDirection="row" flexGrow={1} minHeight={0}>
-          <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1}>
+          <box
+            flexGrow={1}
+            minHeight={0}
+            paddingBottom={1}
+            paddingLeft={2}
+            paddingRight={2}
+            gap={1}
+            onMouseDown={rightPress}
+          >
             <Show when={session()}>
               <scrollbox
                 ref={(r) => (scroll = r)}
@@ -1227,26 +1243,13 @@ export function Session() {
                       <Match when={message.role === "user"}>
                         <UserMessage
                           index={index()}
-                          onMouseDown={(event) => {
-                            // The renderer clears the current selection after
-                            // any button-down that is not preventDefaulted
-                            // (opentui CliRenderer.processSingleMouseEvent),
-                            // so by the time the matching up arrives there is
-                            // never a selection to copy. The copy must happen
-                            // here, on the down — and if it did copy, the
-                            // press is spent: remember it so the up does not
-                            // also open the menu (review of PR #88).
-                            rightPressCopied =
-                              event.button === MouseButton.RIGHT &&
-                              Boolean(renderer.getSelection()?.getSelectedText()) &&
-                              Selection.copy(renderer, toast, clipboard)
-                          }}
                           onMouseUp={(event) => {
                             // Issue #69: left click is for focus and selection
                             // only; right click opens the message menu — the
                             // selection-copy happened on the matching down
-                            // (see onMouseDown above), which also tells this
-                            // handler whether the press was already spent.
+                            // (the route's onMouseDown, which sees every
+                            // press), which also tells this handler whether
+                            // the press was already spent.
                             const action = messageMouseAction({
                               button: event.button,
                               selectionText: renderer.getSelection()?.getSelectedText(),
@@ -1359,7 +1362,6 @@ export function Session() {
 function UserMessage(props: {
   message: UserMessage
   parts: Part[]
-  onMouseDown: (event: MouseEvent) => void
   onMouseUp: (event: MouseEvent) => void
   index: number
   pending?: number
@@ -1426,7 +1428,6 @@ function UserMessage(props: {
             onMouseOut={() => {
               setHover(false)
             }}
-            onMouseDown={props.onMouseDown}
             onMouseUp={props.onMouseUp}
             paddingTop={1}
             paddingBottom={1}

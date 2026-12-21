@@ -4,20 +4,10 @@ import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { OpencodeKeymapProvider, registerOpencodeKeymap } from "../../../src/keymap"
 import { expect, test } from "bun:test"
 import { onCleanup, onMount, type ParentProps } from "solid-js"
-import { tmpdir } from "../../fixture/fixture"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { TestTuiContexts } from "../../fixture/tui-environment"
-import * as SyncModule from "../../../src/context/sync"
-import * as SdkModule from "../../../src/context/sdk"
-import * as RouteModule from "../../../src/context/route"
-import * as DialogModule from "../../../src/ui/dialog"
-import * as ThemeModule from "../../../src/context/theme"
-import * as ToastModule from "../../../src/ui/toast"
-import * as DialogMessageModule from "../../../src/routes/session/dialog-message"
-import * as DialogTimelineModule from "../../../src/routes/session/dialog-timeline"
-import * as KvModule from "../../../src/context/kv"
-import * as ConfigModule from "../../../src/config"
+import { tmpdir } from "../../fixture/fixture"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 import type { Message } from "@opencode-ai/sdk/v2"
 
@@ -27,7 +17,13 @@ import type { Message } from "@opencode-ai/sdk/v2"
 // goes through the real SDK client against a stub fetch, so the component's
 // actual call path is what gets asserted.
 
-type Store = ReturnType<typeof SyncModule.useSync>
+type Store = ReturnType<typeof import("../../../src/context/sync").useSync>
+
+// One fixed clock for every fixture. The old fixture read Date.now() per
+// message, so a millisecond tick between two reads could make msg_1 and
+// msg_2 share or swap an ordering and the "2 messages" count flake (review of
+// PR #88, round 3).
+const T0 = 1_700_000_000_000
 
 const userMessage = (overrides: Partial<Message> = {}): Message =>
   ({
@@ -36,7 +32,7 @@ const userMessage = (overrides: Partial<Message> = {}): Message =>
     role: "user",
     agent: "build",
     model: { providerID: "test", modelID: "test-model" },
-    time: { created: Date.now() },
+    time: { created: T0 },
     ...overrides,
   }) as Message
 
@@ -54,19 +50,44 @@ async function mountDialogMessage(input: {
   timeline?: boolean
 }) {
   const revertCalls: string[] = []
+  const [
+    { SyncContext, useSync },
+    { SDKProvider },
+    { RouteProvider },
+    { DialogProvider, useDialog },
+    { ThemeProvider },
+    { ToastProvider },
+    { DialogMessage },
+    { DialogTimeline },
+    { KVProvider },
+    { TuiConfigProvider },
+  ] = await Promise.all([
+    import("../../../src/context/sync"),
+    import("../../../src/context/sdk"),
+    import("../../../src/context/route"),
+    import("../../../src/ui/dialog"),
+    import("../../../src/context/theme"),
+    import("../../../src/ui/toast"),
+    import("../../../src/routes/session/dialog-message"),
+    import("../../../src/routes/session/dialog-timeline"),
+    import("../../../src/context/kv"),
+    import("../../../src/config"),
+  ])
+  // await using: the directory is removed when the test body ends. The
+  // renderer is destroyed in each test's finally, before that.
   await using tmp = await tmpdir()
   const state = path.join(tmp.path, "state")
   await mkdir(state, { recursive: true })
   await Bun.write(path.join(state, "kv.json"), "{}")
 
   function Opener(props2: { messageID: string }) {
-    const dialog = DialogModule.useDialog()
+    const dialog = useDialog()
     onMount(() => {
       dialog.replace(() =>
         input.timeline ? (
-          <DialogTimelineModule.DialogTimeline sessionID="ses_1" onMove={() => {}} />
+          <DialogTimeline sessionID="ses_1" onMove={() => {}} />
         ) : (
-          <DialogMessageModule.DialogMessage messageID={props2.messageID} sessionID="ses_1" />
+          <DialogMessage messageID={props2.messageID} sessionID="ses_1" />
         ),
       )
     })
@@ -115,24 +136,24 @@ async function mountDialogMessage(input: {
     return (
       <TestTuiContexts directory={tmp.path} paths={{ home: tmp.path, state, worktree: tmp.path }}>
         <WithKeymap>
-          <RouteModule.RouteProvider initialRoute={{ type: "session", sessionID: "ses_1" }}>
-            <ConfigModule.TuiConfigProvider config={createTuiResolvedConfig({ plugin_enabled: {} })}>
-              <KvModule.KVProvider>
-                <ThemeModule.ThemeProvider mode="dark">
-                  <ToastModule.ToastProvider>
-                    <SdkModule.SDKProvider url="http://test" fetch={stubFetch}>
-                      <SyncModule.SyncContext.Provider value={syncStub}>
-                        <DialogModule.DialogProvider>
+          <RouteProvider initialRoute={{ type: "session", sessionID: "ses_1" }}>
+            <TuiConfigProvider config={createTuiResolvedConfig({ plugin_enabled: {} })}>
+              <KVProvider>
+                <ThemeProvider mode="dark">
+                  <ToastProvider>
+                    <SDKProvider url="http://test" fetch={stubFetch}>
+                      <SyncContext.Provider value={syncStub}>
+                        <DialogProvider>
                           <Opener messageID={input.openMessageID ?? input.messages[0]!.id} />
                           <box width={80} height={20} />
-                        </DialogModule.DialogProvider>
-                      </SyncModule.SyncContext.Provider>
-                    </SdkModule.SDKProvider>
-                  </ToastModule.ToastProvider>
-                </ThemeModule.ThemeProvider>
-              </KvModule.KVProvider>
-            </ConfigModule.TuiConfigProvider>
-          </RouteModule.RouteProvider>
+                        </DialogProvider>
+                      </SyncContext.Provider>
+                    </SDKProvider>
+                  </ToastProvider>
+                </ThemeProvider>
+              </KVProvider>
+            </TuiConfigProvider>
+          </RouteProvider>
         </WithKeymap>
       </TestTuiContexts>
     )
@@ -288,8 +309,8 @@ test("interleaved turns count assistants from the selected message on", async ()
     messages: [
       userMessage(),
       assistantMessage({ id: "msg_1a" }),
-      userMessage({ id: "msg_2", time: { created: Date.now() + 2 } }),
-      assistantMessage({ id: "msg_2a", time: { created: Date.now() + 3 } }),
+      userMessage({ id: "msg_2", time: { created: T0 + 2 } }),
+      assistantMessage({ id: "msg_2a", time: { created: T0 + 3 } }),
     ],
     openMessageID: "msg_2",
   })
@@ -317,13 +338,13 @@ test("an active revert hides the already-reverted tail from the count", async ()
     messages: [
       userMessage(),
       assistantMessage({ id: "msg_1a" }),
-      userMessage({ id: "msg_2", time: { created: Date.now() + 2 } }),
-      assistantMessage({ id: "msg_2a", time: { created: Date.now() + 3 } }),
-      userMessage({ id: "msg_3", time: { created: Date.now() + 4 } }),
-      assistantMessage({ id: "msg_3a", time: { created: Date.now() + 5 } }),
+      userMessage({ id: "msg_2", time: { created: T0 + 2 } }),
+      assistantMessage({ id: "msg_2a", time: { created: T0 + 3 } }),
+      userMessage({ id: "msg_3", time: { created: T0 + 4 } }),
+      assistantMessage({ id: "msg_3a", time: { created: T0 + 5 } }),
     ],
     openMessageID: "msg_2",
-    revert: { messageID: "msg_3", messageTimeCreated: Date.now() + 4 },
+    revert: { messageID: "msg_3", messageTimeCreated: T0 + 4 },
   })
   const { app } = mounted
 
@@ -343,9 +364,9 @@ test("a message hidden by the active revert has no Revert action", async () => {
   // later message — the timeline used to list them) offered "Revert" with a
   // "This will remove 0 messages" confirm. The action is dropped instead.
   const mounted = await mountDialogMessage({
-    messages: [userMessage(), userMessage({ id: "msg_2", time: { created: Date.now() + 2 } })],
+    messages: [userMessage(), userMessage({ id: "msg_2", time: { created: T0 + 2 } })],
     openMessageID: "msg_2",
-    revert: { messageID: "msg_2", messageTimeCreated: Date.now() + 2 },
+    revert: { messageID: "msg_2", messageTimeCreated: T0 + 2 },
   })
   const { app, revertCalls } = mounted
 
@@ -375,15 +396,15 @@ test("the timeline lists only messages not hidden by the active revert", async (
   const mounted = await mountDialogMessage({
     messages: [
       userMessage(),
-      userMessage({ id: "msg_2", time: { created: Date.now() + 2 } }),
-      userMessage({ id: "msg_3", time: { created: Date.now() + 4 } }),
+      userMessage({ id: "msg_2", time: { created: T0 + 2 } }),
+      userMessage({ id: "msg_3", time: { created: T0 + 4 } }),
     ],
     parts: {
       msg_1: [text("msg_1", "first question")],
       msg_2: [text("msg_2", "second question")],
       msg_3: [text("msg_3", "third question")],
     },
-    revert: { messageID: "msg_3", messageTimeCreated: Date.now() + 4 },
+    revert: { messageID: "msg_3", messageTimeCreated: T0 + 4 },
     timeline: true,
   })
   const { app } = mounted
@@ -400,9 +421,8 @@ test("the timeline lists only messages not hidden by the active revert", async (
 })
 
 test("stale messages add the snapshot warning to the confirm copy", async () => {
-  const eightDays = Date.now() - 8 * 24 * 60 * 60 * 1000
   const mounted = await mountDialogMessage({
-    messages: [userMessage({ time: { created: eightDays } }), userMessage({ id: "msg_2" })],
+    messages: [userMessage({ time: { created: T0 - 8 * 24 * 60 * 60 * 1000 } }), userMessage({ id: "msg_2" })],
   })
   const { app } = mounted
 
