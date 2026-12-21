@@ -25,6 +25,7 @@ import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder, HttpApiError, HttpApiSchema } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import {
+  AbortQuery,
   AgentMessagePayload,
   CommandPayload,
   DiffQuery,
@@ -245,14 +246,19 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* fork({ params: ctx.params, payload })
     })
 
-    const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
-      // Abort means "interrupt this session's own run" only: neither descendant
-      // subagent jobs nor the session's own background shells are cancelled.
-      // Both report back through their completion notices, which wake this
-      // session again when they finish (see SessionRunState.CancelOptions).
-      // Stopping a subagent is agent_stop's job, stopping a shell is
-      // shell_kill's, and deleting the session cascades on its own.
-      yield* promptSvc.cancel(ctx.params.sessionID, { cascade: false })
+    const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: {
+      params: { sessionID: SessionID }
+      query: typeof AbortQuery.Type
+    }) {
+      // Default: interrupt this session's own run only — neither descendant
+      // subagent jobs nor the session's own background shells are cancelled,
+      // and both report back through completion notices that wake this session
+      // again when they finish (see SessionRunState.CancelOptions). That is what
+      // the TUI's esc wants. Teardown callers (fcode run's agent-wait ceiling,
+      // ACP session/close and session/cancel, the TUI's /undo) pass
+      // cascade=true because they are putting the whole tree away; stopping a
+      // single subagent is agent_stop's job, a single shell is shell_kill's.
+      yield* promptSvc.cancel(ctx.params.sessionID, { cascade: ctx.query.cascade === true })
       return true
     })
 

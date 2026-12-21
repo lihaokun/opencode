@@ -634,7 +634,13 @@ export function Session() {
       },
       run: async () => {
         const status = sync.data.session_status?.[route.sessionID]
-        if (status?.type !== "idle") await sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {})
+        // Undo rolls the session back to a point; work still running below
+        // that point (subagents, background shells) should not outlive it,
+        // and a survivor's completion notice would race the revert. So the
+        // abort cascades, unlike the plain esc interrupt.
+        if (status?.type !== "idle") {
+          await sdk.client.session.abort({ sessionID: route.sessionID, cascade: "true" }).catch(() => {})
+        }
         const revert = session()?.revert
         const message = latestMessage(
           messages(),

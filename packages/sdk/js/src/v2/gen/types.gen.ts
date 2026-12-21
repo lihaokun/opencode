@@ -10018,6 +10018,7 @@ export type SessionAbortData = {
   query?: {
     directory?: string
     workspace?: string
+    cascade?: "true" | "false"
   }
   url: "/session/{sessionID}/abort"
 }

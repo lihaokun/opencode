@@ -333,9 +333,17 @@ export function make(input: {
     }
   })
 
+  // Both callers are putting the ACP session away — session/close tears it
+  // down, session/cancel is the editor's Stop button — so the abort cascades to
+  // the subagents and shells it started. An own-run-only abort would leave them
+  // running in the backing session after the client believes it stopped.
   const abortBackingSession = Effect.fn("ACP.abortBackingSession")(function* (current: ACPSession.Info) {
     yield* request(
-      () => input.sdk.session.abort({ directory: current.cwd, sessionID: current.id }, { throwOnError: true }),
+      () =>
+        input.sdk.session.abort(
+          { directory: current.cwd, sessionID: current.id, cascade: "true" },
+          { throwOnError: true },
+        ),
       "session",
     ).pipe(
       Effect.catch((error) =>

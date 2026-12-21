@@ -778,9 +778,10 @@ export const RunCommand = effectCmd({
               timer = setTimeout(() => {
                 abandoned = true
                 // Stop what is still running and take the partial result rather
-                // than hanging. Aborting the root cascades to the agents it
-                // started.
-                void client.session.abort({ sessionID }).catch(() => {})
+                // than hanging. The root is idle by construction here, so an
+                // own-run-only abort would be a no-op and the stuck agents
+                // would leak; cascade reaches them and their shells.
+                void client.session.abort({ sessionID, cascade: "true" }).catch(() => {})
                 // And decide again straight away rather than waiting for an
                 // event to do it. An abort that fails, or that reaches a session
                 // already gone, produces nothing at all — and this used to be

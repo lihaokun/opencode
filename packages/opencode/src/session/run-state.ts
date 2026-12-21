@@ -11,13 +11,14 @@ import { SessionStatus } from "./status"
 
 /** Options for cancel. `cascade: false` interrupts only the session's own
  * runner: no descendant session is touched, and no background job is cancelled
- * — neither subagent jobs nor the session's own background shells. Abort (HTTP
- * session.abort, the TUI's double esc) uses this; stopping a subagent is
- * agent_stop's job and stopping a shell is shell_kill's. A job left running
- * this way reports back through the existing completion notices, and that
- * notice wakes the session for another turn — an aborted session with a live
- * shell or subagent can start running again on its own when the job finishes.
- * Teardown callers (agent_stop, session removal, workspace warp) keep the
+ * — neither subagent jobs nor the session's own background shells. The TUI's
+ * double esc (HTTP session.abort without `cascade`) uses this; stopping a
+ * subagent is agent_stop's job and stopping a shell is shell_kill's. A job left
+ * running this way reports back through the existing completion notices, and
+ * that notice wakes the session for another turn — an aborted session with a
+ * live shell or subagent can start running again on its own when the job
+ * finishes. Teardown callers (agent_stop, session removal, workspace warp, the
+ * fcode run agent-wait ceiling, ACP close/cancel, the TUI's /undo) keep the
  * default cascade, which cancels every running job whose owner is the session
  * or one of its descendants and then every runner in that tree. */
 export interface CancelOptions {

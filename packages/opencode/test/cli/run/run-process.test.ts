@@ -1367,6 +1367,12 @@ describe("opencode run waits for the agents it started", () => {
 
         expect(result.exitCode).not.toBe(0)
         expect(result.stderr).toContain("Gave up waiting for agents")
+        // That the abort behind this message cascades to the stuck child (the
+        // root is idle here, so an own-run-only abort would be a no-op and the
+        // child would leak) is asserted at the HTTP boundary in
+        // test/server/session-actions.test.ts: the child's run record itself
+        // cannot tell the two apart, since the process-exit finalizer closes a
+        // leaked one the same way.
       }),
     TEST_TIMEOUT_MS,
   )
