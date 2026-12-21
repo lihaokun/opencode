@@ -37,8 +37,8 @@ process.env["XDG_CONFIG_HOME"] = path.join(dir, "config")
 process.env["XDG_STATE_HOME"] = path.join(dir, "state")
 process.env["OPENCODE_MODELS_PATH"] = path.join(import.meta.dir, "tool", "fixtures", "models-api.json")
 process.env["OPENCODE_EXPERIMENTAL_EVENT_SYSTEM"] = "true"
-// The config loader installs @opencode-ai/plugin into every fresh config dir
-// (forkDetach, Arborist.reify). With npm's default audit on, metavuln-calculator
+// The config loader installs @opencode-ai/plugin into every config dir that holds
+// a plugin file (#67 gate; forkDetach, Arborist.reify). With npm's default audit on, metavuln-calculator
 // runs semver over every published version of @opencode-ai/plugin (~12k) on the
 // main thread: 60-90s on a cold CI cache, saturating this process AND every CLI
 // child that inherits the env (#117). Same fix as packages/core/test/preload.ts.

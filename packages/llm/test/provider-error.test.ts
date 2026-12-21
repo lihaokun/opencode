@@ -38,3 +38,10 @@ describe("provider error classification", () => {
     expect(messages.some(isContextOverflow)).toBe(false)
   })
 })
+
+test("a gateway input floor needs overflow context and is never a rate-limit signal", () => {
+  expect(isContextOverflow("Bad Request: request has at least 1,048,577 input tokens (max limit 1048576)")).toBe(true)
+  expect(isContextOverflow("context overflow: at least 1048577 input tokens")).toBe(true)
+  expect(isContextOverflow("must contain at least 1 input token")).toBe(false)
+  expect(isContextOverflow("rate limit: at least 1048577 input tokens exceeds limit")).toBe(false)
+})

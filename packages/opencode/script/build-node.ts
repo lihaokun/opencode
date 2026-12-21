@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { Script } from "@opencode-ai/script"
+import pluginPkg from "../../plugin/package.json"
 import path from "path"
 import { fileURLToPath } from "url"
 
@@ -22,6 +23,7 @@ await Bun.build({
   define: {
     OPENCODE_MODELS_DEV: generated.modelsData,
     OPENCODE_VERSION: `'${Script.version}'`,
+    OPENCODE_PLUGIN_SDK_VERSION: `'${pluginPkg.version}'`,
     OPENCODE_CHANNEL: `'${Script.channel}'`,
   },
   files: {

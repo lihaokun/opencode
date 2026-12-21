@@ -844,6 +844,15 @@ const layer: Layer.Layer<
             typeof p.metadata.markerID === "string"
           )
             p.metadata = { ...p.metadata, markerID: idMap.get(p.metadata.markerID) }
+          if (p.type === "compaction") {
+            delete p.exhausted
+            if (p.checkpoint) {
+              const head = idMap.get(p.checkpoint.head_end_message_id)
+              const last = idMap.get(p.checkpoint.last_message_id)
+              p.checkpoint =
+                head && last ? { ...p.checkpoint, head_end_message_id: head, last_message_id: last } : undefined
+            }
+          }
           if (p.type === "compaction" && p.request_user_id) p.request_user_id = idMap.get(p.request_user_id)
           if (p.type === "compaction" && p.protected_from) p.protected_from = idMap.get(p.protected_from)
           if (p.type === "compaction" && p.tail_start_id) {

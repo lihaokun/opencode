@@ -134,12 +134,26 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+function abortedVisible(msg: WithParts) {
+  return (
+    msg.info.role === "assistant" &&
+    AbortedError.isInstance(msg.info.error) &&
+    msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
+  )
+}
+
+export function assistantFailed(msg: WithParts) {
+  return msg.info.role === "assistant" && !msg.info.summary && Boolean(msg.info.error) && !abortedVisible(msg)
+}
+
 export function assistantVisible(msg: WithParts) {
   return (
     msg.info.role !== "assistant" ||
     !msg.info.error ||
-    (AbortedError.isInstance(msg.info.error) &&
-      msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning"))
+    abortedVisible(msg) ||
+    msg.parts.some(
+      (part) => part.type === "tool" && (part.state.status === "completed" || part.state.status === "error"),
+    )
   )
 }
 
@@ -261,6 +275,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
       if (!assistantVisible(msg)) continue
+      const toolOnly = assistantFailed(msg)
       const assistantMessage: UIMessage = {
         id: msg.info.id,
         role: "assistant",
@@ -277,11 +292,14 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       // here is the only safe replay point we have.
       // Use a single space so the separator survives replay without changing
       // the neighboring signed reasoning blocks.
-      const hasSignedReasoning = msg.parts.some((part) => {
-        if (part.type !== "reasoning") return false
-        return part.metadata?.anthropic?.signature != null
-      })
+      const hasSignedReasoning =
+        !toolOnly &&
+        msg.parts.some((part) => {
+          if (part.type !== "reasoning") return false
+          return part.metadata?.anthropic?.signature != null
+        })
       for (const part of msg.parts) {
+        if (toolOnly && part.type !== "tool") continue
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({

@@ -1,5 +1,8 @@
 # 摘要输入超限时逐档保留近期原文
 
+> 后续渐进分段恢复与失败回合治理见[渐进压缩方案](session-fix-compaction-progressive-recovery.md)。
+
+
 > 2026-11-20：本文保留当时的实现和验证。新摘要的持久化边界、超限用户原文与必保区预算见[保留条数方案](session-fix-summary-retained-count.md)。
 
 ## 1. 现象与复现

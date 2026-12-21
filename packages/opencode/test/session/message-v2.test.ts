@@ -1044,6 +1044,71 @@ describe("session.message-v2.toModelMessage", () => {
     expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([])
   })
 
+  for (const error of [
+    new SessionV1.OutputLengthError({}).toObject(),
+    new SessionV1.APIError({ message: "provider failed", isRetryable: false }).toObject(),
+  ]) {
+    test(`failed tools-only replay preserves calls and results for ${error.name}`, async () => {
+      const info = assistantInfo("msg_failed", "msg_user", error)
+      const details: SessionV1.Part[] = [
+        { ...basePart(info.id, "step"), type: "step-start" },
+        { ...basePart(info.id, "reason"), type: "reasoning", text: "failed reasoning", time: { start: 1, end: 2 } },
+        { ...basePart(info.id, "draft"), type: "text", text: "unfinished answer" },
+      ]
+      const tool = (callID: string, state: SessionV1.ToolPart["state"]): SessionV1.ToolPart => ({
+        ...basePart(info.id, callID),
+        type: "tool",
+        tool: "bash",
+        callID,
+        state,
+      })
+      const pending = tool("queued", { status: "pending", input: {}, raw: "" })
+      const running = tool("active", { status: "running", input: {}, time: { start: 1 } })
+      const completed = tool("done", {
+        status: "completed",
+        input: {},
+        title: "",
+        output: "done-marker",
+        metadata: {},
+        time: { start: 1, end: 2 },
+      })
+      const failed = tool("error", { status: "error", input: {}, error: "error-marker", time: { start: 1, end: 2 } })
+      for (const unfinished of [[], [pending], [running]]) {
+        const row = { info, parts: [...details, ...unfinished] }
+        expect(MessageV2.assistantVisible(row)).toBe(false)
+        expect(await MessageV2.toModelMessages([row], model)).toEqual([])
+      }
+      for (const settled of [completed, failed]) {
+        const row = { info, parts: [...details, settled, pending, running] }
+        expect(MessageV2.assistantFailed(row)).toBe(true)
+        expect(MessageV2.assistantVisible(row)).toBe(true)
+        const wire = await MessageV2.toModelMessages([row], model)
+        expect(wire.map((m) => m.role)).toEqual(["assistant", "tool"])
+        expect(wire[0]?.content).toMatchObject(
+          [settled, pending, running].map((p) => ({
+            type: "tool-call",
+            toolCallId: p.callID,
+            toolName: "bash",
+            input: {},
+          })),
+        )
+        expect(wire[1]?.content).toMatchObject(
+          [settled, pending, running].map((p) => ({
+            type: "tool-result",
+            toolCallId: p.callID,
+            toolName: "bash",
+            output:
+              p === settled
+                ? settled === completed
+                  ? { type: "text", value: "done-marker" }
+                  : { type: "error-text", value: "error-marker" }
+                : { type: "error-text", value: "[Tool execution was interrupted]" },
+          })),
+        )
+      }
+    })
+  }
+
   test("includes aborted assistant messages only when they have non-step-start/reasoning content", async () => {
     const assistantID1 = "m-assistant-1"
     const assistantID2 = "m-assistant-2"

@@ -1128,7 +1128,7 @@ it.effect("PBT: retainedFileVersions matches exact read/edit/write invalidation 
         "read_compacted" as const,
         "read_plugin_rewritten" as const,
         "read_user_role" as const,
-        "read_hidden_error_assistant" as const,
+        "read_completed_on_failed_assistant" as const,
         "edit" as const,
         "write" as const,
       ),
@@ -1176,15 +1176,15 @@ it.effect("PBT: retainedFileVersions matches exact read/edit/write invalidation 
           const truncated = op.kind === "read_truncated"
           const rewritten = op.kind === "read_plugin_rewritten"
           const userRole = op.kind === "read_user_role"
-          const hiddenErr = op.kind === "read_hidden_error_assistant"
-          if (!userRole && !hiddenErr && !compacted) {
-            if (op.kind === "read_full") expected.set(op.file, sha)
-            if (op.kind !== "read_full") expected.delete(op.file)
+          const failedAssistant = op.kind === "read_completed_on_failed_assistant"
+          if (!userRole && !compacted) {
+            expected.delete(op.file)
+            if (op.kind === "read_full" || failedAssistant) expected.set(op.file, sha)
           }
           messages.push({
             info: userRole
               ? { role: "user" }
-              : hiddenErr
+              : failedAssistant
                 ? { role: "assistant", finish: "error", error: { name: "UnknownError", data: { message: "x" } } }
                 : { role: "assistant" },
             parts: [
