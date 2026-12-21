@@ -105,6 +105,9 @@ messageMouseAction(input: { button: number; selectionText?: string | undefined }
 | 新增（渲染） | 确认文案含消息数与 `<leader>r`；超 7 天消息追加 snapshot 警告 | 已加: "confirm copy names the count..." + "stale messages add the snapshot warning..." |
 | 新增（纯函数，第二轮） | `revertConfirmMessage` stale / 非 stale 均不含 `..` | 已加: "no doubled period between the recover hint and the stale line" |
 | 新增（渲染，第二轮） | 活跃 revert 在 msg_3、选 msg_2 → 确认框显示 "2 messages"（非 "4"）；stale 场景帧不含 `..` | 已加: "an active revert hides the already-reverted tail from the count"；"stale messages..." 补 `not.toContain("..")` |
+| 回归（渲染，第三轮） | 确认框首焦点在 Cancel：选中 Revert → 回车 → 再回车 → 不调用 revert、对话框关闭 | 已加: "a second return on the confirm dialog cancels instead of reverting" |
+| 回归（渲染，第三轮） | 活跃 revert 边界消息的 Message Actions 菜单无 Revert 项 | 已加: "a message hidden by the active revert has no Revert action" |
+| 回归（渲染，第三轮） | 时间线只列可见 user 消息，不含边界及其后的隐藏尾部 | 已加: "the timeline lists only messages not hidden by the active revert" |
 
 **渲染测试实现备注**：真实事件经 `@opentui/solid` 的 `testRender` + `mockInput`（键盘驱动菜单）走真实 DialogSelect/DialogConfirm/keymap 链路；`createMockMouse` 对消息行的命中测试需要消息行渲染坐标（完整 app 级 harness），决策器的鼠标键语义已由纯函数层覆盖（button 来自同一个 `MouseEvent.button` 字段），故消息行的"左键不弹菜单"以决策器纯函数 + 右键分支渲染路径组合覆盖。revert 断言走真实 hey-api client（`SDKProvider` 注入 stub fetch），非直接 mock 组件依赖。
 
@@ -113,8 +116,10 @@ messageMouseAction(input: { button: number; selectionText?: string | undefined }
 | 文件 | 函数 / 行号 | 改动概述 | 状态（修复后回填） |
 |------|------------|---------|------------------|
 | `packages/tui/src/routes/session/message-mouse.ts`（新） | `messageMouseAction` | 纯函数决策器 | 已加: commit 本条 |
-| `packages/tui/src/routes/session/index.tsx` | `UserMessage` onMouseDown/onMouseUp | 接 MouseEvent → 决策器三分支（copy 走 `Selection.copy`）；第二轮：`import * as Selection` 改为 `import { Selection }`（AGENTS.md 禁星号导入） | 已改: commit 本条 + 第二轮 |
-| `packages/tui/src/routes/session/dialog-message.tsx` | options 数组 | 重排 Copy/Fork/Revert；Revert 加 DialogConfirm；新增 `revertConfirmMessage` + `revertedCount`（第一轮：含自身的 DB 删除集；第二轮：当前可见集，按活跃 revert 边界过滤） | 已改: commit 本条 + 第二轮 |
+| `packages/tui/src/routes/session/index.tsx` | `UserMessage` onMouseDown/onMouseUp → 第三轮改为路由级 `onMouseDown` + 行级 `onMouseUp` | 接 MouseEvent → 决策器三分支（copy 走 `Selection.copy`）；第二轮：`import * as Selection` 改为 `import { Selection }`（AGENTS.md 禁星号导入）；第三轮：copy-on-down 与 `rightPressCopied` 上移到 session 路由外层 box | 已改: commit 本条 + 第二轮 + 第三轮 |
+| `packages/tui/src/routes/session/dialog-message.tsx` | options 数组 | 重排 Copy/Fork/Revert；Revert 加 DialogConfirm；新增 `revertConfirmMessage` + `revertedCount`（第一轮：含自身的 DB 删除集；第二轮：当前可见集，按活跃 revert 边界过滤）；第三轮：Revert `disabled: hiddenByRevert()`、`initialActive: "cancel"`、先捕获 msg、await revert + error toast、redo 键名来自 `useCommandShortcut` | 已改: commit 本条 + 第二轮 + 第三轮 |
+| `packages/tui/src/routes/session/dialog-timeline.tsx` | options memo | 第三轮：按活跃 revert 边界过滤隐藏消息 | 已改: 第三轮 |
+| `packages/tui/src/ui/dialog-confirm.tsx` | `DialogConfirm` / `DialogConfirm.show` | 第三轮：`initialActive` prop；`show` 改 options 对象 `{ label, initialActive }` | 已改: 第三轮 |
 | `packages/tui/test/routes/message-mouse.test.ts`（新） | — | 纯函数用例（决策器 5 组 + 文案 3 态） | 已加: commit 本条 |
 | `packages/tui/test/cli/tui/dialog-message.test.tsx`（新） | — | 渲染用例 5 个（顺序/确认门/取消/文案/stale 警告） | 已加: commit 本条 |
 
@@ -157,6 +162,26 @@ Maintainer 第二轮 review 提出两条 P2，核实后均成立：
 2. **[P2] 已有活跃 revert 时确认框删除计数偏大** — `sync.data.message` 是 `session.messages()` 全量拉的，**不过滤** reverted 消息（`MessageV2.page` 无 revert 过滤），已 revert 的尾部仍在 store 里。`revertedCount = all.length - index` 会把用户已接受为"已撤回"的隐藏消息重复计入：历史 `[u1,a1,u2,a2,u3,a3]`、活跃 revert 在 u3、再选 u2 → 旧口径显示 4，用户视角只多撤了 u2/a2 两条。修复：计数前按 `compareMessageToRevert(msg, session.revert) < 0` 过滤出可见集再数。渲染用例：活跃 revert 在 msg_3、选 msg_2 → 断言 "2 messages"、非 "4"。
 
 口径决策记录（用户拍板，2026-12-02）：第一轮把口径从"之后的 user 数"改成"含自身的 DB 删除集"，理由是"必须匹配实际删除数"；第二轮按 maintainer 要求改成"当前可见集"，即**不再声称匹配 DB 删除集**——cleanup 确实会把已隐藏的尾部一并物理删除，但对话框叠在用户看到的会话之上，用户已接受那部分为撤回，再报大数会误导回滚范围。两种口径各有依据，以 maintainer 的为准。已知边角：选到恰好是活跃 revert 边界消息本身时（时间线仍能点到）显示 "1 message"，这是一次 no-op revert，无害，不特殊处理。代码注释同步改为说明可见集口径与原因。
+
+### Review 修复记录（第三轮，2026-12-21）
+
+Maintainer 第三轮 review 的 P1-3 / P1-5 / P1-6 与四条 P2，逐条核实后全部成立：
+
+1. **[P1-3] Confirm Revert 默认聚焦 confirm，连按两次 Enter 直接撤回** — `DialogConfirm` 硬编码 `active: "confirm"`。修复：`DialogConfirmProps` 增 `initialActive?: "confirm" | "cancel"`（默认 `"confirm"`，旧调用方不变），`DialogConfirm.show` 改收 options 对象 `{ label?, initialActive? }`（原第四个位置参数 `label` 迁入，唯一调用方 `app.tsx` 升级提示同步改）；Confirm Revert 传 `initialActive: "cancel"`。效果：选中 Revert 按回车打开确认框后，再按一次回车落在 Cancel——不可逆撤回不再被手抖连按触发。
+2. **[P2] `.then()` 里读已销毁 memo** — `DialogConfirm.show` 的 `dialog.replace` 先卸载 `DialogMessage` 再 resolve；`.then` 里读 `message()` 读的是已 dispose 的 memo。修复：`onSelect` 里先 `const msg = message()`，`.then` 调 `revert(dialog, msg)`；`revert` 签名改为 `(dialog, msg: Message)`。
+3. **[P2] revert 调用不 await、不检查 error** — `void sdk.client.session.revert(...)`：忙会话 409 时服务端什么都没做，对话框却无条件把被撤回文本覆盖进输入框草稿。修复：`await` + `if (result.error)` 以 `toast.error` 报错（`"message" in error ? error.message : "Could not revert the session"`——`SessionRevertError` 是四种 tag 的联合，`BadRequest` 只有 `_tag`），不覆盖草稿。
+4. **[P2] 硬编码 `<leader>r`** — 文案改为 `useCommandShortcut("session.redo")`（经 live keymap 读 `session.redo` 的注册 binding），`revertConfirmMessage` 入参增 `redo: string`，模板 `You can restore with ${redo} (or /redo)`。渲染 harness 相应注册 `session.redo` 层（否则 `getCommandBindings` 查不到、文案为空——探针帧实测 `restore with  (or /redo)`）。
+5. **[P1-5] 时间线能点到隐藏消息并弹出 "0 messages" 确认** — `DialogTimeline` 列全量 user 消息（含活跃 revert 边界及其后的隐藏尾部），`revertedCount` 在可见集里找不到所选 → 0。修复两层：`DialogTimeline` 按 `compareMessageToRevert(msg, boundary) >= 0` 过滤；`DialogMessage` 对 `hiddenByRevert()` 的消息把 Revert 项 `disabled`（`DialogSelect` 的 `filtered` 会滤掉 `disabled === true` 的项）——后者覆盖时间线之外的入口（消息行右键）。第二轮文档里"边界消息显示 1 message、无害"的边角描述**作废**：实际是 0 messages（可见集口径），且现在已不会出现。
+6. **[P2] 行外右键按下、行内松手同时触发复制与弹窗** — 原实现把 copy-on-down 挂在每个 `UserMessage` 行的 `onMouseDown`，只看得见**从本行开始**的按压；从行外/别行按下而在本行松开时，本行的 down 没发生、`rightPressCopied` 为 false，而外层的复制照跑（`copy` 分支在 up 侧还有一次），结果是既复制又弹菜单。修复：copy-on-down 与 `rightPressCopied` 搬到 session 路由外层 box 的 `onMouseDown`（看得见路由内每一次按压），`UserMessage` 只保留 `onMouseUp`；`message-mouse.ts` docstring 同步（"the session route's onMouseDown, which sees every press in the route"）。决策器纯函数语义不变，`message-mouse.test.ts` 不动。
+7. **[P1-6] `dialog-message.test.tsx` 卫生** — 9 处 `import * as` 违反 AGENTS.md → 改为 `Promise.all` + 解构动态 import（`dialog-prompt.test.tsx` 同型）；`tmpdir()` 未释放 → `await using tmp = await tmpdir()`；`onMount(() => off)` → `onCleanup(off)`；L275/L279 两次 `Date.now()` 跨毫秒可让 msg_1/msg_2 顺序翻转 → 固定 `T0`。
+
+第三轮补测试：`dialog-message.test.tsx` 新增 "a second return on the confirm dialog cancels instead of reverting"（falsify：去掉 `initialActive` 后该用例 RED）、"a message hidden by the active revert has no Revert action"（falsify：去掉 `disabled` 后 RED）、"the timeline lists only messages not hidden by the active revert"（falsify：去掉过滤后 RED）；既有 confirm 用例改为先 `ARROW_RIGHT` 再回车，cancel 用例改为 escape；"confirm copy names..." 断言 `restore with ctrl+x r (or /redo)`（默认 `<leader>` 解析为 ctrl+x）。
+
+实施备注（第三轮）：
+
+- **`DialogSelect` 的 `disabled` 是"过滤"不是"置灰"**：`filtered` memo 先 `filter((x) => x.disabled !== true)`，所以被 disabled 的 Revert 根本不出现在列表里——对"无意义动作"这是想要的（列表里只有 Copy/Fork），但也意味着不能用它做"可见但不可选"的 UI；后者需要别的方式。
+- **hidden-message 渲染用例不要提交 Copy**：harness 的 `sync.data.part` 默认 `{}`，Copy 的 onSelect 对 `sync.data.part[msg.id].reduce` 直接 TypeError——这是 stub 没给 parts，不是产品缺陷；该用例只断言菜单内容与 `revertCalls` 为空。
+- **P2 右键修复没有渲染级回归**：改动是把 handler 挂到另一层 box，`createMockMouse` 命中消息行需要 app 级 harness（见上文「渲染测试实现备注」）。决策器纯函数用例覆盖 `consumedByCopy` 语义，挂载点正确性靠 typecheck + 全量复跑；若后续要补渲染级回归，需要能驱动路由级 mouse down/up 事件的 harness。
 
 实施备注（第二轮）：
 

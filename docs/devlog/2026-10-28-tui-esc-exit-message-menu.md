@@ -69,6 +69,28 @@ Maintainer 第二轮 review 六条全部成立，另有两处 rebase 连带项�
 6. **`packages/tui` 的测试不在 CI 里**：`turbo.json` 只给 opencode/core/app/ui/session-ui/function 定义了 test 任务，`bun turbo test --filter='!opencode' --dry` 的任务图里没有 tui；TUI 改动只能靠本地 `cd packages/tui && bun test` 背书（本轮 284：280 pass / 4 skip / 0 fail）。给 CI 接上 tui 是独立的基础设施改动。
 7. **run-state 的两个时序用例在本机会抖**：`run-state.test.ts` 的 "publishes idle status before a queued writer…" 与 "re-arming runs the work twice…" 在纯 dev（无本 PR）上同样 1–3 次中超时，指纹是只有外层 5000ms 超时、没有内层 `Timed out waiting for`（#117 同型：主线程被占满、timer 迟到）；与本 PR 的 `cancel` 改动无关（用例不调 cancel），归因用「纯 dev 同样复现」而不是「重跑绿了」。
 
+## Review 第三轮修订（2026-12-21，rebase 到含 #82 / #123 的 dev）
+
+Maintainer 第三轮 review（6 P1 + 4 P2）逐条核实后全部成立，按用户拍板的决策实施：
+
+1. **[P1-1] HTTP abort 无条件 `cascade: false` 破坏 teardown 调用方**：`fcode run` 的 agent-wait 超时清理与 ACP `session/close` / `session/cancel` 都靠这个端点停掉卡住的子 agent，对已 idle 的根会话变成空操作。修法：`AbortQuery` 增 `cascade?: "true" | "false"`，handler 改 `cancel(sessionID, { cascade: query.cascade === true })`——默认 own-run-only（TUI esc 不变），teardown 调用方（`run.ts`、`acp/service.ts`、TUI `/undo`）显式 `cascade: "true"`。SDK v2 重新生成；HTTP 级回归（idle 根 + 子会话 agent job：无参 → `running`，`?cascade=true` → `cancelled`），falsify 过。
+2. **[P1-4] 后台完成通知结算活跃 revert**：esc 留活的后台 shell / 子 agent 在用户 revert 之后结束，通知经 `prompt()` 入口触发 `revert.cleanup()`，无声删掉被撤回消息、`/redo` 失效。修法：`prompt` / `deliverAsync` 增 `overRevert: "defer"`——活跃 revert 时只持久化通知、不 cleanup、不 run；`shell.ts` Step P7 与 `reportRunEnd` 传 defer，用户主动投递（HTTP `promptAsync` / `agentMessage`）不传。回归 + falsify 过。
+3. **[P1-2] `app_exit` 内联 `cmd` 破坏 palette 脚注与 which-key 分组**：keymap 只把字符串 command 的 binding 关联到命令。修法：binding 恢复 `gather("app_exit", ["app.exit"])`，门控搬进 `app.exit` run，`ctx.event.name === "command"`（keymap 合成命令事件，无物理键同名）区分 programmatic dispatch 与按键；toast 键名取 `getCommandBindings({visibility:"registered"})` 中尾键匹配事件的序列。palette 脚注 / which-key 元数据 / 真实 ctrl+c 三个新用例，falsify 过。
+4. **[P1-3] Confirm Revert 默认聚焦 confirm**：`DialogConfirm` 增 `initialActive`（默认 confirm），Revert 传 `"cancel"`——连按两次回车落在 Cancel。
+5. **[P1-5] 时间线能选到隐藏消息并弹 "0 messages"**：`DialogTimeline` 按 revert 边界过滤；`DialogMessage` 对隐藏消息把 Revert `disabled`（`DialogSelect` 滤掉 disabled 项）。
+6. **[P1-6] 测试卫生**：星号导入 → 解构动态 import；`await using tmpdir()`；`onCleanup(off)`；固定时间戳 `T0`。
+7. **P2 四条**：先捕获 msg 再 `DialogConfirm.show`（`.then` 里读已销毁 memo）；`await` revert + 409 toast（不覆盖草稿）；`useCommandShortcut("session.redo")` 替代硬编码 `<leader>r`；右键 copy-on-down 上移到路由级 `onMouseDown`（行外按下、行内松开不再既复制又弹菜单）。另补真实 ctrl+c 按键用例（原用例按的是 ctrl+d）。
+
+### 踩坑与经验（第三轮）
+
+1. **改 HTTP handler 的调用面要枚举全部 SDK 调用方**：第二轮只看 TUI esc 一个消费者就把 handler 写成无条件 `cascade: false`，漏了 `run.ts` 与 ACP 两个 teardown 调用方——它们正是 PR #60 加级联时要保护的对象。改端点语义前 grep `client.session.abort(` 全集，按"这个调用方是打断还是 teardown"逐个归类。
+2. **`@opentui/keymap` 的 binding→command 关联只认字符串 `cmd`**：`getRegisteredBindingsByCommand` / `collectCommandBindings` / `createActiveBinding` / `materializeActiveKey` 五处 `typeof binding.command !== "string"` 即跳过——palette 脚注、which-key 分组/标题都从这里读。要"按键入口与命令入口不同行为"，把判别放进命令 run（`ctx.event.name === "command"` 是 keymap 合成事件的固定名，物理键解析器不产生它），不要改 binding 的 `cmd` 类型。
+3. **`createKeyMatcher(stroke)(event)` 可以直接拿 KeyEvent 匹配 KeySequencePart**：两者经同一个 `normalizeKeyStroke` → `key:<name>:<ctrl>:<shift>:<meta>:<super>:<hyper>` id。
+4. **palette 渲染测试的焦点坑**：`DialogSelect` 的 filter `<input>` 在 `ref` 里 `setTimeout(focus, 1)`；`dispatchCommand` 后立刻 `typeText` 打进空气，要先轮询 `renderer.currentFocusedEditor`。
+5. **`DialogSelect` 的 `disabled` 是过滤不是置灰**：被 disabled 的项不进列表。
+6. **又踩了一次 `git checkout -- <file>` 做 falsify 还原**：未提交的 P1-2 改动被整体抹掉，靠 python 编辑脚本重做。falsify 用备份文件（`cp x /tmp/x && ... && cp /tmp/x x`），不用 git。
+7. **falsify 的"连带 RED"要能解释**：把 binding 改内联后 toast 三用例也 RED（没人再跑门控）——每个 RED 都要能指到机制，否则分不清是用例有效还是夹具崩了。
+
 ## 度量
 
 | 指标           | 数值                   |
@@ -81,6 +103,20 @@ Maintainer 第二轮 review 六条全部成立，另有两处 rebase 连带项�
 | 测试通过率     | 第一轮：tui 271/271。第二轮（rebase 后）：tui 284（280 pass / 4 skip / 0 fail）；opencode `prompt.test.ts` cascade 用例 2/2、`lifecycle.test.ts` 32/32、`run-state.test.ts` 3/3（全量文件存在与本改动无关的既有 flake，见下） |
 | 发现 bug 数    | 2（fixture 缺端点、SDKProvider fetch 缺省发真实请求）——均为测试基建问题，非产品缺陷 |
 | 修复 bug 数    | 2（测试基建）+ 第二轮 4（产品：leader-q toast、双句号、revert 计数、cascade 语义收口） |
-| 迭代轮次       | 设计 1 轮；实现 3 轮；#69 渲染测试调试 2 轮；review 修复 3 轮（10-29 review、11-06 自审、12-02 第二轮 review） |
+| 迭代轮次       | 设计 1 轮；实现 3 轮；#69 渲染测试调试 2 轮；review 修复 4 轮（10-29 review、11-06 自审、12-02 第二轮 review、12-21 第三轮 review） |
+
+第三轮增量（相对第二轮 head `ffbd9c27f6`）：
+
+| 指标           | 数值                   |
+| -------------- | ---------------------- |
+| 新增代码行数   | 664（产品 300，测试 364；`git diff --numstat ed660824ae..<head>`，相对第二轮末 commit） |
+| 修改代码行数   | 行内改动计入新增/删除两列 |
+| 删除代码行数   | 225（产品 165，测试 60） |
+| 涉及文件数     | 23（产品 16 含 SDK 生成 2，测试 5）+ docs 5 |
+| 新增测试用例数 | +9（HTTP abort cascade 2、deferred notice 1、palette 1、which-key 1、ctrl+c 1、cancel-first 1、hidden-message 1、timeline 1）；另 3 条既有用例改语义（confirm 先右移、cancel 改 escape、ctrl+d 用例改名） |
+| 测试通过率     | tui 全量 291/291（54 files）；opencode 定向：`session-actions` 4/4、`prompt` deferred notice 1/1 + cascade 2/2、`run-process`、`acp lifecycle`、`revert-compact`、`shell-background` 见下；`bun run typecheck` 30/30 |
+| 发现 bug 数    | 10（review 指出的 6 P1 + 4 P2，全部核实成立）+ 2 处实施中自查（`useCommandShortcut` 在未注册 `session.redo` 的 harness 里为空串；`SessionRevertError` 联合的 `BadRequest` 无 `message` 字段） |
+| 修复 bug 数    | 10 + 2 |
+| 迭代轮次       | 第三轮：分析 1、实施 6 步（P1-1 → P1-4 → P1-2 → P1-3 → P1-5 → P1-6/P2）、文档 1 |
 
 > flake 说明：`packages/opencode/test/session/prompt.test.ts` 全量跑在本机偶发 5s 超时（三轮分别 7/6/2 个），失败集合在干净 dev 基线（独立 worktree）同样出现且两轮间不重叠；所有失败用例在分支上隔离单测连跑 5 次全绿。判定为共享机负载型既有 flake，与本分支改动无关，未在本分支内修。

@@ -83,6 +83,27 @@ Maintainer 指出 `<leader>q` 首按 toast 显示 `Press q again to exit`：`str
 
 补测试：`app-lifecycle.test.tsx` 抽出 `mountApp()` harness（三个 app 级用例共用），新增 "leader q names the whole sequence in the exit toast"——真实 keymap 驱动 ctrl+x（断言尚无 toast）、q（断言 `Press ctrl+x q again to exit`、非 `Press q again`、renderer 存活），窗口内再按 ctrl+x q 退出。
 
+### 修订（review 第三轮，2026-12-21）：绑定恢复字符串命令，门控搬回命令 run，以事件区分入口
+
+Maintainer 指出第二轮把 `app_exit` 的 `cmd` 改成内联函数有两处代价：`@opentui/keymap` 只在 `typeof binding.command === "string"` 时把注册 binding 关联到命令，改内联后 (a) Command Palette 的 "Exit the app" 行丢掉 `ctrl+c, ctrl+d, ctrl+x q` 快捷键脚注，which-key 里这三个键丢掉 "System" 分组与标题、掉进 "Other"；(b) `parseKeySequence(key)` 绕过了 `registerKeyAliases` 等注册期 expander（且逗号拆分是我们手写的而非 keymap 的 `commaBindingExpander`）。
+
+第三轮方案（与第二轮的差别只在"门控住在哪、toast 的键名从哪来"）：
+
+1. **绑定恢复 `gather("app_exit", ["app.exit"])`，`cmd` 保持字符串 `"app.exit"`**——palette/which-key 的 binding→command 关联由此恢复（它们读 `getCommandBindings({visibility:"registered"})` / `getActiveKeys({includeMetadata:true})`，都只认字符串 command）。
+2. **门控搬进 `app.exit` 的 `run(ctx)`**，用 `ctx.event.name === "command"` 区分两类入口：keymap 的合成命令事件 `createSyntheticCommandEvent()` 固定 `name: "command"`，而 opentui 的按键解析器从不产生这个名字（已逐表核对：kitty special keys、CSI `keyName`、`tildeKeyMap`、`functionalKeyMap`、ctrl 键名、单字符键——无 "command"），所以 `dispatchCommand`/`runCommand`/palette/slash/plugin `command.execute` 一律 immediate exit；真实按键（含 `<leader>q` 的尾键 q）走 `confirmExit`。这取代了第二轮"binding 层内联 cmd"的入口划分，划分依据从"代码住在哪个回调"变成"事件是否物理按键"。
+3. **toast 键名取自注册 binding**：`exitSequenceLabel(keymap, event, config)` 用 `keymap.getCommandBindings({visibility:"registered", commands:["app.exit"]})` 拿到注册序列（已按注册期 expander 展开、`<leader>` 解析成 token），用 `keymap.createKeyMatcher(last.stroke)(event)` 匹配**尾键等于当前事件**的那一条，再 `formatKeySequence(binding.sequence, tuiConfig)`。不再手写逗号拆分、不再 `parseKeySequence`。`createKeyMatcher` 比较的是 `key:<name>:<ctrl>:<shift>:<meta>:<super>:<hyper>` 归一化 match id，KeyEvent 与 KeySequencePart 同一归一化，所以 ctrl+x 之后的事件（裸 q）匹配 `<leader>q` 这条 binding，而 ctrl+c 事件匹配 `ctrl+c` 那条。
+4. `FormatConfig` 从 `keymap.tsx` 导出（`exitSequenceLabel` 的参数类型）。
+
+**判据核对（为什么 `event.name === "command"` 可当判据）**：`@opentui/keymap/opentui` 的 `createOpenTuiKeymapHost` 在 `createCommandEvent()` 里返回 `new KeyEvent({ name: "command", ctrl:false, ..., sequence:"", source:"raw" })`；`executeProgrammaticCommand`（`dispatchCommand`/`runCommand` 的共同实现）在没有显式 `event` 入参时用它。物理按键侧：`@opentui/core` 的按键解析产出的名字集合里没有 `command`（见上）。反向风险只有一个——用户把某键绑定写成字面量 `"command"`：`defaultBindingParser` 要求键名可被解析为已知键或单字符，`"command"` 不是键名，注册即报错，不会静默匹配。
+
+**效果**：palette 行恢复 `ctrl+c, ctrl+d, ctrl+x q` 脚注；which-key 的 ctrl+c / ctrl+d 条目恢复 title "Exit the app"、category "System"（`<leader>` 续键节点是 `continues` 条目、无 command，不变）；toast 文案三键各自正确；`/exit`、palette 选择、`tui.command.execute` 仍然单次即退。
+
+补测试（`app-lifecycle.test.tsx`）：
+- "the command palette lists the exit keys against Exit the app"：真实 palette（`dispatchCommand("command.palette.show")`，等 filter 输入框 1ms timer 聚焦后 `mockInput.typeText("exit")`），断言帧含 `ctrl+c, ctrl+d, ctrl+x q`。
+- "which-key groups the exit keys under System with their title"：`getActiveKeys({includeMetadata:true})` 过滤 `command === "app.exit"`，恰两条（ctrl+c、ctrl+d），每条 `commandAttrs.title === "Exit the app"`、`category === "System"`。
+- "a real ctrl+c press only warns and names ctrl+c"：真实 ctrl+c 首按 toast `Press ctrl+c again to exit`（且不是 `Press ctrl+d again`）、renderer 存活，窗口内二按退出；原 ctrl+d 用例改名为 "a single ctrl+d key press only warns; the second inside the window exits"。
+- falsify：把 binding 临时改成内联 `cmd: () => {}` → palette / which-key 两用例 RED（toast 三用例也 RED，因为没人再跑门控）。
+
 ## 第五部分：正确性论证
 
 1. **根因消除**：命令 run 从单步改为两段式，"一次按键 = 一次退出"的映射不复存在；第二次确认才是退出动作的触发者。
@@ -100,6 +121,9 @@ Maintainer 指出 `<leader>q` 首按 toast 显示 `Press q again to exit`：`str
 | 新增 | `test/util/confirm-exit.test.ts`：首按 arm 不退；窗口内（boundary-1ms）二按 exit 并重置；恰在 boundary 重计不退；过窗重 arm；退出后陈旧序列不误退 | 已加: 5 用例，confirm-exit.test.ts |
 | 新增 | 按键入口双击：真实 ctrl+c 按键第一次只出 toast 不销毁 renderer（`waitForFrame` 断言 "Press ctrl+c again to exit"），窗口内第二次按键退出 | 已加: "a single ctrl+c key press only warns; the second inside the window exits"，经 `mockInput.pressKey` 驱动真实 keymap |
 | 新增（第二轮） | `<leader>q` 按键级：ctrl+x 后按 q，toast 必须是 `Press ctrl+x q again to exit`（非 `Press q again`），首按不销毁 renderer，窗口内第二次退出 | 已加: "leader q names the whole sequence in the exit toast" |
+| 新增（第三轮） | palette 脚注：真实 palette 过滤 "exit"，"Exit the app" 行含 `ctrl+c, ctrl+d, ctrl+x q` | 已加: "the command palette lists the exit keys against Exit the app" |
+| 新增（第三轮） | which-key 元数据：`getActiveKeys` 中 command 为 `app.exit` 的键恰 2 条，title "Exit the app"、category "System" | 已加: "which-key groups the exit keys under System with their title" |
+| 新增（第三轮） | 真实 ctrl+c 按键：首按 toast `Press ctrl+c again to exit`（非 ctrl+d）、不退出，二按退出 | 已加: "a real ctrl+c press only warns and names ctrl+c"；原 ctrl+d 用例改名 |
 | ~~新增~~ | ~~非 TUI 入口回归：`/exit` slash 与 ctrl+d 同 run 共享计数~~ | 已作废 — 修订后命令入口直接退出、无计数；slash/ctrl+d 分属两个入口，共享计数的语义不再存在（见第四部分修订） |
 
 ## 第七部分：代码更新清单（计划）
@@ -107,7 +131,10 @@ Maintainer 指出 `<leader>q` 首按 toast 显示 `Press q again to exit`：`str
 | 文件 | 函数 / 行号 | 改动概述 | 状态（修复后回填） |
 |------|------------|---------|------------------|
 | `packages/tui/src/app.tsx` | `app.exit` run | ~~双击计数 + toast 提示 + 窗口重置~~ 修订：直接 `exit()`（显式入口无门控） | 已改: commit 本条 |
-| `packages/tui/src/app.tsx` | app_exit binding 层 | 修订新增：`gather("app_exit", ["app.exit"]).map(...)` 内联 `cmd` 处理器跑 `confirmExit` 状态机 + toast；第二轮：改为按逗号拆分每键一个 binding（`flatMap`），toast 用 `formatKeySequence(ctx.keymap.parseKeySequence(key), tuiConfig)` 替代 `stringifyKeyStroke(ctx.event)` | 已改: commit 本条 + 第二轮 |
+| `packages/tui/src/app.tsx` | app_exit binding 层 | 修订新增：`gather("app_exit", ["app.exit"]).map(...)` 内联 `cmd` 处理器跑 `confirmExit` 状态机 + toast；第二轮：改为按逗号拆分每键一个 binding（`flatMap`），toast 用 `formatKeySequence(ctx.keymap.parseKeySequence(key), tuiConfig)` 替代 `stringifyKeyStroke(ctx.event)`；**第三轮：整段撤回**，binding 回到 `gather("app_exit", ["app.exit"])`（字符串 cmd），门控与 toast 搬进 `app.exit` run | 已改: commit 本条 + 第二轮 + 第三轮 |
+| `packages/tui/src/app.tsx` | `app.exit` run | ~~直接 `exit()`~~ 第三轮：`ctx.event.name === "command"` → `exit()`；否则 `confirmExit` + toast（键名 `exitSequenceLabel`） | 已改: 第三轮 |
+| `packages/tui/src/app.tsx` | `exitSequenceLabel`（新，模块级函数） | 注册 binding 中尾键匹配事件的序列 → `formatKeySequence` | 已加: 第三轮 |
+| `packages/tui/src/keymap.tsx` | `FormatConfig` | 改为 `export type`（`exitSequenceLabel` 参数类型） | 已改: 第三轮 |
 | `packages/tui/src/app.tsx` | App 组件体（LL411-412） | `exitConfirm` signal + onCleanup 重置 | 已改: commit 本条 |
 | `packages/tui/src/util/confirm-exit.ts`（新） | `confirmExit` 纯函数 | 双击状态机（注入时钟），供 binding cmd 处理器与单测共用；第二轮删除未使用的 `"reset"` 决策类型成员 | 已加: commit 本条 + 第二轮 |
 | `packages/tui/test/app-lifecycle.test.tsx` | 既有用例 + 新增按键用例 | epilogue 用例改单 dispatch；新增真实 ctrl+c 双击用例；fixture 补 `/session/dummy`、`/part`、`/config/providers`、`/provider` 端点 | 已改: commit 本条 |
@@ -132,6 +159,14 @@ Maintainer 指出 `<leader>q` 首按 toast 显示 `Press q again to exit`：`str
 - **二次按键前等待 toast**：按键断言用 `waitForFrame(frame => frame.includes("Press ctrl+c again to exit"))` 替代固定 `renderOnce()`，既验证了首次按键的可见效果（提示真的渲染出来），又保证第二次按键落在 keymap 状态稳定之后。
 - **toast 按键名（自审轮补充；第二轮已被取代）**：`app_exit` 绑定 ctrl+c / ctrl+d / `<leader>q` 三个键，硬编码 "Press ctrl+c again" 会在用户按 ctrl+d 或 `<leader>q` 时指错键。自审轮用 `stringifyKeyStroke(ctx.event)` 格式化尾键——对 ctrl+c / ctrl+d 正确，但 `<leader>q` 只能看到尾键 `q`（第二轮 review 指出），现已改为拆分 binding + `formatKeySequence(ctx.keymap.parseKeySequence(key))`，见上方「修订（review 第二轮）」。
 - 回归验证：`packages/tui` 全量 281 tests（53 files）0 fail；typecheck 通过。
+
+### 实施记录（review 第三轮）
+
+- **先读库再设计**：`getRegisteredBindingsByCommand` / `collectCommandBindings` / `createActiveBinding` / `materializeActiveKey` 五处都是 `typeof binding.command !== "string"` 即跳过——这就是 palette 脚注与 which-key 元数据丢失的机制，不是"渲染层没读到"。
+- **`createKeyMatcher` 能直接吃 KeyEvent**：`getKeyMatchKey(input)` 对没有 `match`/`stroke` 字段的输入走 `createKeyMatch(normalizeKeyStroke(input))`，KeyEvent 的 `{name, ctrl, shift, meta, super?, hyper?}` 形状正好归一到与 `KeySequencePart.match` 相同的 `key:...` id。
+- **palette 用例的夹具坑**：`DialogSelect` 的 `<input>` 在 `ref` 回调里 `setTimeout(focus, 1)`，`dispatchCommand` 后立刻 `typeText` 会打进空气；`waitForFrame` 只等渲染、不等焦点，要先轮询 `renderer.currentFocusedEditor`。首版直接连按 `pressKey("e")…` 也无效——typed filter 走的是 `InputRenderable` 自己的 key 处理，`pressKey` 单键事件不进 input。
+- **不要在主工作区用 `git checkout -- <file>` 做 falsify 还原**：本轮一次 falsify 后 `git checkout -- src/app.tsx` 把未提交的 P1-2 改动一并抹掉（CLAUDE.md 已有此条，这次又踩），靠本文件上面的 python 编辑脚本重做。
+- 回归验证：`packages/tui` 全量 291 tests（54 files）0 fail；`bun run typecheck` 30/30。
 
 ### 实施记录（review 第二轮）
 

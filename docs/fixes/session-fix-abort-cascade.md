@@ -92,6 +92,31 @@ TUI 中主 agent 运行时按两次 esc（5 秒内）打断本轮 run，所有�
 
 **范围声明**：本修复只动 TUI/CLI 实际走过的 V1 链路（`SessionPrompt`）。`packages/core` 的 V2 `SessionRunner` 是平行 runtime，产品主路径零 V2 消费者（见 CLAUDE.md 已知限制），本issue 不涉 V2；若日后 app/serve 启用且发现同型级联，另行开单。
 
+### 修订（review 第三轮，2026-12-21）：HTTP abort 默认 own-run-only，`?cascade=true` 显式级联；后台通知不结算活跃 revert
+
+Maintainer 第三轮 review 的 P1-1 与 P1-4，核实后均成立：
+
+**P1-1**：第二轮把 HTTP abort handler 写成无条件 `{ cascade: false }`，但 `cli/cmd/run.ts` 的 agent-wait 超时清理（`rootIdle && working.size > 0` 分支）与 `acp/service.ts` 的 `abortBackingSession`（`session/close`、`session/cancel`）都调用这个端点做 **teardown**——对已 idle 的根会话 abort 变成空操作，卡住的子 agent 永远泄漏。
+
+修法（与 maintainer 建议一致）：`AbortQuery` 增 `cascade?: QueryBoolean`（wire 形式 `"true" | "false"`），handler 改为 `cancel(sessionID, { cascade: ctx.query.cascade === true })`——**默认 own-run-only**（TUI esc 的语义不变），teardown 调用方显式传 `cascade: "true"`：
+
+| 调用方 | 传参 | 理由 |
+|---|---|---|
+| TUI esc（`prompt/index.tsx` 双击） | 不传 | 打断本会话本轮；子 agent / 后台 shell 存活，完成通知会唤醒本会话 |
+| `cli/cmd/run.ts` agent-wait 超时清理 | `cascade: "true"` | 根已 idle、仅子 agent 在跑；不级联则子 agent 泄漏 |
+| `acp/service.ts` `abortBackingSession` | `cascade: "true"` | `session/close` / `session/cancel` 是 teardown |
+| TUI `/undo`（revert 前） | `cascade: "true"` | 用户在撤回整棵树的输出，先整树停 |
+
+SDK（`packages/sdk/js` v2）经 `bun ./script/build.ts` 重新生成，`SessionAbortData.query` 带 `cascade?: "true" | "false"`。`packages/client` 从 `@opencode-ai/protocol/api` 生成、legacy `src/gen` 冻结，均不受影响。
+
+HTTP 级回归（`test/server/session-actions.test.ts` "abort cascade"）：idle 根会话 + 子会话 + agent job 在跑；`POST /session/{root}/abort`（无参）→ job 仍 `running`；`?cascade=true` → job `cancelled`。falsify：把 handler 改回无条件 `false`，`?cascade=true` 用例 RED。`run.ts` 的卡死子 agent 用例保留，但 run-record 关闭不是判别性 oracle（进程退出 finalizer 同样关闭它），判别性断言在 HTTP 层。
+
+**P1-4**：esc 留活的后台任务在用户 Revert 之后完成时，完成通知经 `prompt()` 入口 → `revert.cleanup(session)` 在**无任何用户输入**的情况下物理删除被撤回消息并清除 revert 标记——用户依赖 `/redo` 恢复的消息永久消失。
+
+修法：`prompt()` / `deliverAsync` 增可选 `overRevert: "defer"`：会话有活跃 revert 时**跳过 cleanup、也跳过 loop**（只持久化通知消息，不触发模型请求）。`shell.ts` Step P7 与 `agent-management/lifecycle.ts` 的 `reportRunEnd` 两处后台通知投递都传 `overRevert: "defer"`；HTTP `promptAsync` 与 `agentMessage`（用户主动投递）不传，行为不变。被推迟的通知在用户下一次主动 prompt（或 `/redo` 后）时随 cleanup 一起被清掉——与被撤回的消息同一命运，这正是"撤回"的语义。
+
+回归（`test/session/prompt.test.ts` "a deferred notice over an active revert neither cleans up nor runs"）：seed 两轮对话 → `revert.revert` → `deliverAsync(..., { overRevert: "defer" })` → 消息数 4→5、revert 标记仍在、`llm.calls === 0`；随后真实 `prompt.prompt` → 标记清除、被撤回的一对消息删除、`calls > 0`。falsify：去掉 `deferred` 分支，用例在「标记仍在」处 RED。
+
 ## 第五部分：正确性论证
 
 1. **根因消除**：级联的唯一来源是 `run-state.ts:82` 的无条件 `cancelBackgroundJobs`；abort 路径跳过它后，扩散链不复存在。子 job 的取消只剩显式入口（`agent_stop` 逐成员、`remove` 逐层递归、job 自身完成/失败），语义各自成立。
@@ -116,6 +141,8 @@ TUI 中主 agent 运行时按两次 esc（5 秒内）打断本轮 run，所有�
 | 新增 | 同上但默认参（不传 options）→ 两个 job 都被 `cancelled`（级联默认保持，锁 teardown 语义不回退） | 已加（第二轮扩展为双 job） |
 | 新增 | `lifecycle.stop` 整树级联负例：既有 "cancels the whole subtree" 断言不修改、保持绿 | 已复跑：rebase 后 32/32 绿 |
 | 新增 | abort 后子 delegation 完成仍回填父会话（经 lifecycle.create 真实 delegation：abort 父 runner → 放行子 job → 父收到 `Agent completed` 通知消息） | 未加：第一轮以 tmux 真实模型端测覆盖（子跑满 120s 后结果回填父会话），进程内用例留待后续 |
+| 回归（第三轮，HTTP） | `POST /session/{idle root}/abort` 无参 → 子 agent job 仍 `running`；`?cascade=true` → `cancelled` | 已加: `test/server/session-actions.test.ts` "abort cascade" 两用例 |
+| 回归（第三轮，P1-4） | 活跃 revert 上的后台通知（`overRevert: "defer"`）：不 cleanup、不 run、标记保留；下一次真实 prompt 正常 cleanup + 运行 | 已加: `test/session/prompt.test.ts` "a deferred notice over an active revert neither cleans up nor runs" |
 
 ## 第七部分：代码更新清单（计划）
 
@@ -123,7 +150,15 @@ TUI 中主 agent 运行时按两次 esc（5 秒内）打断本轮 run，所有�
 |------|------------|---------|------------------|
 | `packages/opencode/src/session/run-state.ts` | `cancel` | 第二轮按 dev 新结构重写：`stopRoot` 前置，`cascade === false` 时短路返回；默认路径不动；`CancelOptions` docstring 改为「只中断本会话 runner」并写明 shell 唤醒后果 | 已改 |
 | `packages/opencode/src/session/prompt.ts` | `Interface.cancel` + `cancel` | 签名加可选参数并透传 | 已改 |
-| `packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts` | `abort` | 传 `{ cascade: false }` | 已改 |
+| `packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts` | `abort` | 第二轮：传 `{ cascade: false }`；第三轮：改为 `{ cascade: ctx.query.cascade === true }` + `AbortQuery.cascade` | 已改（第三轮） |
+| `packages/opencode/src/server/routes/instance/httpapi/groups/session.ts` | `AbortQuery` | 第三轮：增 `cascade: Schema.optional(QueryBoolean)` | 已改（第三轮） |
+| `packages/opencode/src/cli/cmd/run.ts` | agent-wait 超时清理 | 第三轮：`abort({ sessionID, cascade: "true" })` | 已改（第三轮） |
+| `packages/opencode/src/acp/service.ts` | `abortBackingSession` | 第三轮：`cascade: "true"` | 已改（第三轮） |
+| `packages/tui/src/routes/session/index.tsx` | `/undo` 命令 | 第三轮：revert 前 `abort({ cascade: "true" })` | 已改（第三轮） |
+| `packages/sdk/js/src/v2/gen/{sdk,types}.gen.ts` | `session.abort` 参数 | 第三轮：重新生成，带 `cascade` | 已改（第三轮） |
+| `packages/opencode/src/session/prompt.ts` | `prompt` / `deliverAsync` | 第三轮：`options.overRevert === "defer" && session.revert !== undefined` → 跳过 cleanup 与 loop；`reportRunEnd` 传 defer | 已改（第三轮） |
+| `packages/opencode/src/agent-management/schema.ts` | `AgentPromptOps.deliverAsync` | 第三轮：options 类型增 `overRevert` | 已改（第三轮） |
+| `packages/opencode/src/tool/shell.ts` | Step P7 `deliverAsync` | 第三轮：`{ identity: "current", overRevert: "defer" }` | 已改（第三轮） |
 | `packages/opencode/test/session/prompt.test.ts` | 新用例 | 第六部分回归 + 默认级联两条，均含 shell job | 已改 |
 | `packages/opencode/src/tool/shell.ts` | `backgroundRun` metadata 注释 | 「a stopped session is never woken」对 abort 路径不再成立，注明 abort 是例外 | 已改（第二轮） |
 
@@ -133,3 +168,4 @@ TUI 中主 agent 运行时按两次 esc（5 秒内）打断本轮 run，所有�
 |---------|---------|------------------|
 | `docs/devlog/2026-10-28-tui-esc-exit-message-menu.md` | 三合一修复 devlog（含度量段） | 已加；第二轮追加「review 第二轮修订」节 |
 | 无契约文档涉及 — `SessionRunState.cancel` / `SessionPrompt.cancel` 的旧签名行为（无条件级联）未见任何 design/spec 文档声明；新增可选参数为纯扩展。`bgshell-1` 子计划（PR #60）的 Step P9 注释描述的是默认路径，abort 的 `cascade: false` 是其显式例外，已在该子计划的 expectations 中核对不受影响。 | 已核对 |
+| `docs/audits/bgshell-1-background-exec/expectations.md` P9 行 | 第三轮：TUI esc 改为「不传 cascade（默认 own-run-only）」；teardown 调用方（run.ts / ACP / `/undo`）显式 `?cascade=true`；后台通知 `overRevert: "defer"` 不结算活跃 revert | 待改（本轮文档 commit） |
