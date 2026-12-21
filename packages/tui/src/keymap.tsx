@@ -41,7 +41,7 @@ type BindingLookup = {
   get(command: string): readonly Binding<Renderable, KeyEvent>[]
   gather(name: string, commands: readonly string[]): readonly Binding<Renderable, KeyEvent>[]
 }
-type FormatConfig = { keybinds: BindingLookup }
+export type FormatConfig = { keybinds: BindingLookup }
 type ResolvedKeymapConfig = FormatConfig & { leader_timeout: number }
 
 const modeStacks = new WeakMap<OpenTuiKeymap, OpencodeModeStack>()

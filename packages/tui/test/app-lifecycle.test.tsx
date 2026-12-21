@@ -228,7 +228,16 @@ async function mountApp(width = 80) {
   }
 }
 
-test("a single ctrl+c key press only warns; the second inside the window exits", async () => {
+async function waitFocused(setup: Awaited<ReturnType<typeof createTestRenderer>>) {
+  for (let i = 0; i < 50; i++) {
+    if (setup.renderer.currentFocusedEditor) return
+    await Bun.sleep(20)
+    await setup.renderOnce()
+  }
+  throw new Error("palette filter input never focused")
+}
+
+test("a single ctrl+d key press only warns; the second inside the window exits", async () => {
   const app = await mountApp()
   const setup = app.setup
   try {
@@ -245,6 +254,68 @@ test("a single ctrl+c key press only warns; the second inside the window exits",
 
     setup.mockInput.pressKey("d", { ctrl: true })
     await app.task
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("a real ctrl+c press only warns and names ctrl+c", async () => {
+  // Review of PR #88 (round 3): the other key tests drive ctrl+d and the
+  // leader sequence; this one presses the actual ctrl+c so the primary exit
+  // key has its own coverage — and the toast must name it, not the ctrl+d
+  // binding that shares the command.
+  const app = await mountApp()
+  const setup = app.setup
+  try {
+    setup.mockInput.pressKey("c", { ctrl: true })
+    await setup.waitForFrame((frame) => frame.includes("Press ctrl+c again to exit"))
+    expect(setup.renderer.isDestroyed).toBe(false)
+    expect(setup.captureCharFrame()).not.toContain("Press ctrl+d again")
+
+    setup.mockInput.pressKey("c", { ctrl: true })
+    await app.task
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("the command palette lists the exit keys against Exit the app", async () => {
+  // Review of PR #88 (round 3): the exit binding used to be an inline
+  // function, which the keymap does not associate with a command — the
+  // palette row lost its "ctrl+c, ctrl+d, ctrl+x q" footer and which-key its
+  // "System" group and title. The footer is rendered from the registered
+  // string-command binding, so read it back through the real palette.
+  const app = await mountApp(100)
+  const setup = app.setup
+  try {
+    app.api()?.keymap.dispatchCommand("command.palette.show")
+    await setup.renderOnce()
+    // The palette's filter input focuses on a 1ms timer.
+    await setup.waitForFrame((frame) => frame.includes("Commands"))
+    await waitFocused(setup)
+    await setup.mockInput.typeText("exit")
+    await setup.waitForFrame((frame) => frame.includes("Exit the app"))
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain("ctrl+c, ctrl+d, ctrl+x q")
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("which-key groups the exit keys under System with their title", async () => {
+  // Same regression as the palette footer, read from the active-key metadata
+  // which-key renders its label and group from.
+  const app = await mountApp()
+  try {
+    const keys = app
+      .api()
+      ?.keymap.getActiveKeys({ includeMetadata: true })
+      .filter((key) => key.command === "app.exit")
+    expect(keys?.length).toBe(2)
+    for (const key of keys ?? []) {
+      expect(key.commandAttrs?.title).toBe("Exit the app")
+      expect(key.commandAttrs?.category).toBe("System")
+    }
   } finally {
     await app.dispose()
   }

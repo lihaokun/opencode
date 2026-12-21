@@ -77,6 +77,7 @@ import {
   OpencodeKeymapProvider,
   formatKeySequence,
   registerOpencodeKeymap,
+  type FormatConfig,
   useBindings,
   useOpencodeKeymap,
 } from "./keymap"
@@ -167,6 +168,21 @@ function errorMessage(error: unknown) {
     return error.data.message
   }
   return error instanceof Error ? error.message : String(error)
+}
+
+/** The key sequence that fired `command`, formatted for the exit toast. The
+ * event a binding hands its command is only the last key of a sequence (for
+ * `<leader>q` it is the bare `q`, which on its own only types into the
+ * prompt), so the label comes from the registered binding instead: the one
+ * whose last stroke matches the event. Returns "" when no registered binding
+ * ends in that key. */
+function exitSequenceLabel(keymap: CommandContext["keymap"], event: CommandContext["event"], config: FormatConfig) {
+  const bindings = keymap.getCommandBindings({ visibility: "registered", commands: ["app.exit"] }).get("app.exit")
+  const binding = bindings?.find((binding) => {
+    const last = binding.sequence.at(-1)
+    return last !== undefined && keymap.createKeyMatcher(last.stroke)(event)
+  })
+  return formatKeySequence(binding?.sequence, config)
 }
 
 function isVersionGreater(left: string, right: string) {
@@ -836,14 +852,32 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         title: "Exit the app",
         slashName: "exit",
         slashAliases: ["quit", "q"],
-        run: () => {
-          // Typing a full slash command is an explicit exit intent — no
-          // mispress to guard against — so it exits immediately. The
-          // two-press guard lives on the keymap binding below, which is the
-          // only place a stray ctrl+c can come from.
-          exit()
-        },
         category: "System",
+        run: (ctx: CommandContext) => {
+          // Two kinds of entry reach this command. A key press (ctrl+c,
+          // ctrl+d, <leader>q — the app_exit binding below) can be a
+          // mispress, so it goes through the two-press guard. Programmatic
+          // dispatch — the /exit slash command, the palette, a plugin's
+          // command.execute event — is an explicit intent and exits at once.
+          // The keymap's synthetic command event has name "command", which
+          // no physical key produces (opentui's key parser never emits it),
+          // so that is the discriminator.
+          if (ctx.event.name === "command") {
+            exit()
+            return
+          }
+          const decision = confirmExit(exitConfirm(), Date.now(), EXIT_CONFIRM_WINDOW_MS)
+          setExitConfirm(decision.next)
+          if (decision.decision === "exit") {
+            exit()
+            return
+          }
+          toast.show({
+            variant: "info",
+            message: `Press ${exitSequenceLabel(ctx.keymap, ctx.event, tuiConfig)} again to exit`,
+            duration: EXIT_CONFIRM_WINDOW_MS,
+          })
+        },
       },
       {
         name: "app.debug",
@@ -992,41 +1026,15 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
       if (!current?.focused) return true
       return current.current.input === ""
     },
-    // The two-press guard belongs to the key binding only (ctrl+c, ctrl+d,
-    // <leader>q): that is where a mispress can happen. Explicit entry points
-    // — the /exit slash command, dispatching app.exit — call the command
-    // run above, which exits immediately.
-    //
-    // gather() returns "ctrl+c,ctrl+d,<leader>q" as a single binding whose key
-    // is still the whole comma-separated string (the keymap splits it into
-    // one compiled binding per key at registration). The toast has to name
-    // the key that actually fired, so the split happens here instead and each
-    // key gets its own closure.
-    bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]).flatMap((binding) => {
-      const keys = typeof binding.key === "string" ? binding.key.split(",").map((key) => key.trim()) : [binding.key]
-      return keys.map((key) => ({
-        ...binding,
-        key,
-        cmd: (ctx: CommandContext) => {
-          const decision = confirmExit(exitConfirm(), Date.now(), EXIT_CONFIRM_WINDOW_MS)
-          setExitConfirm(decision.next)
-          if (decision.decision === "exit") {
-            exit()
-            return
-          }
-          toast.show({
-            variant: "info",
-            // Name the key that was actually pressed, not ctx.event: for the
-            // leader binding ctx.event is only the trailing "q", which alone
-            // would not exit. parseKeySequence resolves the <leader> token
-            // through the live keymap, so a user override of the leader key
-            // is followed too.
-            message: `Press ${formatKeySequence(ctx.keymap.parseKeySequence(key), tuiConfig)} again to exit`,
-            duration: EXIT_CONFIRM_WINDOW_MS,
-          })
-        },
-      }))
-    }),
+    // The binding stays a string command on purpose: the keymap only
+    // associates registered bindings with a command when `cmd` is its name,
+    // and that association is what the command palette footer ("ctrl+c,
+    // ctrl+d, ctrl+x q" on "Exit the app") and the which-key "System" group
+    // and title are rendered from (review of PR #88). An inline function
+    // here would also drop the registered aliases/comma expansion for the
+    // toast. The two-press guard lives in the command's run, which can tell
+    // a key press from a programmatic dispatch by the event it is handed.
+    bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]),
   }))
 
   event.on("tui.command.execute", (evt, { workspace }) => {
