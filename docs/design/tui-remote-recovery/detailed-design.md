@@ -15,10 +15,10 @@
 
 | 边界 | 错误及传播 |
 | --- | --- |
-| SSE | EOF、异常、静默取消汇入同一清理路径。非主动取消的异常记日志；已停止的订阅不通知断线、不重试 |
+| SSE | EOF、异常、静默取消汇入同一清理路径。SDK 可将网络或 HTTP 错误转为流结束；只有传到 `connect` 且连接未取消的异常才由 TUI 记日志。已停止的订阅不通知断线、不重试 |
 | 恢复读取 | SDK 拒绝、无进展或非法历史响应转换为 `RecoveryError`。只重试尚有预算的读取，父级取消不再重试；总期限耗尽报告 `time limit` |
-| 快照提交 | 独立 `then` 提交，`allSettled` 等待全部分支。过期轮静默返回；当前轮取结果数组中首个拒绝，非预期原因统一显示 `refresh failed` |
-| 提交与核对 | 建会话失败提示用户。已接纳提交的拒绝转 `check`；查询失败或身份不符只得出 `unknown`。不把查询失败交给恢复读重试，也不重放提交 |
+| 快照提交 | 独立 `then` 提交，`allSettled` 等待全部分支。过期轮静默返回；当前轮先检查仍有效的会话失败，再检查全局分支的拒绝。非预期原因统一显示 `refresh failed` |
+| 提交与核对 | `session.create` 返回 `res.error` 时提示用户；若 Promise 直接拒绝，异常向调用方传播。已接纳的消息提交被拒绝时转 `check`；查询失败或身份不符只得出 `unknown`。不把查询失败交给恢复读重试，也不重放提交 |
 
 ## 4. 数据结构定义
 
@@ -27,9 +27,10 @@
 | 归属 | 字段 / 类型 | 身份、约束及寿命 |
 | --- | --- | --- |
 | EventStream | `stopped: boolean`、`connection: AbortController`、`delay: number`、`retry?: Timer` | 每个订阅闭包一份；停止不可逆。一次连接拥有一个静默定时器，重连等待与该连接读取不重叠 |
-| Recovery | `Options { signal, throwOnError: true, fetch? }`、`failures: Map<symbol, string>` | `Options` 仅限单次读取；每个逻辑读有独立 symbol，即使操作名相同也不能互删。成功或取消移除本项，耗尽项的原因保留至本轮结束 |
-| Sync | `repair?: AbortController`、`changes?: Set<string>` | 当前恢复轮独占。键为 `session`、会话 ID、`status:/todos:/diff:` 加会话 ID、请求 ID；各类业务 ID 有不同前缀。新轮替换，当前轮结算后停止收集 |
-| Sync | `hydratingSessions: Map<sessionID, tracker>`、`syncingSessions: Map<sessionID, Promise<void>>` | `tracker = { messages: Set<id>, parts: Set<id>, cancel: AbortController }`。每会话只认当前对象身份；删除会话或所属任务结束时移除 |
+| Recovery | `Options { signal, throwOnError: true, fetch? }`、`failures: Map<symbol, string>` | `Options` 仅限单次读取；每个逻辑读有独立 symbol。耗尽项通过会话取消信号上的一次性监听关联到自己的键，保留到会话删除或整轮结束 |
+| Sync | `repair?: { controller: AbortController, sessions: Map<sessionID, SessionRecovery> }` | 每轮独占。`SessionRecovery = { cancel: AbortController, failure?: { reason: unknown } }`，记录单会话取消句柄和结算失败；单次 `load` 结束后仍可失效 |
+| Sync | `changes?: Set<string>` | 键为 `session`、会话 ID、`status:/todos:/diff:` 加会话 ID、请求 ID；各类业务 ID 有不同前缀。新轮替换，当前轮结算后停止收集 |
+| Sync | `hydratingSessions: Map<sessionID, tracker>`、`syncingSessions: Map<sessionID, Promise<void>>` | `tracker = { messages: Set<id>, parts: Set<id> }`。每会话只认当前对象身份；删除会话或所属任务结束时移除 |
 | Sync | `fullSyncedSessions: Set<sessionID>` | 成功提交历史后加入；删除会话、当前历史拒绝、非活跃会话失效时移出。表示可复用该窗口，不代表拥有完整历史 |
 | Delivery | `timers: Map<messageID, Timer>` | 每次尝试至多一个 15 秒定时器；核对、移除或 SDK 退出时清理。`unknown` 不持有定时器 |
 
@@ -40,7 +41,7 @@
 #### 5.1.1 `subscribeRemote({ client, receive, disconnected, idleTimeout?, retryDelay? }) → stop`
 
 - **前置 / 调用**：SDK `startSSE` 传入可取消的 `client.global.event`（H1、H5）及同步通知函数；同一所有者不再从外部启动第二个 `connect()`。
-- **步骤**：立即异步 `connect`，同步返回停止函数。每次连接创建控制器，建连前启动 60 秒静默计时，调用 `global.event({ signal, sseMaxRetryAttempts: 0 })`。每帧先查取消；已取消则跳出，否则重置静默计时和退避，调用 `receive`。正常 EOF 和异常均在 `finally` 清计时、取消连接；未停止才通知断线并安排一次重试，下一次等待翻倍、封顶 30 秒。`stop` 先置停止标志，再清重试和取消当前连接。
+- **步骤**：立即异步 `connect`，同步返回停止函数。每次连接创建控制器，建连前启动 60 秒静默计时，调用 `global.event({ signal, sseMaxRetryAttempts: 0 })`。每帧先查取消；已取消则跳出，否则重置静默计时和退避，调用 `receive`。此处未传 `onSseError`，[SDK 流读取器](../../../packages/sdk/js/src/v2/gen/core/serverSentEvents.gen.ts) 捕获请求错误后可直接结束迭代，不保证抛错或留下日志。正常 EOF 和异常均在 `finally` 清计时、取消连接；未停止才通知断线并安排一次重试，下一次等待翻倍、封顶 30 秒。`stop` 先置停止标志，再清重试和取消当前连接。
 - **正确性论证**：只有上一次连接结束才会安排下一次，取消后即使还有一帧也不交付。健康流和自动重试是常驻任务，单次迭代在新帧、EOF、异常或超时取消时推进；H5 下 `stop` 解除阻塞且禁止再调度。因此退出后无新通知，副作用仅为网络订阅、定时器、日志和两个回调（I1）。
 
 #### 5.1.2 `SDKProvider.startSSE() → void`、`handleEvent(event)`、`flush()`
@@ -55,7 +56,7 @@
 
 - **前置 / 调用**：每个 `resync` 新建一次，输入父信号、fetch 和状态回调。`load` 或 `resync` 传入遵守 `Options` 的只读操作，不把提交 store 的逻辑放入 `request`（H2、H5）。
 - **步骤**：合并父信号与从创建起 5 分钟的截止信号；每个 `read` 分配独立键，再合并可选的会话取消信号。首次直接尝试，其后先按下标等待 2/4/8 秒。每次检查取消，再调 §5.2.2 `once`，成功原样返回。失败依次检查总期限、外部取消、错误类型和剩余次数：期限到抛有界错误，取消抛信号原因，不可重试或次数用尽抛原错，其余记录原因、通知 `onRetry` 并进入下次尝试。
-- **并发与退出**：一项成功不能清掉另一项的提示。若还有其他项在重试，保留对应原因；若本轮已有耗尽项，即使其余读仍在进行也不得发出「无错误」通知。仅在没有重试或耗尽项时才可退回 `syncing`。父级取消后不再通知，由新轮重新初始化。
+- **并发与退出**：`clear` 只删除本次读取的键。成功或取消时在 `finally` 清理；耗尽时保留最后一次失败，并在可选的会话信号上注册一次性 `abort` 监听，允许读取结束后继续清理。每次移除都从剩余记录选取提示，只有没有重试或耗尽项时才退回 `syncing`。整轮信号已取消时不再通知，由新轮重新初始化。
 - **正确性论证**：尝试下标单调增加且不超过延迟数组长度，等待和请求均受同一轮截止信号约束。键按调用而非操作名隔离，同名历史可独立结束。由 `once` 的后置条件，成功只交付一次结果，失败只抛一次终态错误；重试的副作用仅为 GET、计时及回调，故不重放写入或已成功的提交（I2、I6、I9）。
 
 #### 5.2.2 `once<T>(item, request, lifetime) → Promise<T>`、`describe(error) → string`
@@ -81,15 +82,16 @@
 
 - **前置 / 调用**：连接事件触发，工作区和路由可读。先中止上一轮，再分配 `repair`、§5.2.1 的恢复器和本轮 `changed` 集合，清原因、置 `syncing`。重试回调有原因时置 `retrying`，清空时置 `syncing`。
 - **步骤**：并行启动以下分支，只有未取消的结果可提交：
-  1. 可见会话存在且不是 `dummy` 时立即 `load`；否则跳过。因为任务可能在间隙内完成，不能以当前 `idle` 作为跳过依据。
+  1. 可见会话存在且不是 `dummy` 时立即 `reload`；否则跳过。因为任务可能在间隙内完成，不能以当前 `idle` 作为跳过依据。
   2. `listSessions(signal)` 按当前目录或项目查询近 30 天会话，按 ID 排序；期间有会话更新或删除就跳过整表替换。
-  3. `status` 先将本轮实时变化的状态填回响应，再合并。遍历已加载的其他会话：末条为用户、末条未完成或状态为 `busy/retry` 则并行 `load`，其余清除已加载标志。等所有补读结束，有拒绝则向外抛首个原因。
+  3. `status` 先将本轮实时变化的状态填回响应，再合并。遍历已加载的其他会话：末条为用户、末条未完成或状态为 `busy/retry` 则并行 `reload`，其余清除已加载标志。等待所有补读结算，保留各自的失败原因。
   4. 权限和问题各自读取列表，交 §5.3.4 合并，独立更新对应集合。
-- **退出与正确性论证**：`allSettled` 等有限分支和有限会话集合（同步遍历期间不会插入异步结果）。若本轮控制器已取消则立即返回，不清理新轮标记。否则停止本轮收集；无失败且未超时置 `idle`，其余按 §3 置错误和 `failed`。I2 由提交前的信号检查和结算时的所有权检查共同保证。只有当前轮写同步状态；各分支的业务副作用独立，某项失败不能清掉成功项（I3、I8）。
+- **`reload(id) → Promise<void>`**：对本轮选中的每个会话建立一条 `SessionRecovery`，将其取消信号交给 §5.3.3 的 `load`。成功则返回，拒绝则仅写入该条目的 `failure`。删除会话时先让跟踪器失效，再取消并移除该条目，既能清除底栏提示，也让已经结算或晚到的失败失去影响终态的途径。切换视图不删除条目。
+- **退出与正确性论证**：`allSettled` 等有限分支和有限会话集合（同步遍历期间不会插入异步结果）。若本轮控制器已取消则立即返回，不清理新轮标记。否则停止收集，从仍在本轮会话表中的首个失败或全局分支首个拒绝取原因。无失败且未超时则在同一 `batch` 中清空错误并置 `idle`，其余按 §3 置错误和 `failed`。I2 由提交前的信号检查和结算时的所有权检查共同保证。只有当前轮写同步状态；各分支的业务副作用独立，某项失败不能清掉成功项（I3、I8）。
 
 #### 5.3.3 `load(sessionID, refresh?) → Promise<void>`
 
-- **前置 / 调用**：`session.sync` 对已加载会话直接返回，其余调用普通 `load`；`resync` 传入恢复器强制刷新。普通读若已在途就复用其 Promise，否则安装新 `tracker`。`current()` 当且仅当映射仍指向该对象且所属信号未取消。普通读用 SDK 信号，恢复读另传跟踪器取消信号；即使旧普通读仍在传输，它也失去提交权。
+- **前置 / 调用**：`session.sync` 对已加载会话直接返回，其余调用普通 `load`；`reload` 传入恢复器强制刷新。普通读若已在途就复用其 Promise，否则安装新 `tracker`。`current()` 当且仅当映射仍指向该对象且所属信号未取消。普通读用 SDK 信号，恢复读另传本轮的会话取消信号；即使旧普通读仍在传输，它也失去提交权。
 - **步骤**：并行发起四项 GET。每项在读取结束后独立检查 `current()`：
   1. 历史取最近 100 条，恢复读遇非数组抛 `RecoveryError`；普通读无数据则跳过。逐条选取未触碰的快照消息、已触碰的当前消息，当前已删除则省略；补上只在实时集合中的变更项。按时间和 ID 排序，取最后 100 条。
   2. 对快照中仍可见的消息按相同规则选择部件；若快照文本或推理为空而本地已有非空内容，保留本地内容。清理被裁掉的部件并在同一次 `produce` 中提交窗口。随后才标记历史已加载，逐条调用 §5.4.2 `observe`。
@@ -120,7 +122,7 @@
 #### 5.5.1 `Prompt.submitInner() → Promise<boolean>`、`Session.bind(ref)`
 
 - **前置 / 调用**：`submit` 用 `submitting` 拦截重入，`finally` 释放。先同步编辑器文本，禁用、创建中、补全打开、空内容或没有 agent 时返回 `false`。退出指令直接退出。远程未连通、当前会话存在 `sending/unknown` 时分别提示并返回 `false`。缺模型或工作区不可用则沿用原提示或对话框。
-- **步骤**：无会话时保存文本和模式，准备目标目录，准备未完成则返回。调用 `session.create`，远程叠加 30 秒期限；错误结果提示后结束，编辑器已销毁则停止。成功后若远程文本、模式或连通性已变，携当前 `PromptInfo` 导航，不提交消息。`Session.bind` 注册引用；只有首次取得有效引用且路由带稿时调用 `ref.set`。
+- **步骤**：无会话时保存文本和模式，准备目标目录，准备未完成则返回。调用 `session.create`，远程叠加 30 秒期限。若返回 `res.error`，结束可能存在的迁移进度、显示错误并返回 `true`；若 Promise 拒绝（例如 HTTP 200 但 JSON 非法），异常经 `submitInner` 向上传播，`submit` 在 `finally` 释放重入锁，不经过上述提示分支。两条失败路径均未分派消息。成功后若编辑器已销毁则停止；若远程文本、模式或连通性已变，携当前 `PromptInfo` 导航，不提交消息。`Session.bind` 注册引用；只有首次取得有效引用且路由带稿时调用 `ref.set`。
 - **分派**：展开粘贴并保留原草稿，按子 Agent、shell、已知服务端命令、普通提示的优先级构造一次请求。远程由 §5.4.1 接纳，worker 直接调用且将失败提示给用户。拒绝接纳则返回 `false`；接纳后记历史、清编辑器，必要时跳转新会话并返回 `true`。shell 在接纳后复位模式。
 - **正确性论证**：门控早于消息请求，建会话后的复查覆盖等待窗口。带稿跳转在分派前返回，首次绑定也不调用提交；四个分支互斥，成功才清输入。因此除明确的建会话和用户提交外，提示、原有工作区处理、导航、历史及编辑器更新均不会额外发送消息（I6、I7、I10）。
 

@@ -60,6 +60,8 @@ function compareMessage(a: Message, b: Message) {
 
 const messageKey = (message: Message) => message.time.created + message.id
 
+type SessionRecovery = { cancel: AbortController; failure?: { reason: unknown } }
+
 export const {
   context: SyncContext,
   use: useSync,
@@ -149,12 +151,12 @@ export const {
     const delivery = createDelivery(sdk.client, sdk.signal, sdk.reconnect)
     const [recovery, setRecovery] = createSignal<"idle" | "syncing" | "retrying" | "failed">("idle")
     const [recoveryError, setRecoveryError] = createSignal<string>()
-    let repair: AbortController | undefined
+    let repair: { controller: AbortController; sessions: Map<string, SessionRecovery> } | undefined
     let changes: Set<string> | undefined
 
     const fullSyncedSessions = new Set<string>()
     const syncingSessions = new Map<string, Promise<void>>()
-    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string>; cancel: AbortController }>()
+    const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
     let streamConnected = false
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
@@ -293,11 +295,13 @@ export const {
 
         case "session.deleted": {
           changes?.add("session")
-          fullSyncedSessions.delete(event.properties.info.id)
-          hydratingSessions.get(event.properties.info.id)?.cancel.abort()
-          hydratingSessions.delete(event.properties.info.id)
-          syncingSessions.delete(event.properties.info.id)
-          const result = search(store.session, event.properties.info.id, (s) => s.id)
+          const id = event.properties.info.id
+          fullSyncedSessions.delete(id)
+          hydratingSessions.delete(id)
+          syncingSessions.delete(id)
+          repair?.sessions.get(id)?.cancel.abort()
+          repair?.sessions.delete(id)
+          const result = search(store.session, id, (s) => s.id)
           if (result.found) {
             setStore(
               "session",
@@ -585,10 +589,10 @@ export const {
     // Fetch a session into the store, or join a fetch already in flight. IDs in
     // the tracker were updated by live events while the request was in flight
     // and keep their current value instead of being overwritten by the snapshot.
-    function load(sessionID: string, refresh?: ReturnType<typeof createRecovery>) {
+    function load(sessionID: string, refresh?: ReturnType<typeof createRecovery> & { cancel: AbortSignal }) {
       const inflight = syncingSessions.get(sessionID)
       if (inflight && !refresh) return inflight
-      const tracker = { messages: new Set<string>(), parts: new Set<string>(), cancel: new AbortController() }
+      const tracker = { messages: new Set<string>(), parts: new Set<string>() }
       hydratingSessions.set(sessionID, tracker)
       const signal = refresh?.signal ?? sdk.signal
       const current = () => hydratingSessions.get(sessionID) === tracker && !signal.aborted
@@ -596,7 +600,7 @@ export const {
         item: RecoveryItem,
         request: (options: { signal: AbortSignal; throwOnError?: boolean }) => Promise<T>,
       ) {
-        return refresh ? refresh.read(item, request, tracker.cancel.signal) : request({ signal })
+        return refresh ? refresh.read(item, request, refresh.cancel) : request({ signal })
       }
       // Each snapshot can become usable while another read is backing off.
       // Only retry the GET, never the store updates or delivery callbacks.
@@ -695,12 +699,13 @@ export const {
       return task
     }
 
-    onCleanup(() => repair?.abort())
+    onCleanup(() => repair?.controller.abort())
 
     async function resync() {
-      repair?.abort()
+      repair?.controller.abort()
       const controller = new AbortController()
-      repair = controller
+      const sessions = new Map<string, SessionRecovery>()
+      repair = { controller, sessions }
       const refresh = createRecovery({
         signal: controller.signal,
         fetch: sdk.fetch,
@@ -710,6 +715,15 @@ export const {
         },
       })
       const { read, signal } = refresh
+      // A load can finish before the rest of the round. Keep its cancellation
+      // handle and failure together so a later deletion invalidates both.
+      function reload(id: string) {
+        const entry: SessionRecovery = { cancel: new AbortController() }
+        sessions.set(id, entry)
+        return load(id, { ...refresh, cancel: entry.cancel.signal }).catch((reason: unknown) => {
+          entry.failure = { reason }
+        })
+      }
       const changed = new Set<string>()
       changes = changed
       setRecoveryError(undefined)
@@ -719,7 +733,7 @@ export const {
       // A command can start AND finish in the gap. Never infer that the visible
       // session is fresh merely because both sides report idle.
       const results = await Promise.allSettled([
-        visible && visible !== "dummy" ? load(visible, refresh) : undefined,
+        visible && visible !== "dummy" ? reload(visible) : undefined,
         read("session list", (options) => listSessions(options.signal)).then((list) => {
           if (!signal.aborted && !changed.has("session")) setStore("session", reconcile(list))
         }),
@@ -734,13 +748,12 @@ export const {
             if (id === visible) continue
             const last = store.message[id]?.at(-1)
             if (last?.role === "user" || (last && !last.time.completed) || ["busy", "retry"].includes(data[id]?.type)) {
-              busy.push(load(id, refresh))
+              busy.push(reload(id))
             } else {
               fullSyncedSessions.delete(id) // Refresh inactive sessions on their next visit.
             }
           }
-          const failed = (await Promise.allSettled(busy)).find((result) => result.status === "rejected")
-          if (failed) throw failed.reason
+          await Promise.all(busy)
         }),
         read("permissions", (options) => sdk.client.permission.list({ workspace }, options)).then(({ data }) => {
           if (!signal.aborted) setStore("permission", reconcile(mergeRequests(data, store.permission, changed)))
@@ -750,10 +763,16 @@ export const {
         }),
       ])
       if (controller.signal.aborted) return
+      repair = undefined
       changes = undefined
-      const failure = results.find((result) => result.status === "rejected")
+      const failure =
+        sessions.values().find((entry) => entry.failure)?.failure ??
+        results.find((result) => result.status === "rejected")
       if (!signal.aborted && !failure) {
-        setRecovery("idle")
+        batch(() => {
+          setRecoveryError(undefined)
+          setRecovery("idle")
+        })
         return
       }
       setRecoveryError(failure?.reason instanceof RecoveryError ? failure.reason.message : "refresh failed")

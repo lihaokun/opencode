@@ -32,6 +32,9 @@ export function createRecovery(input: {
   async function read<T>(item: RecoveryItem, request: (options: Options) => Promise<T>, cancel?: AbortSignal) {
     const key = Symbol(item)
     const lifetime = cancel ? AbortSignal.any([signal, cancel]) : signal
+    function clear() {
+      if (failures.delete(key) && !signal.aborted) input.onRetry?.(failures.values().next().value)
+    }
     let exhausted = false
     try {
       for (let attempt = 0; ; attempt++) {
@@ -45,6 +48,9 @@ export function createRecovery(input: {
           if (!(error instanceof RecoveryError)) throw error
           failures.set(key, error.message)
           if (attempt >= delays.length) {
+            // The read has settled, but its session can still be deleted while
+            // other snapshots are in flight. Only that session owns this key.
+            cancel?.addEventListener("abort", clear, { once: true })
             exhausted = true
             throw error
           }
@@ -52,9 +58,7 @@ export function createRecovery(input: {
         }
       }
     } finally {
-      // Keep exhausted failures until the round settles. A sibling finishing
-      // its own retry must not reset the footer to "syncing" either.
-      if (!exhausted && failures.delete(key) && !signal.aborted) input.onRetry?.(failures.values().next().value)
+      if (!exhausted) clear()
     }
   }
 

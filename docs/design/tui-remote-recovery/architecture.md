@@ -29,7 +29,7 @@
 | `GlobalEvent { directory, workspace?, payload }` | SDK → Event → Sync | `payload` 为带类型的事件；按批次投递，`sync` 类型另有消费者，不作 V1 业务事件处理 |
 | `connection()` | SDK → App、Prompt | HTTP 从 `connecting` 开始，收到事件变 `connected`，断流或替换订阅变 `reconnecting`；worker 初值为 `connected` |
 | `RecoveryItem`、`RecoveryError` | Recovery ↔ Sync → App | 操作限于 `history/session/todos/diff/session list/status/permissions/questions`；错误 `message` 是操作名和有限原因，原始 `cause` 不进入底栏 |
-| `recovery()`、`recoveryError()` | Sync → App | 初值 `idle`；每轮从 `syncing` 开始，可进入 `retrying`，全轮结算后 `idle` 或 `failed`；新轮清除旧原因 |
+| `recovery()`、`recoveryError()` | Sync → App | 初值 `idle`；每轮从 `syncing` 开始，可进入 `retrying`，全轮结算后 `idle` 或 `failed`；新轮清除旧原因，`idle` 时无错误原因 |
 | `Message { id, sessionID, role, time, … }`、`Part { id, messageID, sessionID, … }` | SSE、历史 → Sync、Delivery、Session | 消息按会话分组，部件按消息分组；每会话保留最近 100 条消息。只有 `user` 消息可确认输入 |
 | `PermissionRequest`、`QuestionRequest` | SSE、列表 → Sync → Session | 各自以 `id` 标识，按 `sessionID` 分组、组内 ID 升序；收到答复或问题被拒绝后移除 |
 | `PromptInfo { input, parts, mode? }` | Prompt ↔ Route、History、Delivery | 原文、附件或粘贴占位信息及 `normal/shell` 模式；待确认副本独立于可编辑草稿 |
@@ -42,7 +42,7 @@
 1. **SDK → EventStream**：挂载时传入客户端及 `receive(GlobalEvent)`、`disconnected()`，得到停止函数。订阅者独占超时、重试和清理。收到帧即通知连通，再经 SDK 批量投递；流结束、异常或静默超时触发断线通知。手动 `/reconnect` 先停止旧订阅，再立即发起新订阅。
 2. **Event → Sync**：首次正常连接由 `bootstrap` 初始化。再次收到 `server.connected`，或远程首帧晚于初始加载阶段时，启动 `resync()`。重订阅和新一轮读取是两个时点：收到连接事件才替换旧恢复轮。
 3. **Sync → Recovery**：每轮创建独立的 `signal`、变化集合和 `read(item, request, cancel?)`。调用方只传可重复的读取，`request` 必须使用传入的信号、错误策略和可选 fetch；返回解析后的结果或抛错。只有读取进入重试，写 store 和送达回调在成功之后执行一次。
-4. **Sync → Store**：并行读取当前会话、会话列表、状态、审批、提问。单会话又并行取历史、详情、待办、差异。状态返回后刷新其他已加载且仍可能忙碌的会话，空闲会话下次访问再读。每项提交前检查轮次或会话跟踪器，并按实时变化合并。所有分支结算后发布终态，失败不回滚其他成功项。
+4. **Sync → Store**：并行读取当前会话、会话列表、状态、审批、提问。单会话又并行取历史、详情、待办、差异。状态返回后刷新其他已加载且仍可能忙碌的会话，空闲会话下次访问再读。每项提交前检查轮次或会话跟踪器，并按实时变化合并。整轮结束前收到 `session.deleted`，撤销该会话的读取及失败提示，即使其读取已结束也不计入终态。仅切换视图不撤销。所有分支结算后发布终态，失败不回滚其他成功项。
 5. **Store → Session**：审批和提问分别按请求 ID 选择快照或实时值，根视图聚合子树。原目标尚在则继续显示它，否则取下一条。审批的展示优先级高于提问。
 
 ### 4.2 从提交到核对

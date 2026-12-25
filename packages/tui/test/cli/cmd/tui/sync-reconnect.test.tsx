@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
+import { scheduler } from "node:timers/promises"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../../fixture/fixture"
 import { json, mount, wait } from "./sync-fixture"
@@ -31,6 +32,14 @@ const assistant = {
 
 function connected(id: string): GlobalEvent {
   return { directory: "/tmp/other", project: "proj_test", payload: { id, type: "server.connected", properties: {} } }
+}
+
+function deleted(): GlobalEvent {
+  const info = { ...session, slug: "reconnect", projectID: "proj_test" }
+  return {
+    directory: info.directory,
+    payload: { id: "evt_delete", type: "session.deleted", properties: { sessionID, info } },
+  }
 }
 
 test("a reply that finished while the event stream was down stops spinning once the stream reconnects", async () => {
@@ -178,6 +187,97 @@ test("reload even an idle visible session; a failed snapshot cannot blank the sc
     expect(sync.data.permission[sessionID][0].id).toBe("per_gap")
     expect(sync.data.question[sessionID][0].id).toBe("que_gap")
   } finally {
+    app.renderer.destroy()
+  }
+})
+
+test.each(["pending", "finished"])("session deletion clears a history failure with todo %s", async (todo) => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const todos = Promise.withResolvers<Response>()
+  const permissions = Promise.withResolvers<Response>()
+  let reads = 0
+  const { app, emit, route, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session])
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname.endsWith("/message")) {
+      reads++
+      return json({}, { status: 503 })
+    }
+    if (url.pathname.endsWith("/todo")) return todo === "pending" ? todos.promise : json([])
+    if (url.pathname.endsWith("/diff")) return json([])
+    if (url.pathname === "/permission") return permissions.promise
+    return undefined
+  }, tmp.path)
+  const delay = spyOn(scheduler, "wait").mockResolvedValue(undefined)
+  try {
+    route.navigate({ type: "session", sessionID })
+    emit(connected("evt_initial"))
+    emit(connected("evt_reconnect"))
+    await wait(() => reads === 4)
+    expect(sync.recoveryError()).toBe("history sync failed (HTTP 503)")
+    emit(deleted())
+    await wait(() => !sync.session.get(sessionID))
+    expect(sync.recoveryError()).toBeUndefined()
+    expect(sync.recovery()).toBe("syncing")
+    todos.resolve(json([]))
+    permissions.resolve(json([]))
+    await wait(() => sync.recovery() !== "syncing")
+    expect(sync.recovery()).toBe("idle")
+    expect(sync.recoveryError()).toBeUndefined()
+  } finally {
+    delay.mockRestore()
+    app.renderer.destroy()
+  }
+})
+
+test("deleting the visible session keeps another session's exhausted history error", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const other = { ...session, id: "ses_busy" }
+  const permissions = Promise.withResolvers<Response>()
+  const history = Promise.withResolvers<Response>()
+  let visibleReads = 0
+  let busyReads = 0
+  const { app, emit, route, sync } = await mount((url) => {
+    if (url.pathname === "/session") return json([session, other])
+    if (url.pathname === "/session/status") return json({ [other.id]: { type: "busy" } })
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${other.id}`) return json(other)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      visibleReads++
+      return visibleReads === 1 ? history.promise : json({}, { status: 503 })
+    }
+    if (url.pathname === `/session/${other.id}/message`) {
+      busyReads++
+      return busyReads === 1 ? json([]) : json({}, { status: 502 })
+    }
+    if (url.pathname.endsWith("/todo") || url.pathname.endsWith("/diff")) return json([])
+    if (url.pathname === "/permission") return permissions.promise
+    return undefined
+  }, tmp.path)
+  const delay = spyOn(scheduler, "wait").mockResolvedValue(undefined)
+  try {
+    emit(connected("evt_initial"))
+    await sync.session.sync(other.id)
+    route.navigate({ type: "session", sessionID })
+    emit(connected("evt_reconnect"))
+    await wait(() => busyReads === 5) // Initial load plus four recovery attempts.
+    const failure = "history sync failed (HTTP 502)"
+    expect(sync.recoveryError()).toBe(failure)
+    history.resolve(json({}, { status: 503 }))
+    await wait(() => visibleReads === 4)
+    route.navigate({ type: "session", sessionID: other.id })
+    expect(sync.recoveryError()).toBe("history sync failed (HTTP 503)")
+    emit(deleted())
+    await wait(() => !sync.session.get(sessionID))
+    expect(sync.recovery()).toBe("retrying")
+    expect(sync.recoveryError()).toBe(failure)
+    permissions.resolve(json([]))
+    await wait(() => sync.recovery() === "failed")
+    expect(sync.recoveryError()).toBe(failure)
+  } finally {
+    delay.mockRestore()
     app.renderer.destroy()
   }
 })

@@ -105,6 +105,23 @@ test("an exhausted read keeps its failure visible while another read finishes", 
   expect(reasons).toStrictEqual([failure, "status sync failed (request error)", failure])
 })
 
+test("late session cancellation from a replaced round cannot clear the new error", async () => {
+  const reasons: (string | undefined)[] = []
+  const options = { fetch, retryDelays: [1], onRetry: (reason?: string) => reasons.push(reason) }
+  const previous = new AbortController()
+  const session = new AbortController()
+  const old = createRecovery({ ...options, signal: previous.signal })
+  const offline = async () => {
+    throw new Error("offline")
+  }
+  await Promise.allSettled([old.read("history", offline, session.signal)])
+  previous.abort()
+  const current = createRecovery({ ...options, signal: new AbortController().signal })
+  await Promise.allSettled([current.read("permissions", offline)])
+  session.abort()
+  expect(reasons).toStrictEqual(["history sync failed (request error)", "permissions sync failed (request error)"])
+})
+
 test("a new connection cancels a pending retry before it can send another request", async () => {
   const parent = new AbortController()
   const waiting = Promise.withResolvers<void>()
