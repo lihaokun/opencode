@@ -35,6 +35,34 @@ test("a command with a lost reply is reconciled by exact ID, never executed twic
   }
 })
 
+test.each([{ id: "msg_other" }, { sessionID: "ses_other" }, { role: "assistant" }])(
+  "a successful lookup with a mismatched identity (%j) cannot confirm delivery",
+  async (mismatch) => {
+    const reads: string[] = []
+    const client = createOpencodeClient({
+      baseUrl: "http://test",
+      fetch: createFetch((url) => {
+        reads.push(url.pathname)
+        return json({ info: { sessionID, id: url.pathname.split("/").at(-1), role: "user", ...mismatch } })
+      }).fetch,
+    })
+    const lifetime = new AbortController()
+    let refreshes = 0
+    const delivery = createDelivery(client, lifetime.signal, () => refreshes++)
+    const draft = { input: "keep me", parts: [] }
+    try {
+      delivery.send(sessionID, "prompt", draft, async () => undefined)
+      const id = delivery.pending[sessionID]!.id
+      await delivery.check(sessionID, id)
+      expect(reads).toEqual([`/session/${sessionID}/message/${id}`])
+      expect(unwrap(delivery.pending[sessionID])).toMatchObject({ id, draft, state: "unknown" })
+      expect(refreshes).toBe(0)
+    } finally {
+      lifetime.abort()
+    }
+  },
+)
+
 test("unconfirmed drafts retain their mode and parts, and late replies never remove a newer draft", async () => {
   const lifetime = new AbortController()
   const client = createOpencodeClient({
