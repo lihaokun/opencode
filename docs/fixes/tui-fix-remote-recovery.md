@@ -1,6 +1,6 @@
 # FMV 远程 TUI 弱网使用手册
 
-适用于完整 TUI 的 HTTP/SSE 连接（例如 `fcode attach`）。不要求更换 SSH 隧道或修改服务端协议。普通本地 worker 使用原来的事件源。`--mini` 使用另一套客户端。
+适用于完整 TUI 的 HTTP/SSE 连接。除了 `fcode attach`，在本机用 `fcode --port <端口>`、`fcode --hostname <地址>` 或启用 mDNS 启动的完整 TUI 也会显示 `Remote` 底栏并启用相同的恢复功能。普通本地 worker 使用原来的事件源，`--mini` 使用另一套客户端。无需更换 SSH 隧道或修改服务端协议。
 
 **画面不更新，用 `/reconnect`；上一条输入送达不明，先查会话，再决定 `/recover` 或 `/dismiss`。** 三个命令都不会重发上一条输入。
 
