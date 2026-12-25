@@ -209,7 +209,7 @@ export function Session() {
   // must not switch the target of a prompt the user is already answering.
   function activeRequest<T extends { id: string }>(list: (id: string) => T[] | undefined) {
     return createMemo<T | undefined>((current) => {
-      if (session()?.parentID) return
+      if (session()?.parentID) return undefined
       const requests = descendants().flatMap((id) => list(id) ?? [])
       return requests.find((request) => request.id === current?.id) ?? requests[0]
     })

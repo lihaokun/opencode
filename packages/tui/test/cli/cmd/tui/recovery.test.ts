@@ -80,6 +80,31 @@ test("a failed read exhausts its own retries and keeps the final error", async (
   expect(retried).toEqual(Array(3).fill("status sync failed (HTTP 503)"))
 })
 
+test("an exhausted read keeps its failure visible while another read finishes", async () => {
+  const reasons: (string | undefined)[] = []
+  const recovery = createRecovery({
+    signal: new AbortController().signal,
+    fetch,
+    retryDelays: [1],
+    onRetry: (reason) => reasons.push(reason),
+  })
+  const first = Promise.withResolvers<string>()
+  let attempts = 0
+  const status = recovery.read("status", async () => (++attempts === 1 ? first.promise : "ok"))
+  const history = recovery.read("history", async () => {
+    throw new Error("unavailable", { cause: { status: 503 } })
+  })
+  const [result] = await Promise.allSettled([history])
+  expect(result.status).toBe("rejected")
+  const failure = "history sync failed (HTTP 503)"
+  expect(reasons).toStrictEqual([failure])
+
+  // A later, successful retry must not clear the earlier failure either.
+  first.reject(new Error("offline"))
+  expect(await status).toBe("ok")
+  expect(reasons).toStrictEqual([failure, "status sync failed (request error)", failure])
+})
+
 test("a new connection cancels a pending retry before it can send another request", async () => {
   const parent = new AbortController()
   const waiting = Promise.withResolvers<void>()

@@ -27,11 +27,12 @@ export function createRecovery(input: {
   const signal = AbortSignal.any([input.signal, limit])
   const delays = input.retryDelays ?? [2000, 4000, 8000]
   // Two busy sessions can retry the same operation at the same time.
-  const retries = new Map<symbol, string>()
+  const failures = new Map<symbol, string>()
 
   async function read<T>(item: RecoveryItem, request: (options: Options) => Promise<T>, cancel?: AbortSignal) {
     const key = Symbol(item)
     const lifetime = cancel ? AbortSignal.any([signal, cancel]) : signal
+    let exhausted = false
     try {
       for (let attempt = 0; ; attempt++) {
         try {
@@ -41,13 +42,19 @@ export function createRecovery(input: {
         } catch (error) {
           if (limit.aborted) throw new RecoveryError(`${item} sync failed (time limit)`)
           lifetime.throwIfAborted()
-          if (!(error instanceof RecoveryError) || attempt >= delays.length) throw error
-          retries.set(key, error.message)
+          if (!(error instanceof RecoveryError)) throw error
+          failures.set(key, error.message)
+          if (attempt >= delays.length) {
+            exhausted = true
+            throw error
+          }
           input.onRetry?.(error.message)
         }
       }
     } finally {
-      if (retries.delete(key) && !input.signal.aborted) input.onRetry?.(retries.values().next().value)
+      // Keep exhausted failures until the round settles. A sibling finishing
+      // its own retry must not reset the footer to "syncing" either.
+      if (!exhausted && failures.delete(key) && !signal.aborted) input.onRetry?.(failures.values().next().value)
     }
   }
 
