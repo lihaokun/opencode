@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { scheduler } from "node:timers/promises"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { Global } from "@opencode-ai/core/global"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 import { createTestRenderer } from "@opentui/core/testing"
@@ -53,6 +54,8 @@ async function remote(options: { home?: boolean; connecting?: boolean; fetch?: F
   let connections = 0
   const calls = createFetch((url, method) => {
     const path = url.pathname
+    // The workspace handshake runs on each server.connected, before any user submission.
+    if (Flag.OPENCODE_EXPERIMENTAL_WORKSPACES && method === "POST" && path === "/sync/start") return json(true)
     if (method !== "GET") writes.push(`${method} ${path}`)
     const response = options.fetch?.(url, method)
     if (response) return response
@@ -182,7 +185,7 @@ test.each(["edit", "mode change", "disconnect"])(
     const home = app.editor
     home.set({ input: "original", parts: [] })
     app.input.pressEnter()
-    await wait(() => app.writes.length > 0)
+    await wait(() => app.writes.includes("POST /session"))
     const draft: PromptInfo = {
       input: change === "edit" ? "original edited" : "original",
       mode: change === "mode change" ? "shell" : "normal",
