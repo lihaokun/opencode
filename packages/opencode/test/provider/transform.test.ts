@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { ProviderTransform } from "@/provider/transform"
+import type { Provider } from "@/provider/provider"
 import { LLMRequestPrep } from "@/session/llm/request"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -4112,10 +4113,14 @@ describe("ProviderTransform.reasoningVariants", () => {
     mdl.limit.output = 0
     const options = ProviderTransform.reasoningVariants(model([{ type: "effort", values: ["high"] }]), mdl)?.high
     if (!options) throw new Error("expected a high reasoning variant")
-    const maxOutputTokens = ProviderTransform.maxOutputTokens(mdl)
 
     expect(options).toEqual(expected)
-    expect(maxOutputTokens).toBe(32_000)
+
+    // Unknown output limits no longer imply a client envelope (#98): the
+    // budget suggestion is still built from the catalog fallback, but no
+    // envelope is sent and no clamping/transport math runs against it.
+    const maxOutputTokens = ProviderTransform.maxOutputTokens(mdl)
+    expect(maxOutputTokens).toBeUndefined()
 
     const normalized = ProviderTransform.normalizeReasoningBudget({
       model: mdl,
@@ -4132,8 +4137,7 @@ describe("ProviderTransform.reasoningVariants", () => {
     })
 
     expect(budget).toBe(15_999)
-    expect(transportMaxOutputTokens).toBe(16_001)
-    expect(transportMaxOutputTokens + budget).toBe(maxOutputTokens)
+    expect(transportMaxOutputTokens).toBeUndefined()
   })
 
   test("uses explicit effort metadata for Anthropic-compatible models", () => {
@@ -6204,8 +6208,8 @@ describe("ProviderTransform.maxOutputTokens", () => {
     expect(ProviderTransform.maxOutputTokens(model({ output: 131_072, reasoning: true }))).toBe(131_072)
   })
 
-  test("keeps the 32k default for non-reasoning models", () => {
-    expect(ProviderTransform.maxOutputTokens(model({ output: 131_072, reasoning: false }))).toBe(32_000)
+  test("returns the declared output limit for non-reasoning models", () => {
+    expect(ProviderTransform.maxOutputTokens(model({ output: 131_072, reasoning: false }))).toBe(131_072)
   })
 
   test("uses an explicit override as a cap for reasoning models", () => {
@@ -6216,9 +6220,13 @@ describe("ProviderTransform.maxOutputTokens", () => {
     expect(ProviderTransform.maxOutputTokens(model({ output: 16_384, reasoning: true }), 64_000)).toBe(16_384)
   })
 
-  test("uses a positive fallback when the model declares output zero", () => {
-    expect(ProviderTransform.maxOutputTokens(model({ output: 0, reasoning: true }))).toBe(32_000)
+  test("keeps the explicit override as the escape hatch for unknown output limits", () => {
     expect(ProviderTransform.maxOutputTokens(model({ output: 0, reasoning: true }), 48_000)).toBe(48_000)
+  })
+
+  test("omits the client limit when the model declares output zero without an override", () => {
+    expect(ProviderTransform.maxOutputTokens(model({ output: 0, reasoning: true }))).toBeUndefined()
+    expect(ProviderTransform.maxOutputTokens(model({ output: 0, reasoning: false }))).toBeUndefined()
   })
 
   test("generates positive built-in Anthropic numeric variants when output is zero", () => {
@@ -6232,6 +6240,40 @@ describe("ProviderTransform.maxOutputTokens", () => {
 
     expect(result.high.thinking.budgetTokens).toBeGreaterThan(0)
     expect(result.max.thinking.budgetTokens).toBeGreaterThan(0)
+  })
+})
+
+describe("ProviderTransform.outputTokenMaxSource", () => {
+  const model = (output: number) =>
+    ({ limit: { output }, capabilities: { reasoning: true } }) as unknown as Provider.Model
+  const core = (output: number, override?: number) => ProviderTransform.maxOutputTokens(model(output), override)
+
+  test("reports the server default when no limit and no override exist", () => {
+    expect(ProviderTransform.outputTokenMaxSource(model(0), undefined, undefined, undefined)).toBe(
+      "omitted-server-default",
+    )
+  })
+
+  test("reports the model declaration when the limit is known", () => {
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), undefined, 131_072, 131_072)).toBe("model-declared")
+  })
+
+  test("reports the explicit flag whenever the override is present", () => {
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), 64_000, core(131_072, 64_000), core(131_072, 64_000))).toBe(
+      "explicit-flag",
+    )
+    expect(ProviderTransform.outputTokenMaxSource(model(0), 48_000, core(0, 48_000), core(0, 48_000))).toBe(
+      "explicit-flag",
+    )
+  })
+
+  test("reports the plugin when chat.params rewrote or cleared the transport value (#105)", () => {
+    // codex/cerebras/copilot clear the limit for specific models: the core
+    // bucket would claim "model-declared" while the wire carries no max_tokens.
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), undefined, 131_072, undefined)).toBe("plugin-override")
+    expect(ProviderTransform.outputTokenMaxSource(model(0), undefined, undefined, 8_192)).toBe("plugin-override")
+    // Budget subtraction before the hook is still the core value, not a plugin override.
+    expect(ProviderTransform.outputTokenMaxSource(model(131_072), undefined, 117_964, 117_964)).toBe("model-declared")
   })
 })
 
@@ -6262,9 +6304,14 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
       headers: {},
       release_date: "2026-01-01",
       ...overrides,
-    }) as any
+    }) as unknown as Provider.Model
 
-  const normalize = (mdl: any, variant: string | undefined, options: Record<string, any>, maxOutputTokens: number) =>
+  const normalize = (
+    mdl: Provider.Model,
+    variant: string | undefined,
+    options: Record<string, any>,
+    maxOutputTokens: number | undefined,
+  ) =>
     ProviderTransform.normalizeReasoningBudget({
       model: mdl,
       variant,
@@ -6576,6 +6623,71 @@ describe("ProviderTransform.normalizeReasoningBudget", () => {
         maxOutputTokens: 65_536,
       }),
     ).toBe(65_536)
+  })
+
+  test("skips budget normalization entirely when the output envelope is unknown (#98)", () => {
+    // Unknown envelope: no clamping and no mutation — the numeric budget is an
+    // explicit user choice and there is nothing to fit it into. Snapshot the
+    // input first: a same-reference return would make toEqual vacuous.
+    const unknownEnvelope = model({ limit: { context: 200_000, output: 0 } })
+    const options = { thinking: { type: "enabled", budgetTokens: 31_999 } }
+    const snapshot = structuredClone(options)
+    const normalized = ProviderTransform.normalizeReasoningBudget({
+      model: unknownEnvelope,
+      variant: "high",
+      options,
+      maxOutputTokens: undefined,
+    })
+    expect(options).toEqual(snapshot)
+    expect(normalized).toEqual(snapshot)
+
+    // transport math must not run against an unknown envelope (no NaN on wire)
+    expect(
+      ProviderTransform.transportMaxOutputTokens({
+        model: unknownEnvelope,
+        options: normalized,
+        maxOutputTokens: undefined,
+      }),
+    ).toBeUndefined()
+  })
+
+  // Validity that does not depend on the envelope still applies when it is
+  // unknown: a non-finite / non-positive budget is a configuration error, and
+  // the provider's documented minimum is a property of the API, not of the
+  // output limit (#105 review).
+  test("still rejects malformed budgets when the output envelope is unknown (#105)", () => {
+    const unknownEnvelope = model({ limit: { context: 200_000, output: 0 } })
+    for (const budgetTokens of [0, -1, Number.NaN, 1_024.5]) {
+      expect(() =>
+        ProviderTransform.normalizeReasoningBudget({
+          model: unknownEnvelope,
+          variant: "high",
+          options: { thinking: { type: "enabled", budgetTokens } },
+          maxOutputTokens: undefined,
+        }),
+      ).toThrow(/positive integer/)
+    }
+  })
+
+  test("still enforces the provider minimum when the output envelope is unknown (#105)", () => {
+    const unknownEnvelope = model({ limit: { context: 200_000, output: 0 } })
+    expect(() =>
+      ProviderTransform.normalizeReasoningBudget({
+        model: unknownEnvelope,
+        variant: "high",
+        options: { thinking: { type: "enabled", budgetTokens: 512 } },
+        maxOutputTokens: undefined,
+      }),
+    ).toThrow(/below the provider minimum/)
+    // At the Anthropic minimum the budget is legal and passes through untouched.
+    expect(
+      ProviderTransform.normalizeReasoningBudget({
+        model: unknownEnvelope,
+        variant: "high",
+        options: { thinking: { type: "enabled", budgetTokens: 1_024 } },
+        maxOutputTokens: undefined,
+      }),
+    ).toEqual({ thinking: { type: "enabled", budgetTokens: 1_024 } })
   })
 })
 

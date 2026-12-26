@@ -420,6 +420,62 @@ describe("session.compaction.usable", () => {
 
     expect(usable({ cfg: config, model, outputTokenMax: 64_000 })).toBe(336_000)
   })
+
+  test("falls back to the compaction buffer when the output limit is unknown (#98)", () => {
+    // Unknown output: no fabricated envelope — the bounded local buffer is the
+    // preflight reserve on both branches.
+    const noInput = createModel({ context: 400_000, output: 0 })
+    noInput.capabilities.reasoning = true
+    expect(usable({ cfg: config, model: noInput })).toBe(380_000)
+
+    const withInput = createModel({ context: 400_000, input: 272_000, output: 0 })
+    withInput.capabilities.reasoning = true
+    expect(usable({ cfg: config, model: withInput })).toBe(252_000)
+  })
+
+  // Catalog convention for "no separate output cap": output === context (297
+  // non-reasoning models such as kimi-k2/mistral-large, plus the reasoning
+  // models that were already collapsed before #98). Reserving the whole
+  // window made usable() 0, so willOverflow was true on the first turn and
+  // the session aborted — the reserve falls back to half the window.
+  test("keeps half the window usable when the output limit spans the whole context (#105)", () => {
+    const nonReasoning = createModel({ context: 128_000, output: 128_000 })
+    expect(usable({ cfg: config, model: nonReasoning })).toBe(108_000)
+
+    const reasoning = createModel({ context: 128_000, output: 128_000 })
+    reasoning.capabilities.reasoning = true
+    expect(usable({ cfg: config, model: reasoning })).toBe(108_000)
+
+    const over = createModel({ context: 100_000, output: 200_000 })
+    expect(usable({ cfg: config, model: over })).toBe(80_000)
+  })
+
+  test("caps the fallback reserve at half of a small context (#105)", () => {
+    // 20k would exceed the window; half leaves a usable budget instead of 0.
+    expect(usable({ cfg: config, model: createModel({ context: 8_000, output: 0 }) })).toBe(4_000)
+    expect(usable({ cfg: config, model: createModel({ context: 480, output: 480 }) })).toBe(240)
+  })
+
+  test("treats a non-positive output limit as unknown (#105)", () => {
+    expect(usable({ cfg: config, model: createModel({ context: 128_000, output: -1 }) })).toBe(108_000)
+  })
+
+  test("keeps the explicit output cap in the input-limit reservation (#105)", () => {
+    // Regression: decoupling the reserve from maxOutputTokens dropped the
+    // override, so a 15k input window with a 32k output limit and a 4k cap
+    // reserved 20k and collapsed usable to 0.
+    const model = createModel({ context: 64_000, input: 15_000, output: 32_000 })
+    expect(usable({ cfg: config, model, outputTokenMax: 4_096 })).toBe(10_904)
+
+    const unknown = createModel({ context: 64_000, input: 15_000, output: 0 })
+    expect(usable({ cfg: config, model: unknown, outputTokenMax: 4_096 })).toBe(10_904)
+  })
+
+  test("an explicit compaction.reserved wins over every derived reserve (#105)", () => {
+    const cfg: ConfigV1.Info = { compaction: { reserved: 5_000 } }
+    expect(usable({ cfg, model: createModel({ context: 128_000, output: 128_000 }) })).toBe(123_000)
+    expect(usable({ cfg, model: createModel({ context: 8_000, output: 0 }) })).toBe(3_000)
+  })
 })
 
 function compactionContext(context: string) {

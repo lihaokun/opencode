@@ -1504,11 +1504,45 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
   return { [key]: normalized }
 }
 
-export function maxOutputTokens(model: Provider.Model, outputTokenMax?: number): number {
-  if (model.limit.output === 0) return outputTokenMax ?? OUTPUT_TOKEN_MAX
-  if (outputTokenMax !== undefined) return Math.min(model.limit.output, outputTokenMax)
-  if (model.capabilities.reasoning) return model.limit.output
-  return Math.min(model.limit.output, OUTPUT_TOKEN_MAX)
+// A declared output limit is only usable when it is a finite positive number;
+// 0 is the catalog's "unknown" and anything else non-positive is malformed.
+export function knownOutputLimit(output: number | undefined): number | undefined {
+  return output !== undefined && Number.isFinite(output) && output > 0 ? output : undefined
+}
+
+export function maxOutputTokens(model: Provider.Model, outputTokenMax?: number): number | undefined {
+  const declared = knownOutputLimit(model.limit.output)
+  // An explicit runtime cap is an override: with a known output limit it can
+  // only clamp it down; with an unknown limit it is the only known bound.
+  if (outputTokenMax !== undefined) {
+    return declared === undefined ? outputTokenMax : Math.min(declared, outputTokenMax)
+  }
+  // Unknown output limit: omit the client parameter entirely and let the
+  // server default apply — injecting a fabricated constant would masquerade
+  // an unknown as a known capability.
+  return declared
+}
+
+// Diagnostic provenance for the effective output limit: where the value sent
+// on the wire came from. Catalog and config limits merge into the same field
+// before request time, so "model-declared" covers both; the buckets line up
+// with the issue's expectation that an omitted parameter is reported as the
+// server default rather than masquerading as a known limit. `transport` is the
+// core value handed to the chat.params plugin hook and `effective` is what the
+// hook returned: when a plugin rewrote or cleared the limit (codex, cerebras,
+// copilot omit it for specific models) the core buckets no longer describe
+// the wire, so the plugin is reported as the source. No default parameters on
+// purpose — an explicit `undefined` for `effective` must mean "the plugin
+// cleared it", not fall back to `transport`.
+export function outputTokenMaxSource(
+  model: Provider.Model,
+  outputTokenMax: number | undefined,
+  transport: number | undefined,
+  effective: number | undefined,
+): "explicit-flag" | "model-declared" | "omitted-server-default" | "plugin-override" {
+  if (effective !== transport) return "plugin-override"
+  if (outputTokenMax !== undefined) return "explicit-flag"
+  return knownOutputLimit(model.limit.output) === undefined ? "omitted-server-default" : "model-declared"
 }
 
 const NUMERIC_REASONING_BUDGET_PATHS = [
@@ -1602,7 +1636,7 @@ function usesAnthropicMessagesTransport(model: Provider.Model) {
 function reasoningBudgetError(input: {
   model: Provider.Model
   variant: string | undefined
-  maxOutputTokens: number
+  maxOutputTokens: number | undefined
   minimum: number | undefined
   maximum: number | undefined
   reason: string
@@ -1625,7 +1659,7 @@ export function normalizeReasoningBudget(input: {
   model: Provider.Model
   variant: string | undefined
   options: Record<string, any>
-  maxOutputTokens: number
+  maxOutputTokens: number | undefined
 }): Record<string, any> {
   const bounds = reasoningBudgetBounds(input.model)
   const minimum = bounds.minimum
@@ -1641,6 +1675,33 @@ export function normalizeReasoningBudget(input: {
     })
   }
 
+  let result = { ...input.options }
+
+  // A numeric budget must be a finite positive integer whether or not the
+  // output envelope is known.
+  for (const path of NUMERIC_REASONING_BUDGET_PATHS) {
+    const existing = getPath(input.options, path)
+    if (typeof existing !== "number") continue
+    if (!Number.isFinite(existing) || !Number.isInteger(existing) || existing <= 0) {
+      fail(`the value at ${path.join(".")} must be a positive integer`)
+    }
+  }
+
+  // No known output envelope: nothing to fit the budget into, so the
+  // envelope-dependent clamps below are skipped and the budget is sent as
+  // chosen. The provider's documented minimum is a property of the API, not
+  // of the envelope, and nothing downstream replaces the value, so it is
+  // enforced here as well.
+  if (input.maxOutputTokens === undefined) {
+    for (const path of NUMERIC_REASONING_BUDGET_PATHS) {
+      const existing = getPath(input.options, path)
+      if (typeof existing === "number" && minimum !== undefined && existing < minimum) {
+        fail(`the existing value at ${path.join(".")} is below the provider minimum`)
+      }
+    }
+    return result
+  }
+
   if (!Number.isInteger(input.maxOutputTokens) || input.maxOutputTokens <= 0) {
     fail("the output envelope must be a positive integer")
   }
@@ -1651,14 +1712,10 @@ export function normalizeReasoningBudget(input: {
   const reserve = Math.max(4_096, Math.ceil(input.maxOutputTokens * 0.1))
   const safeCap = input.maxOutputTokens - reserve
   const wireCap = Math.min(input.maxOutputTokens - 1, maximum ?? Number.POSITIVE_INFINITY)
-  let result = { ...input.options }
 
   for (const path of NUMERIC_REASONING_BUDGET_PATHS) {
     const existing = getPath(input.options, path)
     if (typeof existing !== "number") continue
-    if (!Number.isFinite(existing) || !Number.isInteger(existing) || existing <= 0) {
-      fail(`the value at ${path.join(".")} must be a positive integer`)
-    }
 
     if (wireCap < (minimum ?? 1)) {
       fail("the output envelope cannot contain a legal reasoning budget and a visible token")
@@ -1708,8 +1765,12 @@ export function normalizeReasoningBudget(input: {
 export function transportMaxOutputTokens(input: {
   model: Provider.Model
   options: Record<string, any>
-  maxOutputTokens: number
-}): number {
+  maxOutputTokens: number | undefined
+}): number | undefined {
+  // Unknown envelope: subtracting a budget from nothing would produce NaN —
+  // return undefined so the parameter is omitted and the SDK's own
+  // budget handling applies.
+  if (input.maxOutputTokens === undefined) return undefined
   const anthropicBudget = usesAnthropicMessagesTransport(input.model)
     ? input.options.thinking?.type === "enabled" && typeof input.options.thinking.budgetTokens === "number"
       ? input.options.thinking.budgetTokens

@@ -143,6 +143,23 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
       options,
     },
   )
+  // Logged after chat.params so the value is the transport *input*: what core
+  // hands to the LLM client. A plugin that rewrote or cleared the limit is
+  // reported as the source. Adapter-level behaviour is not reflected here —
+  // the Anthropic adapters still substitute 4096 (or 4096 + budget) when the
+  // input is undefined, and log their own warning.
+  yield* Effect.logInfo("llm output limit", {
+    providerID: input.model.providerID,
+    modelID: input.model.id,
+    maxOutputTokens: params.maxOutputTokens ?? "omitted",
+    core: coreMaxOutputTokens ?? "omitted",
+    source: ProviderTransform.outputTokenMaxSource(
+      input.model,
+      input.flags.outputTokenMax,
+      maxOutputTokens,
+      params.maxOutputTokens,
+    ),
+  })
 
   const { headers } = yield* input.plugin.trigger(
     "chat.headers",

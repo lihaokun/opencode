@@ -1029,6 +1029,72 @@ it.instance("loop delivers the shared working agreement on the wire", () =>
   }),
 )
 
+// Catalog models with no separate output cap declare output === context
+// (kimi-k2, mistral-large, …). Reserving the whole window made usable() 0, so
+// the preflight overflow check fired on the very first turn and every
+// following one — the loop never reached the provider (#105 review).
+function sharedWindowCfg(url: string) {
+  const config = providerCfg(url)
+  return {
+    ...config,
+    provider: {
+      ...config.provider,
+      test: {
+        ...config.provider.test,
+        models: {
+          ...config.provider.test.models,
+          "test-model": {
+            ...config.provider.test.models["test-model"],
+            limit: { context: 100_000, output: 100_000 },
+          },
+        },
+      },
+    },
+  }
+}
+
+it.instance("a model whose output limit spans the whole context still completes two turns (#105)", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(sharedWindowCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Shared window e2e",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const model = yield* ProviderSvc.use.getModel(ProviderV2.ID.make("test"), ModelV2.ID.make("test-model"))
+    expect(model.limit).toMatchObject({ context: 100_000, output: 100_000 })
+
+    for (const turn of [1, 2]) {
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: `turn ${turn}` }],
+      })
+      yield* llm.text(`reply ${turn}`)
+      // Before the fix the preflight overflow check fired on the first turn and
+      // the loop never reached the provider; bound it so a regression fails
+      // with a message instead of the bun test timeout.
+      const result = yield* prompt.loop({ sessionID: chat.id }).pipe(
+        Effect.timeoutOrElse({ duration: "5 seconds", orElse: () => Effect.die(`turn ${turn} never completed`) }),
+      )
+      expect(result.info.role).toBe("assistant")
+      if (result.info.role === "assistant") {
+        expect(result.info.error).toBeUndefined()
+        expect(result.info.finish).toBe("stop")
+      }
+    }
+
+    const inputs = yield* llm.inputs
+    const turns = inputs.filter((body) => JSON.stringify(body).includes("turn 2"))
+    expect(turns.length).toBeGreaterThan(0)
+  }),
+  // Outer budget above the per-turn 5s bound so a regression reports
+  // "never completed" instead of hitting bun's default test timeout.
+  20_000,
+)
+
 it.instance("explicit agent prompt opts out of the shared section on the wire", () =>
   Effect.gen(function* () {
     const marker = "CUSTOM_MARKER_PROMPT_AGENT_BUILD"

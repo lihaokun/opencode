@@ -507,7 +507,31 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
   const toolChoice = request.toolChoice ? yield* lowerToolChoice(request.toolChoice) : undefined
   const generation = request.generation
   const toolSchemaCompatibility = request.model.compatibility?.toolSchema
-  const outputLimit = request.model.defaults?.limits?.output ?? request.model.route.defaults.limits?.output ?? 4096
+  const thinking = yield* lowerThinking(request)
+  // max_tokens is mandatory on Anthropic Messages. A configured output limit is
+  // only a real bound when it is a finite positive number: 0 is the "unknown"
+  // shape and a missing `limits` is the default facade form, and neither may
+  // be mistaken for a declared 4096 (`?? 4096` conflated the two). The
+  // adapter-level fallback is declared explicitly instead of writing a
+  // fabricated 0 onto the wire.
+  const configured = request.model.defaults?.limits?.output ?? request.model.route.defaults.limits?.output
+  const knownOutputLimit = configured !== undefined && Number.isFinite(configured) && configured > 0 ? configured : undefined
+  const requested = generation?.maxTokens
+  const requestedMaxTokens = requested !== undefined && Number.isFinite(requested) && requested > 0 ? requested : undefined
+  // Anthropic requires max_tokens > budget_tokens. The fallback therefore grows
+  // by the thinking budget — the same total the AI SDK adapter derives for
+  // unknown models (4096 + budget). A known limit is passed through unchanged:
+  // this transport does not add the budget back on top of the caller's value
+  // (unlike the AI SDK adapter), which leaves the wire total one budget below
+  // the caller's envelope — a pre-existing difference documented in
+  // docs/fixes/provider-fix-output-token-max-fallback.md §4.3, not changed here.
+  const budget = thinking?.budget_tokens ?? 0
+  const resolvedMaxTokens = requestedMaxTokens ?? knownOutputLimit ?? Math.max(4096, budget + 4096)
+  if (requestedMaxTokens === undefined && knownOutputLimit === undefined) {
+    yield* Effect.logWarning(
+      `Anthropic Messages: no usable output limit for "${request.model.id}" (limits.output=${configured ?? "missing"}, maxTokens=${requested ?? "missing"}); using the adapter default max_tokens ${resolvedMaxTokens}.`,
+    )
+  }
   // Allocate the 4-breakpoint budget in invalidation order: tools → system →
   // messages. Tools live highest in the cache hierarchy, so when callers
   // over-mark we keep their tool hints and shed the message-tail ones first.
@@ -543,12 +567,12 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
     tools,
     tool_choice: toolChoice,
     stream: true as const,
-    max_tokens: generation?.maxTokens ?? outputLimit,
+    max_tokens: resolvedMaxTokens,
     temperature: generation?.temperature,
     top_p: generation?.topP,
     top_k: generation?.topK,
     stop_sequences: generation?.stop,
-    thinking: yield* lowerThinking(request),
+    thinking,
   }
 })
 
