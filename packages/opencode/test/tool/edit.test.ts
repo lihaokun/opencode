@@ -1,9 +1,9 @@
-import { afterEach, describe, expect } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
-import { EditTool } from "../../src/tool/edit"
+import { EditTool, replace } from "../../src/tool/edit"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -151,6 +151,7 @@ describe("tool.edit", () => {
         const result = yield* run({ filePath: filepath, oldString: "old content", newString: "new content" })
 
         expect(result.output).toContain("Edit applied successfully")
+        expect(result.output).not.toContain("Non-exact match")
         expect(yield* load(filepath)).toBe("new content here")
       }),
     )
@@ -272,6 +273,87 @@ describe("tool.edit", () => {
 
         yield* run({ filePath: filepath, oldString: "original", newString: "modified" })
         yield* Deferred.await(updated)
+      }),
+    )
+  })
+
+  describe("match safety", () => {
+    const oldString = "begin\n  keep\nend"
+    const newString = "begin\n  changed\nend"
+    const indented = "begin\n    keep\nend"
+    const repeated = `${oldString}\n${oldString}\n${indented}\n`
+
+    it.instance("rejects two exact matches before trying a differently indented third block (#124)", () =>
+      Effect.gen(function* () {
+        const dir = yield* TestInstance
+        const filePath = path.join(dir.directory, "proof.txt")
+        yield* put(filePath, repeated)
+
+        const error = yield* fail({ filePath, oldString, newString, replaceAll: false })
+        expect(error.message).toContain("Found multiple matches for oldString")
+        expect(error.message).toContain("1-3, 4-6")
+        expect(yield* loadRaw(filePath)).toBe(repeated)
+      }),
+    )
+
+    test("a unique exact match wins even when a similar block comes first", () => {
+      expect(replace(`${indented}\n${oldString}`, oldString, newString)).toBe(`${indented}\n${newString}`)
+    })
+
+    test("overlapping exact matches are ambiguous and report both columns", () => {
+      expect(() => replace("ababa", "aba", "x")).toThrow("1 (column 1), 1 (column 3)")
+    })
+
+    test("replaceAll changes only exact matches and requires at least one", () => {
+      expect(replace(repeated, oldString, newString, true)).toBe(`${newString}\n${newString}\n${indented}\n`)
+      expect(() => replace(indented, oldString, newString, true)).toThrow("Could not find oldString")
+      expect(replace("foo foo", "foo", "$&", true)).toBe("$& $&")
+    })
+
+    it.instance("rejects different indentation variants with no exact match and leaves the file intact", () =>
+      Effect.gen(function* () {
+        const dir = yield* TestInstance
+        const filePath = path.join(dir.directory, "proof.txt")
+        const original = `begin\n   keep\nend\n${indented}\n`
+        yield* put(filePath, original)
+
+        const error = yield* fail({ filePath, oldString, newString })
+        expect(error.message).toContain("Found multiple matches for oldString")
+        expect(yield* loadRaw(filePath)).toBe(original)
+      }),
+    )
+
+    test("rejects tied block anchors rather than picking the first", () => {
+      const content = "begin\n  keep0\nend\nbegin\n  keep1\nend"
+      expect(() => replace(content, "begin\n  keep2\nend", newString)).toThrow("Found multiple matches for oldString")
+    })
+
+    test("rejects different matches from separate fallback strategies", () => {
+      expect(() => replace("alpha  beta\nalpha beta", "  alpha  beta  ", "done")).toThrow("Found multiple matches")
+    })
+
+    test("rejects distinct whitespace matches within one line", () => {
+      expect(() => replace("prefix alpha beta; alpha\tbeta", "alpha  beta", "done")).toThrow("Found multiple matches")
+    })
+
+    test("a trailing newline is not a middle line for a block anchor", () => {
+      expect(() => replace("begin\nimportant\nend\n", "begin\nend\n", "done\n")).toThrow("Could not find oldString")
+    })
+
+    test("a fuzzy match consumes a requested line ending exactly once", () => {
+      expect(replace(`${indented}\nfooter`, `${oldString}\n`, `${newString}\n`)).toBe(`${newString}\nfooter`)
+    })
+
+    it.instance("reports one non-exact location even if several strategies find it", () =>
+      Effect.gen(function* () {
+        const dir = yield* TestInstance
+        const filePath = path.join(dir.directory, "proof.txt")
+        yield* put(filePath, `\uFEFFheader\n${indented}\nfooter\n`.replaceAll("\n", "\r\n"))
+
+        const result = yield* run({ filePath, oldString, newString })
+        expect(result.output).toContain("Non-exact match used (line-trimmed)")
+        expect(result.output).toContain("Matched lines: 2-4")
+        expect(yield* loadRaw(filePath)).toBe(`\uFEFFheader\n${newString}\nfooter\n`.replaceAll("\n", "\r\n"))
       }),
     )
   })
