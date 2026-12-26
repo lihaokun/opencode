@@ -5,6 +5,7 @@ import { ArgsProvider } from "../../../../src/context/args"
 import { KVProvider, useKV } from "../../../../src/context/kv"
 import { ProjectProvider, useProject } from "../../../../src/context/project"
 import { SDKProvider } from "../../../../src/context/sdk"
+import { RouteProvider, useRoute } from "../../../../src/context/route"
 import { SyncProvider, useSync } from "../../../../src/context/sync"
 import { PermissionProvider } from "../../../../src/context/permission"
 import { ExitProvider } from "../../../../src/context/exit"
@@ -27,6 +28,7 @@ export async function mount(override?: FetchHandler, state?: string) {
   const events = createEventSource()
   let sync!: ReturnType<typeof useSync>
   let project!: ReturnType<typeof useProject>
+  let route!: ReturnType<typeof useRoute>
   let kv!: ReturnType<typeof useKV>
   let done!: () => void
   const ready = new Promise<void>((resolve) => {
@@ -34,6 +36,7 @@ export async function mount(override?: FetchHandler, state?: string) {
   })
 
   function Probe() {
+    route = useRoute()
     const ctx: Ctx = { kv: useKV(), project: useProject(), sync: useSync() }
     onMount(() => {
       sync = ctx.sync
@@ -52,9 +55,11 @@ export async function mount(override?: FetchHandler, state?: string) {
             <PermissionProvider>
               <ProjectProvider>
                 <ExitProvider exit={() => {}}>
-                  <SyncProvider>
-                    <Probe />
-                  </SyncProvider>
+                  <RouteProvider>
+                    <SyncProvider>
+                      <Probe />
+                    </SyncProvider>
+                  </RouteProvider>
                 </ExitProvider>
               </ProjectProvider>
             </PermissionProvider>
@@ -66,5 +71,5 @@ export async function mount(override?: FetchHandler, state?: string) {
 
   await ready
   await wait(() => sync.status === "complete")
-  return { app, emit: events.emit, kv, project, sync, session: calls.session }
+  return { app, emit: events.emit, kv, project, route, sync, session: calls.session }
 }

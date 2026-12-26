@@ -2,7 +2,8 @@ import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { createSimpleContext } from "./helper"
-import { batch, onCleanup, onMount } from "solid-js"
+import { batch, createSignal, onCleanup, onMount } from "solid-js"
+import { subscribeRemote } from "./event-stream"
 
 export type EventSource = {
   subscribe: (handler: (event: GlobalEvent) => void) => Promise<() => void>
@@ -18,7 +19,10 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
     events?: EventSource
   }) => {
     const abort = new AbortController()
-    let sse: AbortController | undefined
+    const [connection, setConnection] = createSignal<"connecting" | "connected" | "reconnecting">(
+      props.events ? "connected" : "connecting",
+    )
+    let unsubscribe: (() => void) | undefined
 
     function createSDK() {
       return createOpencodeClient({
@@ -30,7 +34,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
       })
     }
 
-    let sdk = createSDK()
+    const sdk = createSDK()
 
     const handlers = new Set<(event: GlobalEvent) => void>()
     const emitter = {
@@ -48,8 +52,6 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
     let queue: GlobalEvent[] = []
     let timer: Timer | undefined
     let last = 0
-    const retryDelay = 1000
-    const maxRetryDelay = 30000
 
     const flush = () => {
       if (queue.length === 0) return
@@ -80,46 +82,29 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
     }
 
     function startSSE() {
-      sse?.abort()
-      const ctrl = new AbortController()
-      sse = ctrl
-      ;(async () => {
-        let attempt = 0
-        while (true) {
-          if (abort.signal.aborted || ctrl.signal.aborted) break
-
-          const events = await sdk.global.event({
-            signal: ctrl.signal,
-            sseMaxRetryAttempts: 0,
-          })
-
-          if (Flag.OPENCODE_EXPERIMENTAL_WORKSPACES) {
-            // Start syncing workspaces, it's important to do this after
-            // we've started listening to events
-            await sdk.sync.start().catch(() => {})
+      if (props.events || abort.signal.aborted) return
+      if (unsubscribe) {
+        unsubscribe()
+        setConnection("reconnecting")
+      }
+      unsubscribe = subscribeRemote({
+        client: sdk,
+        receive(event) {
+          setConnection("connected")
+          if (event.payload.type === "server.connected" && Flag.OPENCODE_EXPERIMENTAL_WORKSPACES) {
+            void sdk.sync.start().catch(() => {})
           }
-
-          for await (const event of events.stream) {
-            if (ctrl.signal.aborted) break
-            handleEvent(event)
-          }
-
-          if (timer) clearTimeout(timer)
-          if (queue.length > 0) flush()
-          attempt += 1
-          if (abort.signal.aborted || ctrl.signal.aborted) break
-
-          // Exponential backoff
-          const backoff = Math.min(retryDelay * 2 ** (attempt - 1), maxRetryDelay)
-          await new Promise((resolve) => setTimeout(resolve, backoff))
-        }
-      })().catch(() => {})
+          handleEvent(event)
+        },
+        disconnected: () => setConnection("reconnecting"),
+      })
     }
 
     onMount(async () => {
       if (props.events) {
         const unsub = await props.events.subscribe(handleEvent)
-        onCleanup(unsub)
+        if (abort.signal.aborted) return unsub()
+        unsubscribe = unsub
 
         if (Flag.OPENCODE_EXPERIMENTAL_WORKSPACES) {
           // Start syncing workspaces, it's important to do this after
@@ -133,12 +118,16 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
 
     onCleanup(() => {
       abort.abort()
-      sse?.abort()
+      unsubscribe?.()
       if (timer) clearTimeout(timer)
       handlers.clear()
     })
 
     return {
+      remote: !props.events,
+      connection,
+      reconnect: startSSE,
+      signal: abort.signal,
       get client() {
         return sdk
       },

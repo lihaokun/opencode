@@ -112,6 +112,14 @@ if (sseTypesPatched === sseTypesSource) {
 }
 await Bun.write(sseTypesPath, sseTypesPatched)
 
+// Aborting fetch can error the response before the SSE abort listener runs.
+// reader.cancel() then rejects asynchronously, outside the generated try/catch.
+const ssePath = "./src/v2/gen/core/serverSentEvents.gen.ts"
+const sseSource = await Bun.file(ssePath).text()
+const ssePatched = sseSource.replace(/(?:void )?reader\.cancel\(\)(?!\.)/, "void reader.cancel().catch(() => {})")
+if (ssePatched === sseSource) throw new Error(`Check generated SSE cancellation (${ssePath})`)
+await Bun.write(ssePath, ssePatched)
+
 await $`bun prettier --write src/gen`
 await $`bun prettier --write src/v2`
 await $`rm -rf dist`
