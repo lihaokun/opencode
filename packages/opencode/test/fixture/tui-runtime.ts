@@ -25,7 +25,10 @@ export function createTuiResolvedKeybinds(input: Partial<TuiKeybind.Keybinds> = 
 export function createTuiResolvedConfig(input: ResolvedInput = {}): HostResolved {
   return {
     ...resolve(input, { terminalSuspend: process.platform !== "win32" }),
-    plugin_origins: input.plugin_origins,
+    // Always a list: `undefined` makes TuiPluginRuntime.init fall back to the real
+    // TuiConfig.pluginOrigins(), which builds the memoized layer with the current
+    // cwd and, inside the repo, installs the plugin SDK into <repo>/.opencode (#119).
+    plugin_origins: input.plugin_origins ?? [],
   }
 }
 
