@@ -24,7 +24,8 @@ import { SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
-import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA } from "@opentui/core"
+import { BoxRenderable, MouseButton, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA } from "@opentui/core"
+import type { MouseEvent } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
 import type {
   AssistantMessage,
@@ -78,6 +79,8 @@ import { collapseToolOutput } from "../../util/collapse-tool-output"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
 import { getRevertDiffFiles } from "../../util/revert-diff"
+import { Selection } from "../../util/selection"
+import { messageMouseAction } from "./message-mouse"
 import { compareMessageToRevert, earliestMessage, latestMessage } from "../../util/session"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
@@ -200,6 +203,17 @@ export function Session() {
     setEpilogue(sessionEpilogue({ title, sessionID: session()?.id }))
   })
   onCleanup(() => setEpilogue())
+  // Set on a right-button down that copied the selection; the matching up
+  // clears it instead of opening the message menu. Tracked on the session
+  // route's outer box rather than per message row: a press that starts
+  // outside any row (or on a different row) and ends on a user message must
+  // not be mistaken for that row's own press (review of PR #88, round 3).
+  let rightPressCopied = false
+  const rightPress = (event: MouseEvent) => {
+    if (event.button !== MouseButton.RIGHT) return
+    rightPressCopied =
+      Boolean(renderer.getSelection()?.getSelectedText()) && Selection.copy(renderer, toast, clipboard)
+  }
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
   const descendants = createMemo(() => {
     const rootID = session()?.parentID ?? session()?.id
@@ -623,7 +637,13 @@ export function Session() {
       },
       run: async () => {
         const status = sync.data.session_status?.[route.sessionID]
-        if (status?.type !== "idle") await sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {})
+        // Undo rolls the session back to a point; work still running below
+        // that point (subagents, background shells) should not outlive it,
+        // and a survivor's completion notice would race the revert. So the
+        // abort cascades, unlike the plain esc interrupt.
+        if (status?.type !== "idle") {
+          await sdk.client.session.abort({ sessionID: route.sessionID, cascade: "true" }).catch(() => {})
+        }
         const revert = session()?.revert
         const message = latestMessage(
           messages(),
@@ -1120,7 +1140,15 @@ export function Session() {
         }}
       >
         <box flexDirection="row" flexGrow={1} minHeight={0}>
-          <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1}>
+          <box
+            flexGrow={1}
+            minHeight={0}
+            paddingBottom={1}
+            paddingLeft={2}
+            paddingRight={2}
+            gap={1}
+            onMouseDown={rightPress}
+          >
             <Show when={session()}>
               <scrollbox
                 ref={(r) => (scroll = r)}
@@ -1210,8 +1238,26 @@ export function Session() {
                       <Match when={message.role === "user"}>
                         <UserMessage
                           index={index()}
-                          onMouseUp={() => {
-                            if (renderer.getSelection()?.getSelectedText()) return
+                          onMouseUp={(event) => {
+                            // Issue #69: left click is for focus and selection
+                            // only; right click opens the message menu — the
+                            // selection-copy happened on the matching down
+                            // (the route's onMouseDown, which sees every
+                            // press), which also tells this handler whether
+                            // the press was already spent.
+                            const action = messageMouseAction({
+                              button: event.button,
+                              selectionText: renderer.getSelection()?.getSelectedText(),
+                              consumedByCopy: rightPressCopied,
+                            })
+                            rightPressCopied = false
+                            if (action === "none") return
+                            if (action === "copy") {
+                              Selection.copy(renderer, toast, clipboard)
+                              event.preventDefault()
+                              event.stopPropagation()
+                              return
+                            }
                             dialog.replace(() => (
                               <DialogMessage
                                 messageID={message.id}
@@ -1309,7 +1355,7 @@ export function Session() {
 function UserMessage(props: {
   message: UserMessage
   parts: Part[]
-  onMouseUp: () => void
+  onMouseUp: (event: MouseEvent) => void
   index: number
   pending?: number
 }) {

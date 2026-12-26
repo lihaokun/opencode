@@ -45,6 +45,16 @@ export const MessagesQuery = Schema.Struct({
   limit: Schema.optional(Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
   before: Schema.optional(Schema.String),
 })
+export const AbortQuery = Schema.Struct({
+  ...WorkspaceRoutingQueryFields,
+  // Teardown callers (fcode run's agent-wait ceiling, ACP session/close and
+  // session/cancel, the TUI's /undo) ask for the whole tree to stop; the
+  // default interrupts only the session's own run (see
+  // SessionRunState.CancelOptions).
+  cascade: Schema.optional(QueryBoolean).annotate({
+    description: "Also cancel the session's descendants and their background jobs",
+  }),
+})
 export const StatusMap = Schema.Record(Schema.String, SessionStatus.Info)
 export const UpdatePayload = Schema.Struct({
   title: Schema.optional(Schema.String),
@@ -260,14 +270,15 @@ export const SessionApi = HttpApi.make("session")
         ),
         HttpApiEndpoint.post("abort", SessionPaths.abort, {
           params: { sessionID: SessionID },
-          query: WorkspaceRoutingQuery,
+          query: AbortQuery,
           success: described(Schema.Boolean, "Aborted session"),
           error: HttpApiError.BadRequest,
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.abort",
             summary: "Abort session",
-            description: "Abort an active session and stop any ongoing AI processing or command execution.",
+            description:
+              "Abort an active session and stop any ongoing AI processing or command execution. By default only the session's own run is interrupted; pass `cascade=true` to also stop its subagents and background shells.",
           }),
         ),
         HttpApiEndpoint.post("init", SessionPaths.init, {

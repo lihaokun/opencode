@@ -1,6 +1,7 @@
 import { render, TimeToFirstDraw, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { registerOpencodeSpinner } from "./component/register-spinner"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
+import { type CommandContext } from "@opentui/keymap"
 import { Deferred, Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -74,7 +75,9 @@ import {
   COMMAND_PALETTE_COMMAND,
   OPENCODE_BASE_MODE,
   OpencodeKeymapProvider,
+  formatKeySequence,
   registerOpencodeKeymap,
+  type FormatConfig,
   useBindings,
   useOpencodeKeymap,
 } from "./keymap"
@@ -86,6 +89,7 @@ import * as TuiAudio from "./audio"
 import { win32DisableProcessedInput, win32FlushInputBuffer } from "./terminal-win32"
 import { destroyRenderer } from "./util/renderer"
 import { cliErrorMessage, errorFormat } from "./util/error"
+import { confirmExit, EXIT_CONFIRM_WINDOW_MS, type ExitConfirmState } from "./util/confirm-exit"
 
 registerOpencodeSpinner()
 
@@ -164,6 +168,21 @@ function errorMessage(error: unknown) {
     return error.data.message
   }
   return error instanceof Error ? error.message : String(error)
+}
+
+/** The key sequence that fired `command`, formatted for the exit toast. The
+ * event a binding hands its command is only the last key of a sequence (for
+ * `<leader>q` it is the bare `q`, which on its own only types into the
+ * prompt), so the label comes from the registered binding instead: the one
+ * whose last stroke matches the event. Returns "" when no registered binding
+ * ends in that key. */
+function exitSequenceLabel(keymap: CommandContext["keymap"], event: CommandContext["event"], config: FormatConfig) {
+  const bindings = keymap.getCommandBindings({ visibility: "registered", commands: ["app.exit"] }).get("app.exit")
+  const binding = bindings?.find((binding) => {
+    const last = binding.sequence.at(-1)
+    return last !== undefined && keymap.createKeyMatcher(last.stroke)(event)
+  })
+  return formatKeySequence(binding?.sequence, config)
 }
 
 function isVersionGreater(left: string, right: string) {
@@ -410,6 +429,8 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     }),
   )
   const [ready, setReady] = createSignal(false)
+  const [exitConfirm, setExitConfirm] = createSignal<ExitConfirmState>({ count: 0, firstAt: undefined })
+  onCleanup(() => setExitConfirm({ count: 0, firstAt: undefined }))
   props.pluginHost
     .start({
       api,
@@ -846,8 +867,32 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         title: "Exit the app",
         slashName: "exit",
         slashAliases: ["quit", "q"],
-        run: () => exit(),
         category: "System",
+        run: (ctx: CommandContext) => {
+          // Two kinds of entry reach this command. A key press (ctrl+c,
+          // ctrl+d, <leader>q — the app_exit binding below) can be a
+          // mispress, so it goes through the two-press guard. Programmatic
+          // dispatch — the /exit slash command, the palette, a plugin's
+          // command.execute event — is an explicit intent and exits at once.
+          // The keymap's synthetic command event has name "command", which
+          // no physical key produces (opentui's key parser never emits it),
+          // so that is the discriminator.
+          if (ctx.event.name === "command") {
+            exit()
+            return
+          }
+          const decision = confirmExit(exitConfirm(), Date.now(), EXIT_CONFIRM_WINDOW_MS)
+          setExitConfirm(decision.next)
+          if (decision.decision === "exit") {
+            exit()
+            return
+          }
+          toast.show({
+            variant: "info",
+            message: `Press ${exitSequenceLabel(ctx.keymap, ctx.event, tuiConfig)} again to exit`,
+            duration: EXIT_CONFIRM_WINDOW_MS,
+          })
+        },
       },
       {
         name: "app.debug",
@@ -996,6 +1041,14 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
       if (!current?.focused) return true
       return current.current.input === ""
     },
+    // The binding stays a string command on purpose: the keymap only
+    // associates registered bindings with a command when `cmd` is its name,
+    // and that association is what the command palette footer ("ctrl+c,
+    // ctrl+d, ctrl+x q" on "Exit the app") and the which-key "System" group
+    // and title are rendered from (review of PR #88). An inline function
+    // here would also drop the registered aliases/comma expansion for the
+    // toast. The two-press guard lives in the command's run, which can tell
+    // a key press from a programmatic dispatch by the event it is handed.
     bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]),
   }))
 
@@ -1052,12 +1105,9 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     const skipped = kv.get("skipped_version")
     if (skipped && !isVersionGreater(version, skipped)) return
 
-    const choice = await DialogConfirm.show(
-      dialog,
-      `Update Available`,
-      `A new release v${version} is available. Would you like to update now?`,
-      "skip",
-    )
+    const choice = await DialogConfirm.show(dialog, `Update Available`, `A new release v${version} is available. Would you like to update now?`, {
+      label: "skip",
+    })
 
     if (choice === false) {
       kv.set("skipped_version", version)

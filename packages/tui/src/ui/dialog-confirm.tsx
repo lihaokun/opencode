@@ -12,6 +12,11 @@ export type DialogConfirmProps = {
   onConfirm?: () => void
   onCancel?: () => void
   label?: string
+  /** Which button return presses first. Defaults to "confirm". Pass
+   * "cancel" for destructive confirms so pressing return twice — once on
+   * the menu item that opened the dialog, once out of habit — lands on
+   * cancel instead of committing the action. */
+  initialActive?: "confirm" | "cancel"
 }
 
 export type DialogConfirmResult = boolean | undefined
@@ -20,7 +25,7 @@ export function DialogConfirm(props: DialogConfirmProps) {
   const dialog = useDialog()
   const { theme } = useTheme()
   const [store, setStore] = createStore({
-    active: "confirm" as "confirm" | "cancel",
+    active: (props.initialActive ?? "confirm") as "confirm" | "cancel",
   })
 
   useBindings(() => ({
@@ -90,7 +95,12 @@ export function DialogConfirm(props: DialogConfirmProps) {
   )
 }
 
-DialogConfirm.show = (dialog: DialogContext, title: string, message: string, label?: string) => {
+export type DialogConfirmOptions = {
+  label?: string
+  initialActive?: "confirm" | "cancel"
+}
+
+DialogConfirm.show = (dialog: DialogContext, title: string, message: string, options?: DialogConfirmOptions) => {
   return new Promise<DialogConfirmResult>((resolve) => {
     dialog.replace(
       () => (
@@ -99,7 +109,8 @@ DialogConfirm.show = (dialog: DialogContext, title: string, message: string, lab
           message={message}
           onConfirm={() => resolve(true)}
           onCancel={() => resolve(false)}
-          label={label}
+          label={options?.label}
+          initialActive={options?.initialActive}
         />
       ),
       () => resolve(undefined),

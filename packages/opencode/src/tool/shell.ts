@@ -719,7 +719,9 @@ export const ShellTool = Tool.define(
                 sessionID: ctx.sessionID,
                 parts: [{ type: "text", text: backgroundPreview(body, yield* trunc.limits(), 1).output }],
               },
-              "current",
+              // Nobody typed this: over an active revert it must not settle the
+              // revert (which would delete the reverted messages for good).
+              { identity: "current", overRevert: "defer" },
             )
             .pipe(
               Effect.catchCauseIf(
@@ -748,9 +750,13 @@ export const ShellTool = Tool.define(
           type: "shell",
           title: commandPreview(input.command, 80),
           // Same shape agent delegation uses: cancelBackgroundJobs walks the
-          // session graph through this, so agent_stop and interrupt reach the
-          // process, and a stopped session is never woken by the completion
-          // notification.
+          // session graph through this, so agent_stop, session removal and the
+          // cascading abort (cascade=true: fcode run's ceiling, ACP close) reach
+          // the process and a stopped session is never woken by the completion
+          // notification. The plain interrupt (session.abort without cascade,
+          // the TUI's esc) is the exception: it leaves this job running, and
+          // the completion notification below then wakes the interrupted
+          // session for another turn.
           metadata: { sessionId: ctx.sessionID },
           run,
         })
