@@ -169,6 +169,24 @@ const layer = Layer.effect(
             description: def.description,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
+                // Same gate the built-in tools get from Tool.define's wrap:
+                // the args a tool executes with (the model's, or a plugin's
+                // `updatedInput` rewrite) are checked against the plugin's
+                // own Zod schema before the plugin body runs. Legacy
+                // non-Zod tools have no schema here and are not validated.
+                const parsed = zodParams ? zodParams.safeParse(args) : undefined
+                if (parsed && !parsed.success) {
+                  return yield* Effect.die(
+                    new Tool.InvalidArgumentsError({
+                      tool: id,
+                      // Zod v4 messages name the type, not the value.
+                      detail: parsed.error.issues
+                        .map((issue) => `${issue.path.map(String).join(".") || "(root)"}: ${issue.message}`)
+                        .join("; "),
+                    }),
+                  )
+                }
+                const input = parsed ? parsed.data : args
                 // Bridge the host's Effect-based `ask` into a Promise-returning
                 // function for the plugin to make sure context persists
                 const bridge = yield* EffectBridge.make()
@@ -178,7 +196,7 @@ const layer = Layer.effect(
                   directory: ctx.directory,
                   worktree: ctx.worktree,
                 }
-                const result = yield* Effect.promise(() => def.execute(args as any, pluginCtx))
+                const result = yield* Effect.promise(() => def.execute(input as any, pluginCtx))
                 const output = typeof result === "string" ? result : result.output
                 const metadata = typeof result === "string" ? {} : (result.metadata ?? {})
                 const attachments = typeof result === "string" ? undefined : result.attachments

@@ -11,13 +11,17 @@ const it = testEffect(LayerNode.compile(LayerNode.group([Truncate.node, Agent.no
 
 const params = Schema.Struct({ input: Schema.String })
 
-function makeCtx(): Tool.Context {
+// Mirrors SessionTools.resolve: visibleInput is the very object the tool
+// executes with (no rewrite). Passing a different object makes Tool.define's
+// wrap treat the call as plugin-rewritten and redact the schema error.
+function makeCtx(args: Record<string, unknown> = {}): Tool.Context {
   return {
     sessionID: SessionID.descending(),
     messageID: MessageID.ascending(),
     agent: "build",
     abort: new AbortController().signal,
     messages: [],
+    visibleInput: args,
     metadata() {
       return Effect.void
     },
@@ -96,12 +100,13 @@ describe("Tool.define", () => {
           },
         }),
       )
-      const ctx = makeCtx()
       const tool = yield* info.init()
       const execute = tool.execute as unknown as (args: unknown, ctx: Tool.Context) => ReturnType<typeof tool.execute>
 
-      yield* execute({}, ctx)
-      yield* execute({ count: "7" }, ctx)
+      const first = {}
+      const second = { count: "7" }
+      yield* execute(first, makeCtx(first))
+      yield* execute(second, makeCtx(second))
 
       expect(calls).toEqual([{ count: 5 }, { count: 7 }])
     }),
@@ -135,7 +140,8 @@ describe("Tool.define", () => {
       const execute = tool.execute as unknown as (args: unknown, ctx: Tool.Context) => ReturnType<typeof tool.execute>
 
       // Missing required `question` field on the first questions[] entry.
-      const exit = yield* execute({ questions: [{ options: ["a"] }] }, makeCtx()).pipe(Effect.exit)
+      const invalid: Record<string, unknown> = { questions: [{ options: ["a"] }] }
+      const exit = yield* execute(invalid, makeCtx(invalid)).pipe(Effect.exit)
       expect(Exit.isFailure(exit)).toBe(true)
       if (!Exit.isFailure(exit)) return
 

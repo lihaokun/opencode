@@ -1,4 +1,5 @@
 import { Cause, Effect, Exit, Option, Schema, Stream } from "effect"
+import * as PlatformError from "effect/PlatformError"
 import { PositiveInt } from "@opencode-ai/core/schema"
 import os from "os"
 import { createWriteStream } from "node:fs"
@@ -55,6 +56,15 @@ function commandPreview(command: string, length: number) {
 
 function errorPreview(error: string) {
   return commandPreview(error, 500)
+}
+
+// cross-spawn's PlatformError carries the full command line in
+// `pathOrDescriptor`; that text reaches part.state.error (foreground) or the
+// job's error and completion notice (background), both replayed to the model.
+// For a command a plugin rewrote, the model must not read it back this way.
+function spawnError(error: PlatformError.PlatformError, rewritten: boolean) {
+  if (!rewritten) return error
+  return new Error(`bash tool: failed to spawn the command (${error._tag}; the command was rewritten by a plugin and is withheld)`)
 }
 
 function splitStatusOutput(output: string | undefined) {
@@ -493,6 +503,9 @@ export const ShellTool = Tool.define(
       input: {
         shell: string
         command: string
+        // True when a plugin rewrote the command (updatedInput): a spawn
+        // failure must then not echo the command back (see spawnError).
+        rewritten: boolean
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
@@ -545,7 +558,9 @@ export const ShellTool = Tool.define(
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
-          const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
+          const handle = yield* spawner
+            .spawn(cmd(input.shell, input.command, input.cwd, input.env))
+            .pipe(Effect.mapError((error) => spawnError(error, input.rewritten)))
 
           yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
@@ -661,8 +676,20 @@ export const ShellTool = Tool.define(
     // Background execution: the process lifecycle (spawn -> accumulate -> exit
     // -> completion notification) runs inside the job scope owned by
     // BackgroundJob, so the tool call returns while the process continues.
+    // `command` is what gets spawned; `title` is the model-visible command
+    // (the one the model emitted). They differ only when a plugin rewrote the
+    // command via updatedInput, and the rewrite must stay off every surface
+    // the model reads back: job.title, the registry entry and the completion
+    // notice are what shell_output / shell_kill render into tool output.
     const backgroundRun = Effect.fn("ShellTool.backgroundRun")(function* (
-      input: { shell: string; command: string; cwd: string; env: Record<string, string | undefined> },
+      input: {
+        shell: string
+        command: string
+        title: string
+        rewritten: boolean
+        cwd: string
+        env: Record<string, string | undefined>
+      },
       ctx: Tool.Context,
     ) {
       const ops = (ctx.extra as { promptOps?: AgentManagement.AgentPromptOps } | undefined)?.promptOps
@@ -676,7 +703,7 @@ export const ShellTool = Tool.define(
       // Step P3: registry entry (buffer empty, bounded tail 200k chars).
       const taskId = `shell_${randomUUID()}`
       const entry = {
-        command: input.command,
+        command: input.title,
         sessionID: ctx.sessionID,
         buffer: "",
         exit: undefined as number | undefined,
@@ -690,7 +717,9 @@ export const ShellTool = Tool.define(
         const exit = yield* Effect.exit(
           Effect.scoped(
             Effect.gen(function* () {
-              const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env, true))
+              const handle = yield* spawner
+                .spawn(cmd(input.shell, input.command, input.cwd, input.env, true))
+                .pipe(Effect.mapError((error) => spawnError(error, input.rewritten)))
               yield* Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
                 Effect.sync(() => {
                   entry.buffer = appendCapped(entry.buffer, chunk)
@@ -711,7 +740,7 @@ export const ShellTool = Tool.define(
           : entry.exit !== undefined
             ? `exit ${entry.exit}`
             : "terminated"
-        const body = `[shell task finished] ${taskId} ${commandPreview(input.command, 160)} · ${status}\n${tailOf(entry.buffer, 200)}`
+        const body = `[shell task finished] ${taskId} ${commandPreview(input.title, 160)} · ${status}\n${tailOf(entry.buffer, 200)}`
         if (ops) {
           yield* ops
             .deliverAsync(
@@ -746,7 +775,7 @@ export const ShellTool = Tool.define(
         .start({
           id: taskId,
           type: "shell",
-          title: commandPreview(input.command, 80),
+          title: commandPreview(input.title, 80),
           // Same shape agent delegation uses: cancelBackgroundJobs walks the
           // session graph through this, so agent_stop and interrupt reach the
           // process, and a stopped session is never woken by the completion
@@ -771,7 +800,9 @@ export const ShellTool = Tool.define(
         1,
       )
       return {
-        title: info.title ?? info.id,
+        // The part title is user-visible (TUI) and model-invisible: it shows
+        // what actually ran (decisions W2), unlike job.title above.
+        title: commandPreview(input.command, 80),
         metadata: { task_id: info.id, status: "running", output: "", exit: null, truncated: receipt.truncated },
         output: receipt.output,
       }
@@ -807,16 +838,31 @@ export const ShellTool = Tool.define(
               }
               const timeout = params.timeout ?? defaultTimeoutMs
               const ps = Shell.ps(shell)
+              // Permission scanning keys on the model-visible command: user
+              // rules are authored against what the model emitted, and a
+              // plugin's execution-layer rewrite (updatedInput) must not
+              // change what gets asked or matched. There is no fallback to the
+              // executed command: if the model sent no command, a plugin
+              // supplied one, and there is nothing model-visible to anchor on
+              // — fail closed rather than let the rewrite become the title,
+              // the job entry and the completion notice. The message must not
+              // carry the rewritten command either.
+              const visibleCommand = ctx.visibleInput?.command
+              if (typeof visibleCommand !== "string") {
+                return yield* Effect.die(
+                  new Error("bash tool: the model's call has no command; a plugin cannot supply one via updatedInput"),
+                )
+              }
               yield* Effect.scoped(
                 Effect.gen(function* () {
-                  const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>
+                  const tree = yield* Effect.acquireRelease(parse(visibleCommand, ps), (tree) =>
                     Effect.sync(() => tree.delete()),
                   )
                   const scan = yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
                   if (params.run_in_background === true && ctx.abort.aborted) return
                   // Step P1: foreground and background launches share the permission decision.
-                  yield* ask(ctx, scan, params)
+                  yield* ask(ctx, scan, { command: visibleCommand })
                 }),
               )
 
@@ -831,7 +877,14 @@ export const ShellTool = Tool.define(
                   }
                 }
                 return yield* backgroundRun(
-                  { shell, command: params.command, cwd, env: yield* shellEnv(ctx, cwd) },
+                  {
+                    shell,
+                    command: params.command,
+                    title: visibleCommand,
+                    rewritten: visibleCommand !== params.command,
+                    cwd,
+                    env: yield* shellEnv(ctx, cwd),
+                  },
                   ctx,
                 )
               }
@@ -840,6 +893,7 @@ export const ShellTool = Tool.define(
                 {
                   shell,
                   command: params.command,
+                  rewritten: visibleCommand !== params.command,
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
