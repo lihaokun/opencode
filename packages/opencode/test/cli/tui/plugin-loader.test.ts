@@ -782,6 +782,7 @@ export default {
   })
 
   process.env.OPENCODE_PLUGIN_META_FILE = path.join(tmp.path, "plugin-meta.json")
+  const wait = spyOn(TuiConfig, "waitForDependencies").mockResolvedValue()
   const cwd = spyOn(process, "cwd").mockImplementation(() => tmp.path)
 
   try {
@@ -802,6 +803,7 @@ export default {
   } finally {
     await TuiPluginRuntime.dispose()
     cwd.mockRestore()
+    wait.mockRestore()
     delete process.env.OPENCODE_PLUGIN_META_FILE
 
     if (backupJson === undefined) {
