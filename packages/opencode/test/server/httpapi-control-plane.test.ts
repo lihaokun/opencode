@@ -8,6 +8,7 @@ import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { Auth } from "../../src/auth"
 import { Config } from "../../src/config/config"
+import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Installation } from "../../src/installation"
 import { ServerAuth } from "../../src/server/auth"
 import { RootHttpApi } from "../../src/server/routes/instance/httpapi/api"
@@ -38,6 +39,16 @@ const apiLayer = HttpRouter.serve(
   Layer.provideMerge(NodeHttpServer.layerTest),
   Layer.provide(Layer.mock(Auth.Service)({})),
   Layer.provide(Layer.mock(Config.Service)({})),
+  Layer.provide(
+    Layer.mock(EventV2Bridge.Service)({
+      publishSync: (definition, data, options) =>
+        ({ id: options?.id ?? "", type: definition.type, data }) as never,
+      listenSync: () => () => {},
+      onPublishedSync: () => () => {},
+      onSequenceChange: () => () => {},
+      runOrderedSync: (run) => run(),
+    }),
+  ),
   Layer.provide(Layer.mock(Installation.Service)({})),
   Layer.provide(
     Layer.mock(MoveSession.Service)({

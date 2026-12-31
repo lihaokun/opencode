@@ -1,30 +1,33 @@
+import { Context, Data, Effect, Layer, Option, Schema } from "effect"
+import { HttpClient, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { HttpApiMiddleware } from "effect/unstable/httpapi"
+import { Socket } from "effect/unstable/socket"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import type { Target } from "@/control-plane/types"
 import { Workspace } from "@/control-plane/workspace"
 import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runtime"
-import { Session } from "@/session/session"
-import { HttpApiProxy } from "./proxy"
-import * as Fence from "@/server/shared/fence"
+import { parse, wait } from "@/server/shared/fence"
+import {
+  EXPECTED_SCOPE_HEADER,
+  SCOPE_HEADER,
+  encodeScopeHeader,
+  parseExpectedScope,
+} from "@/server/shared/scope-header"
 import { getWorkspaceRouteSessionID, isLocalWorkspaceRoute, workspaceProxyURL } from "@/server/shared/workspace-routing"
+import { Session } from "@/session/session"
 import { NotFoundError } from "@/storage/storage"
-import { Flag } from "@opencode-ai/core/flag/flag"
-import { Context, Data, Effect, Layer, Option, Schema } from "effect"
-import { HttpClient, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
-import { HttpApiMiddleware } from "effect/unstable/httpapi"
-import * as Socket from "effect/unstable/socket/Socket"
 import { InvalidRequestError } from "../errors"
+import { HttpApiProxy } from "./proxy"
 
-// Query fields this middleware reads from the URL. Spread into every
-// endpoint query schema in groups that apply WorkspaceRoutingMiddleware,
-// otherwise HttpApi rejects requests carrying these params with 400.
-// HttpApiMiddleware in effect-smol cannot declare query params today —
-// remove this once upstream supports middleware-declared query schemas.
 export const WorkspaceRoutingQueryFields = {
   directory: Schema.optional(Schema.String),
   workspace: Schema.optional(Schema.String),
 }
 
 export const WorkspaceRoutingQuery = Schema.Struct(WorkspaceRoutingQueryFields)
+
+const InvalidWorkspaceID = Symbol("InvalidWorkspaceID")
 
 type RemoteTarget = Extract<Target, { type: "remote" }>
 
@@ -40,7 +43,6 @@ type RequestPlan = Data.TaggedEnum<{
   }
 }>
 const RequestPlan = Data.taggedEnum<RequestPlan>()
-const InvalidWorkspaceID = Symbol("InvalidWorkspaceID")
 
 export class WorkspaceRouteContext extends Context.Service<
   WorkspaceRouteContext,
@@ -58,12 +60,12 @@ export class WorkspaceRoutingMiddleware extends HttpApiMiddleware.Service<
   }
 >()("@opencode/ExperimentalHttpApiWorkspaceRouting") {}
 
-function requestURL(request: HttpServerRequest.HttpServerRequest): URL {
-  return new URL(request.url, "http://localhost")
-}
-
 function configuredWorkspaceID(): WorkspaceV2.ID | undefined {
   return Flag.OPENCODE_WORKSPACE_ID ? WorkspaceV2.ID.make(Flag.OPENCODE_WORKSPACE_ID) : undefined
+}
+
+function requestURL(request: HttpServerRequest.HttpServerRequest): URL {
+  return new URL(request.url, "http://opencode.internal")
 }
 
 function selectedWorkspaceID(url: URL, sessionWorkspaceID?: WorkspaceV2.ID): WorkspaceV2.ID | undefined {
@@ -83,8 +85,20 @@ function selectedV2WorkspaceID(
   return workspaceID.value
 }
 
+export function decodeHeaderDirectory(input: string): string {
+  try {
+    return decodeURIComponent(input)
+  } catch {
+    return input
+  }
+}
+
 function defaultDirectory(request: HttpServerRequest.HttpServerRequest, url: URL): string {
-  return url.searchParams.get("directory") || request.headers["x-opencode-directory"] || process.cwd()
+  const query = url.searchParams.get("directory")
+  if (query) return query
+  const header = request.headers["x-opencode-directory"]
+  if (header) return decodeHeaderDirectory(header)
+  return process.cwd()
 }
 
 function shouldStayOnControlPlane(request: HttpServerRequest.HttpServerRequest, url: URL): boolean {
@@ -92,11 +106,11 @@ function shouldStayOnControlPlane(request: HttpServerRequest.HttpServerRequest, 
 }
 
 function resolveWorkspace(
-  id: WorkspaceV2.ID | undefined,
+  workspaceID: WorkspaceV2.ID | undefined,
   envWorkspaceID: WorkspaceV2.ID | undefined,
-): Effect.Effect<Workspace.Info | void, never, Workspace.Service> {
-  if (!id || envWorkspaceID) return Effect.void
-  return Workspace.Service.use((workspace) => workspace.get(id))
+): Effect.Effect<Workspace.Info | undefined, never, Workspace.Service> {
+  if (!workspaceID || envWorkspaceID) return Effect.succeed(undefined)
+  return Workspace.Service.use((svc) => svc.get(workspaceID))
 }
 
 function missingWorkspaceResponse(id: WorkspaceV2.ID): HttpServerResponse.HttpServerResponse {
@@ -118,30 +132,61 @@ function proxyRemote(
   url: URL,
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, never, Socket.WebSocketConstructor | Workspace.Service> {
   return Effect.gen(function* () {
+    const headers = request.headers as Record<string, string>
+    const normalizedScopeHeader = encodeScopeHeader(
+      workspace.directory ?? "",
+      workspace.id,
+      Boolean(Flag.OPENCODE_WORKSPACE_ID),
+    )
+    const expectedRaw = headers[EXPECTED_SCOPE_HEADER]
+    if (expectedRaw !== undefined) {
+      const actualScope = JSON.stringify(["ws", workspace.id])
+      if (parseExpectedScope(expectedRaw) !== actualScope) {
+        return HttpServerResponse.setHeader(
+          HttpServerResponse.jsonUnsafe(
+            { name: "ScopeMismatchError", expected: expectedRaw, actual: actualScope },
+            { status: 409 },
+          ),
+          SCOPE_HEADER,
+          normalizedScopeHeader,
+        )
+      }
+    }
     const syncing = yield* Workspace.Service.use((svc) => svc.isSyncing(workspace.id))
     if (!syncing) {
-      return HttpServerResponse.text(`broken sync connection for workspace: ${workspace.id}`, {
-        status: 503,
-        contentType: "text/plain; charset=utf-8",
-      })
+      return HttpServerResponse.setHeader(
+        HttpServerResponse.text(`broken sync connection for workspace: ${workspace.id}`, {
+          status: 503,
+          contentType: "text/plain; charset=utf-8",
+        }),
+        SCOPE_HEADER,
+        normalizedScopeHeader,
+      )
     }
     const proxyURL = workspaceProxyURL(target.url, url)
-    const headers = request.headers as Record<string, string>
     if (headers["upgrade"]?.toLowerCase() === "websocket") return yield* HttpApiProxy.websocket(request, proxyURL)
     const response = yield* HttpApiProxy.http(client, proxyURL, target.headers, request)
-    const sync = Fence.parse(new Headers(response.headers))
+    const sync = parse(new Headers(response.headers))
     if (sync) {
-      const syncFailure = yield* Fence.wait(
+      const syncFailure = yield* wait(
         workspace.id,
         sync,
         request.source instanceof Request ? request.source.signal : undefined,
       ).pipe(
         Effect.as(undefined),
-        Effect.catch((error) => Effect.succeed(HttpServerResponse.text(error.message, { status: 503 }))),
+        Effect.catch((error) =>
+          Effect.succeed(
+            HttpServerResponse.setHeader(
+              HttpServerResponse.text(error.message, { status: 503 }),
+              SCOPE_HEADER,
+              normalizedScopeHeader,
+            ),
+          ),
+        ),
       )
       if (syncFailure) return syncFailure
     }
-    return response
+    return HttpServerResponse.setHeader(response, SCOPE_HEADER, normalizedScopeHeader)
   })
 }
 
@@ -203,9 +248,9 @@ function routeWorkspace<E>(
         ),
       ),
     MissingWorkspace: ({ workspaceID }) => Effect.succeed(missingWorkspaceResponse(workspaceID)),
-    Remote: ({ request, workspace, target, url }) => proxyRemote(client, request, workspace, target, url),
     Local: ({ directory, workspaceID }) =>
-      effect.pipe(Effect.provideService(WorkspaceRouteContext, WorkspaceRouteContext.of({ directory, workspaceID }))),
+      Effect.provideService(effect, WorkspaceRouteContext, { directory, workspaceID }),
+    Remote: ({ request, workspace, target, url }) => proxyRemote(client, request, workspace, target, url),
   })
 }
 
@@ -215,7 +260,7 @@ function routeHttpApiWorkspace<E>(
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   E,
-  Session.Service | Workspace.Service | HttpServerRequest.HttpServerRequest | Socket.WebSocketConstructor
+  HttpServerRequest.HttpServerRequest | Session.Service | Socket.WebSocketConstructor | Workspace.Service
 > {
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest

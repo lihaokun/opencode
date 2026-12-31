@@ -7,6 +7,7 @@ import { Global } from "../global"
 import { Flag } from "../flag/flag"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration"
+import { DrainGuard } from "../drain-guard"
 import { InstallationChannel } from "../installation/version"
 import { makeGlobalNode } from "../effect/app-node"
 
@@ -23,6 +24,15 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const db = yield* makeDatabase
+    const txKey = db.$client.transactionService.key
+    const origSessionTx = db.session.transaction.bind(db.session)
+    db.session.transaction = ((fn, config) =>
+      DrainGuard.trackSqlTransaction(txKey, (bindBody) =>
+        origSessionTx((tx) => bindBody(fn(tx)), config),
+      )) as typeof db.session.transaction
+    const origClientTx = db.$client.withTransaction.bind(db.$client)
+    ;(db.$client as { withTransaction: typeof db.$client.withTransaction }).withTransaction = ((eff) =>
+      DrainGuard.trackSqlTransaction(txKey, (bindBody) => origClientTx(bindBody(eff)))) as typeof db.$client.withTransaction
 
     yield* db.run("PRAGMA journal_mode = WAL")
     yield* db.run("PRAGMA synchronous = NORMAL")

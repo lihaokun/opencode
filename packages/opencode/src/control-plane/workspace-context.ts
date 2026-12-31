@@ -12,7 +12,8 @@ export const WorkspaceContext = {
     return context.provide({ workspaceID: input.workspaceID }, () => input.fn())
   },
 
-  restore<R>(workspaceID: WorkspaceV2.ID, fn: () => R): R {
+  // widen restore to accept explicit undefined workspace
+  restore<R>(workspaceID: WorkspaceV2.ID | undefined, fn: () => R): R {
     return context.provide({ workspaceID }, fn)
   },
 

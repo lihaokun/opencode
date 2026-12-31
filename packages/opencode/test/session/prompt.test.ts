@@ -68,7 +68,7 @@ import { Identifier } from "../../src/id/id"
 import { AgentManagement } from "@/agent-management/schema"
 import { AgentRun } from "@/agent-management/run"
 import { AGENT_SEND_TOOL_ID } from "@/tool/agent"
-import { AgentEvent } from "@opencode-ai/schema/agent-event"
+import { SessionTreeActivityEvent } from "@opencode-ai/schema/session-tree-activity-event"
 import { Npm } from "@opencode-ai/core/npm"
 import { NpmTest } from "../fake/npm"
 
@@ -6018,16 +6018,22 @@ const awaitNotices = (sessionID: SessionID, count: number) =>
     `the parent never received notice #${count}`,
   )
 
-const delegations = Effect.fn("test.delegations")(function* () {
+// passive tree activity recorder scoped to a root session
+const treeActivity = Effect.fn("test.treeActivity")(function* (rootID: SessionID) {
   const events = yield* EventV2Bridge.Service
-  const seen: { sessionID: string; caller: string; status: string }[] = []
-  const off = yield* events.listen((event) => {
-    if (event.type === AgentEvent.Delegation.type) {
-      seen.push(event.data as { sessionID: string; caller: string; status: string })
+  const seen: Array<{ readonly rootID: string; readonly sessionID: string; readonly active: number; readonly messageID?: string }> = []
+  const off = events.onPublishedSync((event) => {
+    if (event.type !== SessionTreeActivityEvent.Activity.type) return
+    const data = event.data as {
+      readonly rootID: string
+      readonly sessionID: string
+      readonly active: number
+      readonly messageID?: string
     }
-    return Effect.void
+    if (data.rootID === rootID) seen.push(data)
   })
-  return { seen, off }
+  yield* Effect.addFinalizer(() => Effect.sync(off))
+  return { seen, off: Effect.sync(off) }
 })
 
 it.instance("reports a completed run to the parent without switching its agent", () =>
@@ -6211,13 +6217,13 @@ it.instance("reads the parent's identity when it delivers, not when the child st
   }),
 )
 
-it.instance("a cancelled run says nothing to the parent but settles the ledger", () =>
+it.instance("a cancelled run says nothing to the parent and drains tree activity", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
     const prompt = yield* SessionPrompt.Service
     const parent = yield* (yield* Session.Service).create({ title: "root", permission: allowAll })
     const child = yield* subagent(parent.id)
-    const { seen, off } = yield* delegations()
+    const { seen, off } = yield* treeActivity(parent.id)
     yield* user(child.id, "go")
     yield* llm.hang
 
@@ -6227,11 +6233,14 @@ it.instance("a cancelled run says nothing to the parent but settles the ledger",
     yield* Fiber.await(run)
 
     yield* pollWithTimeout(
-      Effect.sync(() => (seen.some((event) => event.status === "settled") ? true : undefined)),
-      "the delegation never settled",
+      Effect.sync(() => (seen.at(-1)?.active === 0 ? true : undefined)),
+      "the tree activity never drained to zero",
     )
     yield* off
-    expect(seen).toEqual([{ sessionID: child.id, caller: parent.id, status: "settled" }])
+    expect(seen.some((event) => event.sessionID === child.id && event.active >= 1)).toBe(true)
+    const last = seen.at(-1)
+    expect(last).toEqual({ rootID: parent.id, sessionID: child.id, active: 0 })
+    expect(last !== undefined && "messageID" in last).toBe(false)
     expect(yield* notices(parent.id)).toEqual([])
     expect(yield* llm.hits).toHaveLength(1)
     // The record still closes: a cancelled run is a stopped one.
@@ -6247,7 +6256,7 @@ it.instance("a child without the notify flag reports nothing", () =>
     const prompt = yield* SessionPrompt.Service
     const parent = yield* (yield* Session.Service).create({ title: "root", permission: allowAll })
     const child = yield* subagent(parent.id, { notify: false })
-    const { seen, off } = yield* delegations()
+    const { seen, off } = yield* treeActivity(parent.id)
     yield* user(child.id, "go")
     yield* llm.textMatch(matching("go"), "child done")
 
@@ -6256,8 +6265,10 @@ it.instance("a child without the notify flag reports nothing", () =>
     yield* Effect.sleep("200 millis")
     yield* off
 
+    expect(seen.some((event) => event.sessionID === child.id && event.active >= 1)).toBe(true)
+    expect(seen.at(-1)).toEqual({ rootID: parent.id, sessionID: child.id, active: 0 })
+    expect(seen.some((event) => event.sessionID === parent.id)).toBe(false)
     expect(yield* notices(parent.id)).toEqual([])
-    expect(seen).toEqual([])
     expect(yield* llm.hits).toHaveLength(1)
   }),
 )
@@ -6320,7 +6331,7 @@ it.instance("waits for the child's own agents before reporting", () =>
     const parent = yield* sessions.create({ title: "root", permission: allowAll })
     const child = yield* subagent(parent.id)
     const grandchild = yield* sessions.create({ parentID: child.id, title: "grandchild" })
-    const { seen, off } = yield* delegations()
+    const { seen, off } = yield* treeActivity(parent.id)
     yield* status.set(grandchild.id, { type: "busy" })
     yield* user(child.id, "go")
     yield* llm.textMatch(matching("go"), "child done")
@@ -6330,23 +6341,30 @@ it.instance("waits for the child's own agents before reporting", () =>
     yield* prompt.loop({ sessionID: child.id })
     yield* Effect.sleep("200 millis")
     expect(yield* notices(parent.id)).toEqual([])
-    expect(seen).toEqual([])
+    expect(seen.some((event) => event.sessionID === parent.id)).toBe(false)
 
     // The grandchild finishes and its report wakes the child, as it would.
+    const secondTurnStart = seen.length
     yield* status.set(grandchild.id, { type: "idle" })
     yield* user(child.id, "grandchild reported")
     yield* prompt.loop({ sessionID: child.id })
 
     const list = yield* awaitNotices(parent.id, 1)
+    expect(list).toHaveLength(1)
     expect(list[0].part.text).toContain("child done again")
-    // Settled only once the parent has read it, so wait for that, not for the
-    // parent's request alone.
+    yield* awaitWithTimeout(llm.wait(3), "the parent never read the child's report", "5 seconds")
     yield* pollWithTimeout(
-      Effect.sync(() => (seen.some((event) => event.status === "settled") ? true : undefined)),
-      "the delegation never settled",
+      Effect.sync(() => (seen.length > secondTurnStart && seen.at(-1)?.active === 0 ? true : undefined)),
+      "the tree activity never drained after parent processed the report",
     )
     yield* off
-    expect(seen).toEqual([{ sessionID: child.id, caller: parent.id, status: "settled" }])
+    const secondTurnEvents = seen.slice(secondTurnStart)
+    const zeroIdx = secondTurnEvents.findIndex((event) => event.active === 0)
+    expect(zeroIdx).toBe(secondTurnEvents.length - 1)
+    expect(secondTurnEvents.slice(0, zeroIdx).every((event) => event.active >= 1)).toBe(true)
+    expect(secondTurnEvents.some((event) => event.sessionID === parent.id && event.active >= 1)).toBe(true)
+    expect(secondTurnEvents.at(-1)).toEqual({ rootID: parent.id, sessionID: parent.id, active: 0 })
+    expect(yield* llm.hits).toHaveLength(3)
   }),
 )
 

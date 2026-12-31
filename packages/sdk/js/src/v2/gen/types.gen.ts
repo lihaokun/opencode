@@ -93,7 +93,7 @@ export type Event =
   | EventWorktreeFailed
   | EventServerConnected
   | EventGlobalDisposed
-  | EventAgentDelegation
+  | EventSessionTreeActivity
   | EventServerInstanceDisposed
 
 export type QuestionReplied = {
@@ -1629,11 +1629,12 @@ export type GlobalEvent = {
       }
     | {
         id: string
-        type: "agent.delegation"
+        type: "session.tree.activity"
         properties: {
+          rootID: string
           sessionID: string
-          caller: string
-          status: "started" | "settled"
+          active: number
+          messageID?: string
         }
       }
     | EventServerInstanceDisposed
@@ -2997,7 +2998,7 @@ export type V2Event =
   | WorktreeFailed
   | ServerConnected
   | GlobalDisposed
-  | AgentDelegation
+  | SessionTreeActivity
 
 export type V2EventStream = string
 
@@ -6162,12 +6163,12 @@ export type GlobalDisposed = {
   }
 }
 
-export type AgentDelegation = {
+export type SessionTreeActivity = {
   id: string
   metadata?: {
     [key: string]: unknown
   }
-  type: "agent.delegation"
+  type: "session.tree.activity"
   durable?: {
     aggregateID: string
     seq: number
@@ -6175,9 +6176,10 @@ export type AgentDelegation = {
   }
   location?: LocationRef
   data: {
+    rootID: string
     sessionID: string
-    caller: string
-    status: "started" | "settled"
+    active: number
+    messageID?: string
   }
 }
 
@@ -7128,13 +7130,14 @@ export type EventGlobalDisposed = {
   }
 }
 
-export type EventAgentDelegation = {
+export type EventSessionTreeActivity = {
   id: string
-  type: "agent.delegation"
+  type: "session.tree.activity"
   properties: {
+    rootID: string
     sessionID: string
-    caller: string
-    status: "started" | "settled"
+    active: number
+    messageID?: string
   }
 }
 

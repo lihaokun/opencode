@@ -31,6 +31,7 @@ import {
   workspaceRoutingLayer,
 } from "../../src/server/routes/instance/httpapi/middleware/workspace-routing"
 import { HEADER as FenceHeader } from "../../src/server/shared/fence"
+import { EXPECTED_SCOPE_HEADER, SCOPE_HEADER } from "../../src/server/shared/scope-header"
 import { resetDatabase } from "../fixture/db"
 import { workspaceLayerWithRuntimeFlags } from "../fixture/workspace"
 import { tmpdirScoped } from "../fixture/fixture"
@@ -195,11 +196,12 @@ const startRemoteWorkspaceHttpServer = <E, R>(
     }),
   )
 
-const listenRemoteWebSocket = () =>
+const listenRemoteWebSocket = (onProbe?: () => void) =>
   listenAdditionalServer((request) => {
     const sync = syncResponse(request)
     if (sync) return sync
     if (requestURL(request).pathname !== "/base/probe") return Effect.succeed(HttpServerResponse.empty({ status: 404 }))
+    onProbe?.()
     return echoWebSocket(request)
   })
 
@@ -413,7 +415,10 @@ describe("HttpApi workspace routing middleware", () => {
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped({ git: true })
       const project = yield* Project.use.fromDirectory(dir)
-      const remoteUrl = yield* listenRemoteWebSocket()
+      let remoteProbeCount = 0
+      const remoteUrl = yield* listenRemoteWebSocket(() => {
+        remoteProbeCount += 1
+      })
       const workspace = yield* createRemoteWorkspace({
         dir,
         projectID: project.project.id,
@@ -439,6 +444,19 @@ describe("HttpApi workspace routing middleware", () => {
       expect(yield* Queue.take(messages)).toBe("protocol:chat")
       yield* write("hello")
       expect(yield* Queue.take(messages)).toBe("echo:hello")
+      expect(remoteProbeCount).toBe(1)
+
+      // Mismatched x-opencode-expected-scope MUST be rejected with 409 BEFORE remote WebSocket upgrade dispatch
+      const mismatchedUpgrade = yield* HttpClient.execute(
+        HttpClientRequest.get(`/probe?workspace=${workspace.id}`).pipe(
+          HttpClientRequest.setHeader("upgrade", "websocket"),
+          HttpClientRequest.setHeader("connection", "upgrade"),
+          HttpClientRequest.setHeader(EXPECTED_SCOPE_HEADER, JSON.stringify(["ws", "wrk_mismatch"])),
+        ),
+      )
+      expect(mismatchedUpgrade.status).toBe(409)
+      expect(mismatchedUpgrade.headers[SCOPE_HEADER]).toBeDefined()
+      expect(remoteProbeCount).toBe(1)
     }),
   )
 
@@ -547,6 +565,97 @@ describe("HttpApi workspace routing middleware", () => {
         directory: workspaceDir,
         workspaceID: workspace.id,
       })
+    }),
+  )
+
+  it.live("preserves persisted session workspace precedence over conflicting workspace query parameter", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      const project = yield* Project.use.fromDirectory(dir)
+      const wsADir = path.join(dir, ".workspace-a")
+      const wsBDir = path.join(dir, ".workspace-b")
+      const wsA = yield* createLocalWorkspace({
+        projectID: project.project.id,
+        type: "session-precedence-a",
+        directory: wsADir,
+      })
+      const wsB = yield* createLocalWorkspace({
+        projectID: project.project.id,
+        type: "session-precedence-b",
+        directory: wsBDir,
+      })
+
+      const SessionRouteApi = HttpApi.make("session-precedence-probe").add(
+        HttpApiGroup.make("session")
+          .add(
+            HttpApiEndpoint.get("message", "/session/:sessionID/message", {
+              params: { sessionID: Schema.String },
+              query: WorkspaceRoutingQuery,
+              success: ProbeResult,
+            }),
+          )
+          .middleware(WorkspaceRoutingMiddleware),
+      )
+
+      const sessionRouteHandlers = HttpApiBuilder.group(SessionRouteApi, "session", (handlers) =>
+        handlers.handle("message", () => routeContextResponse),
+      )
+
+      const mockedSession = Layer.mock(Session.Service)({
+        get: (id) =>
+          Effect.succeed({
+            id,
+            directory: wsADir,
+            workspaceID: wsA.id,
+          } as Session.Info),
+      })
+
+      yield* HttpApiBuilder.layer(SessionRouteApi).pipe(
+        Layer.provide(sessionRouteHandlers),
+        Layer.provide(workspaceRoutingTestLayer),
+        Layer.provide(mockedSession),
+        HttpRouter.serve,
+        Layer.build,
+      )
+
+      // Conflicting ?workspace=wsB MUST NOT override the persisted session's wsA placement
+      const response = yield* HttpClient.get(`/session/ses_pinned/message?workspace=${wsB.id}`)
+      expect(response.status).toBe(200)
+      expect(yield* response.json).toEqual({
+        directory: wsADir,
+        workspaceID: wsA.id,
+      })
+    }),
+  )
+
+  it.live("validates expected scope before returning 503 on unsynced remote workspace and stamps scope header on 503", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      const project = yield* Project.use.fromDirectory(dir)
+      const wsID = yield* insertRemoteWorkspaceWithoutSync({
+        dir,
+        projectID: project.project.id,
+        type: "remote-unsynced-scope-test",
+        url: "http://127.0.0.1:1/base",
+      })
+
+      yield* serveProbe
+
+      const mismatched = yield* HttpClient.execute(
+        HttpClientRequest.get(`/probe?workspace=${wsID}`).pipe(
+          HttpClientRequest.setHeader(EXPECTED_SCOPE_HEADER, JSON.stringify(["ws", "ws_other"])),
+        ),
+      )
+      expect(mismatched.status).toBe(409)
+      expect(mismatched.headers[SCOPE_HEADER]).toBeDefined()
+
+      const unsynced = yield* HttpClient.execute(
+        HttpClientRequest.get(`/probe?workspace=${wsID}`).pipe(
+          HttpClientRequest.setHeader(EXPECTED_SCOPE_HEADER, JSON.stringify(["ws", wsID])),
+        ),
+      )
+      expect(unsynced.status).toBe(503)
+      expect(unsynced.headers[SCOPE_HEADER]).toBeDefined()
     }),
   )
 })

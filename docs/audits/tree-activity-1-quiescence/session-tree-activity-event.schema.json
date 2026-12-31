@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencode.ai/schemas/session-tree-activity-event.schema.json",
+  "title": "SessionTreeActivityEvent.Activity.data",
+  "description": "Wire JSON Schema for session.tree.activity event payload (matches Effect Schema.toJsonSchemaDocument(Activity.data) .dialect and .schema; root $ref enables standalone Draft 2020-12 validation).",
+  "$ref": "#/schema",
+  "dialect": "draft-2020-12",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "rootID": {
+        "type": "string",
+        "allOf": [
+          {
+            "pattern": "^ses"
+          }
+        ]
+      },
+      "sessionID": {
+        "type": "string",
+        "allOf": [
+          {
+            "pattern": "^ses"
+          }
+        ]
+      },
+      "active": {
+        "type": "integer",
+        "allOf": [
+          {
+            "minimum": 0
+          },
+          {
+            "maximum": 9007199254740991
+          }
+        ]
+      },
+      "messageID": {
+        "type": "string",
+        "allOf": [
+          {
+            "pattern": "^msg"
+          }
+        ]
+      }
+    },
+    "required": [
+      "rootID",
+      "sessionID",
+      "active"
+    ],
+    "additionalProperties": false
+  },
+  "definitions": {},
+  "testVectors": {
+    "valid": [
+      {
+        "id": "V01",
+        "description": "Root quiescence (active = 0, messageID omitted)",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 0 }
+      },
+      {
+        "id": "V02",
+        "description": "Prompt admission S1a with messageID",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 1, "messageID": "msg_01" }
+      },
+      {
+        "id": "V03",
+        "description": "Child subagent or background shell lease without messageID",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_child1", "active": 2 }
+      },
+      {
+        "id": "V04",
+        "description": "Upper safe integer boundary for active",
+        "value": { "rootID": "ses_a", "sessionID": "ses_b", "active": 9007199254740991 }
+      },
+      {
+        "id": "V05",
+        "description": "Child prompt admission S1a with messageID",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_child2", "active": 3, "messageID": "msg_abc123" }
+      },
+      {
+        "id": "V06",
+        "description": "Minimal valid prefix strings for IDs on admission (active = 1)",
+        "value": { "rootID": "ses", "sessionID": "ses", "active": 1, "messageID": "msg" }
+      }
+    ],
+    "invalid": [
+      {
+        "id": "V07",
+        "description": "Missing required rootID",
+        "value": { "sessionID": "ses_root1", "active": 1 }
+      },
+      {
+        "id": "V08",
+        "description": "Missing required sessionID",
+        "value": { "rootID": "ses_root1", "active": 1 }
+      },
+      {
+        "id": "V09",
+        "description": "Missing required active",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1" }
+      },
+      {
+        "id": "V10",
+        "description": "Negative active count rejected",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": -1 }
+      },
+      {
+        "id": "V11",
+        "description": "Non-integer active count rejected",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 1.5 }
+      },
+      {
+        "id": "V12",
+        "description": "Unsafe integer active count (> MAX_SAFE_INTEGER) rejected",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 9007199254740992 }
+      },
+      {
+        "id": "V13",
+        "description": "Invalid rootID prefix rejected",
+        "value": { "rootID": "bad_1", "sessionID": "ses_root1", "active": 0 }
+      },
+      {
+        "id": "V14",
+        "description": "Invalid messageID prefix rejected",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 1, "messageID": "bad_msg" }
+      },
+      {
+        "id": "V15",
+        "description": "Null messageID rejected (must be omitted when absent)",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 0, "messageID": null }
+      },
+      {
+        "id": "V16",
+        "description": "Unknown extra property rejected (additionalProperties: false)",
+        "value": { "rootID": "ses_root1", "sessionID": "ses_root1", "active": 1, "extra": true }
+      }
+    ]
+  }
+}

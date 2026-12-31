@@ -4,15 +4,15 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 //
 // Handles three modes:
 //   1. Non-interactive (default): sends a single prompt, streams events to
-//      stdout, and exits when the session goes idle.
+//      stdout, and exits when the session tree reaches quiescence.
 //   2. Interactive local (`opencode --mini`): boots the split-footer direct mode
 //      with an in-process server (no external HTTP).
 //   3. Interactive attach (`opencode --mini --attach`): connects to a running
 //      opencode server and runs interactive mode against it.
 //
 // Also supports `--command` for slash-command execution, `--format json` for
-// raw event streaming, `--continue` / `--session` for session resumption,
-// and `--fork` for forking before continuing.
+// JSON event streaming, `--continue` / `--session` for session
+// resumption, and `--fork` for forking before continuing.
 import type { Argv } from "yargs"
 import path from "path"
 import { pathToFileURL } from "url"
@@ -20,10 +20,8 @@ import { open } from "node:fs/promises"
 import { Effect } from "effect"
 import { UI } from "../ui"
 import { effectCmd } from "../effect-cmd"
-import { EOL } from "os"
 import { Filesystem } from "@/util/filesystem"
-import { createOpencodeClient, type OpencodeClient, type ToolPart } from "@opencode-ai/sdk/v2"
-import { FormatError, FormatUnknownError } from "../error"
+import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2"
 import { INTERACTIVE_INPUT_ERROR, resolveInteractiveStdin } from "./run/runtime.stdin"
 
 type ModelInput = Parameters<OpencodeClient["session"]["prompt"]>[0]["model"]
@@ -58,69 +56,10 @@ type FilePart = {
 
 const ATTACH_FILE_MAX_BYTES = 10 * 1024 * 1024
 
-type Inline = {
-  icon: string
-  title: string
-  description?: string
-}
-
 type SessionInfo = {
   id: string
   title?: string
   directory?: string
-}
-
-function inline(info: Inline) {
-  const suffix = info.description ? UI.Style.TEXT_DIM + ` ${info.description}` + UI.Style.TEXT_NORMAL : ""
-  UI.println(UI.Style.TEXT_NORMAL + info.icon, UI.Style.TEXT_NORMAL + info.title + suffix)
-}
-
-function block(info: Inline, output?: string) {
-  UI.empty()
-  inline(info)
-  if (!output?.trim()) return
-  UI.println(output)
-  UI.empty()
-}
-
-function formatRunError(error: unknown) {
-  return FormatError(error) ?? FormatUnknownError(error)
-}
-
-async function tool(part: ToolPart) {
-  try {
-    const { toolInlineInfo } = await import("./run/tool")
-    const next = toolInlineInfo(part)
-    if (next.mode === "block") {
-      block(next, next.body)
-      return
-    }
-
-    inline(next)
-  } catch {
-    inline({
-      icon: "\u2699",
-      title: part.tool,
-    })
-  }
-}
-
-async function toolError(part: ToolPart) {
-  try {
-    const { toolInlineInfo } = await import("./run/tool")
-    const next = toolInlineInfo(part)
-    inline({
-      icon: "✗",
-      title: `${next.title} failed`,
-      ...(next.description && { description: next.description }),
-    })
-    return
-  } catch {
-    inline({
-      icon: "✗",
-      title: `${part.tool} failed`,
-    })
-  }
 }
 
 export const RunCommand = effectCmd({
@@ -343,6 +282,15 @@ export const RunCommand = effectCmd({
           process.exit(1)
         }
       })()
+      // zero-assertion attachFetch with callable preconnect for non-interactive attach mode
+      const attachFetch: typeof globalThis.fetch = Object.assign(
+        (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = input instanceof Request && init === undefined ? input : new Request(input, init)
+          Object.assign(req, { timeout: false })
+          return globalThis.fetch(req)
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
       const attachHeaders = args.attach
         ? ServerAuth.headers({ password: args.password, username: args.username })
         : undefined
@@ -351,6 +299,7 @@ export const RunCommand = effectCmd({
           baseUrl: args.attach!,
           directory: dir,
           headers: attachHeaders,
+          ...(!interactive ? { fetch: attachFetch } : {}),
         })
       }
 
@@ -667,312 +616,63 @@ export const RunCommand = effectCmd({
         return localAgent()
       }
 
-      async function execute(sdk: OpencodeClient) {
+      // delegate non-interactive mode via lazy dynamic import while preserving interactive mode unchanged
+      async function execute(sdk: OpencodeClient, baseFetch: typeof globalThis.fetch) {
+        if (!interactive) {
+          const { selectNonInteractiveSession, executeNonInteractive, safeFormatRunError } = await import(
+            "./run/non-interactive"
+          )
+          try {
+            const selected = await selectNonInteractiveSession({
+              sdk,
+              args: { session: args.session, continue: args.continue, fork: args.fork },
+              attach: Boolean(args.attach),
+              directory,
+              root,
+              title: title(),
+              rules,
+              httpFetch: baseFetch,
+            })
+            const client = args.attach ? attachSDK(selected.cwd) : sdk
+            await executeNonInteractive({
+              client,
+              sessionID: selected.id,
+              format: args.format === "json" ? "json" : "default",
+              attach: Boolean(args.attach),
+              agent: args.agent,
+              localAgent: !args.attach && localInstance !== undefined ? { agentSvc, localInstance } : undefined,
+              autoShare: flags.autoShare,
+              share: Boolean(args.share),
+              auto,
+              thinking,
+              command: args.command,
+              arguments: message,
+              commandModel: args.model,
+              model: pick(args.model),
+              variant: args.variant,
+              fileParts: files.length > 0 ? files : undefined,
+              parts: [...files, { type: "text", text: message }],
+              initialRoute: { directory: selected.directory ?? selected.cwd, workspace: selected.workspaceID },
+              initialSawScopeHeader: selected.sawScopeHeader,
+              initialSawNonFixedScopeHeader: selected.sawNonFixedScopeHeader,
+              initialServerFixedWorkspace: selected.serverFixedWorkspace,
+              initialScopeHeader: selected.initialScopeHeader,
+              httpFetch: baseFetch,
+              sseFetch: baseFetch,
+            })
+          } catch (err) {
+            UI.error(safeFormatRunError(err))
+            process.exitCode = 1
+          }
+          return
+        }
+
         const sess = await session(sdk)
         if (!sess?.id) {
           UI.error("Session not found")
           process.exit(1)
         }
         const sessionID = sess.id
-
-        function emit(type: string, data: Record<string, unknown>) {
-          if (args.format === "json") {
-            process.stdout.write(
-              JSON.stringify({
-                type,
-                timestamp: Date.now(),
-                sessionID,
-                ...data,
-              }) + EOL,
-            )
-            return true
-          }
-          return false
-        }
-
-        // Consume one subscribed event stream for the active session and mirror it
-        // to stdout/UI. `client` is passed explicitly because attach mode may
-        // rebind the SDK to the session's directory after the subscription is
-        // created, and replies issued from inside the loop must use that client.
-        async function loop(client: OpencodeClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
-          const toggles = new Map<string, boolean>()
-          const sessions = new Set([sessionID])
-          // Which of them are working right now. A one-shot run must not leave
-          // while an agent it started is still going: agents are asynchronous,
-          // so their result comes back as a message that wakes this session
-          // again, and that reply is part of this run's output.
-          const working = new Set<string>()
-          let error: string | undefined
-          let timer: ReturnType<typeof setTimeout> | undefined
-          let abandoned = false
-          let rootIdle = false
-          // Delegations whose result has not yet reached the session that
-          // started them. The server says so directly — see AgentEvent.Delegation
-          // — because this is the one thing the rest of the stream cannot show:
-          // between a subagent going idle and its caller waking, every session is
-          // idle and nothing is running, and a cancelled subagent looks exactly
-          // the same.
-          //
-          // It used to be a guess at how long that handoff takes. Any fixed
-          // guess loses to a slower one, and losing meant exiting successfully
-          // with the result missing — the precise thing this wait exists to
-          // prevent. Counting what is owed has no such number in it.
-          const owed = new Set<string>()
-          let finished: (() => void) | undefined
-
-          // A stuck agent must not hold the process open forever. The clock
-          // measures continuous idleness, so it restarts whenever anything
-          // picks up work again.
-          const ceilingMs = (() => {
-            const raw = process.env["OPENCODE_RUN_AGENT_WAIT_MS"]
-            if (raw === undefined) return 10 * 60 * 1000
-            const parsed = Number(raw)
-            return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10 * 60 * 1000
-          })()
-
-          const stopWaiting = () => {
-            if (timer === undefined) return
-            clearTimeout(timer)
-            timer = undefined
-          }
-
-          /**
-           * Decides what this run is waiting for, and how long it is prepared
-           * to wait. Called after every event from a tracked session, so any
-           * sign of life restarts whichever clock applies — that is what
-           * "continuous idleness" means, and being busy is not a reason to stop
-           * the clock, since an agent stuck in busy produces no events at all.
-           *
-           * Three states:
-           *
-           * - The root is producing. Nothing to bound; it is the run's own
-           *   output.
-           * - Something is busy but silent. The long ceiling applies, and
-           *   running out of it means work is being dropped, so it aborts and
-           *   says so. The root is idle whenever that fires, by construction,
-           *   so the abort is never landing on a root in the middle of reading
-           *   a result.
-           * - Everything is quiet. Either the tree is finished or a result is
-           *   between the child that produced it and the parent that will read
-           *   it. The short settle tells those apart, and reaching the end of
-           *   it is a clean finish, not an abandonment.
-           *
-           * Deliberately not anchored on the root's own idle. At depth one the
-           * root is always last to go quiet, because every child reports to it;
-           * deeper than that it is not, since a grandchild reports to its own
-           * parent and the root is never told. Waiting for a root idle that
-           * cannot come is how a finished nested tree used to hang forever.
-           */
-          const reconsider = () => {
-            stopWaiting()
-            if (!rootIdle) return
-            if (working.size > 0) {
-              // Already gave up once. Re-arming would abort again and again if
-              // the abort is not getting through, so this ends the run instead,
-              // with the report the first attempt earned.
-              if (abandoned) {
-                finished?.()
-                return
-              }
-              if (ceilingMs === 0) return
-              timer = setTimeout(() => {
-                abandoned = true
-                // Stop what is still running and take the partial result rather
-                // than hanging. Aborting the root cascades to the agents it
-                // started.
-                void client.session.abort({ sessionID }).catch(() => {})
-                // And decide again straight away rather than waiting for an
-                // event to do it. An abort that fails, or that reaches a session
-                // already gone, produces nothing at all — and this used to be
-                // the one path where nothing was left to end the run.
-                reconsider()
-              }, ceilingMs)
-              return
-            }
-            // Quiet and nothing owed is the tree actually being finished, so the
-            // run ends right there — no waiting at all, including the run that
-            // never started a subagent.
-            if (owed.size === 0) {
-              finished?.()
-              return
-            }
-            // Quiet with something owed means a result is between the subagent
-            // that produced it and the caller that will read it. Wait for it.
-            // If it never comes, that is what the ceiling above is for, and the
-            // run says so rather than leaving successfully without it.
-            if (abandoned) finished?.()
-          }
-
-          // Raced against the stream so the settle timer can end the run:
-          // `for await` has no way out except an event, and the whole point of
-          // the settle is that no further event is coming.
-          const iterator = events.stream[Symbol.asyncIterator]()
-          const done = new Promise<"done">((resolve) => {
-            finished = () => resolve("done")
-          })
-
-          while (true) {
-            const next = await Promise.race([iterator.next(), done])
-            if (next === "done") break
-            if (next.done) break
-            const event = next.value
-
-            if (event.type === "session.created" && event.properties.info.parentID) {
-              if (sessions.has(event.properties.info.parentID)) {
-                sessions.add(event.properties.info.id)
-                // Counted as working from the moment it exists, not from its
-                // first busy event. The session is created during the parent's
-                // tool call, but its first status can arrive after the parent
-                // has already gone idle — and then the run would leave believing
-                // nothing was left to do.
-                working.add(event.properties.info.id)
-                reconsider()
-              }
-            }
-
-            if (event.type === "message.updated" && sessions.has(event.properties.sessionID)) reconsider()
-
-            if (
-              event.type === "message.updated" &&
-              event.properties.sessionID === sessionID &&
-              event.properties.info.role === "assistant" &&
-              args.format !== "json" &&
-              toggles.get("start") !== true
-            ) {
-              UI.empty()
-              UI.println(`> ${event.properties.info.agent} · ${event.properties.info.modelID}`)
-              UI.empty()
-              toggles.set("start", true)
-            }
-
-            if (event.type === "message.part.updated") {
-              const part = event.properties.part
-              if (sessions.has(part.sessionID)) reconsider()
-              if (part.sessionID !== sessionID) continue
-
-              if (part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")) {
-                if (emit("tool_use", { part })) continue
-                if (part.state.status === "completed") {
-                  await tool(part)
-                  continue
-                }
-                await toolError(part)
-                UI.error(part.state.error)
-              }
-
-              if (
-                part.type === "tool" &&
-                (part.tool === "agent" || part.tool === "task") &&
-                part.state.status === "running" &&
-                args.format !== "json"
-              ) {
-                if (toggles.get(part.id) === true) continue
-                await tool(part)
-                toggles.set(part.id, true)
-              }
-
-              if (part.type === "step-start") {
-                if (emit("step_start", { part })) continue
-              }
-
-              if (part.type === "step-finish") {
-                if (emit("step_finish", { part })) continue
-              }
-
-              if (part.type === "text" && part.time?.end) {
-                if (emit("text", { part })) continue
-                const text = part.text.trim()
-                if (!text) continue
-                if (!process.stdout.isTTY) {
-                  process.stdout.write(text + EOL)
-                  continue
-                }
-                UI.empty()
-                UI.println(text)
-                UI.empty()
-              }
-
-              if (part.type === "reasoning" && part.time?.end && thinking) {
-                if (emit("reasoning", { part })) continue
-                const text = part.text.trim()
-                if (!text) continue
-                const line = `Thinking: ${text}`
-                if (process.stdout.isTTY) {
-                  UI.empty()
-                  UI.println(`${UI.Style.TEXT_DIM}\u001b[3m${line}\u001b[0m${UI.Style.TEXT_NORMAL}`)
-                  UI.empty()
-                  continue
-                }
-                process.stdout.write(line + EOL)
-              }
-            }
-
-            if (event.type === "session.error") {
-              const props = event.properties
-              if (props.sessionID !== sessionID || !props.error) continue
-              let err = String(props.error.name)
-              if ("data" in props.error && props.error.data && "message" in props.error.data) {
-                err = String(props.error.data.message)
-              }
-              error = error ? error + EOL + err : err
-              if (emit("error", { error: props.error })) continue
-              UI.error(err)
-            }
-
-            if (event.type === "agent.delegation" && sessions.has(event.properties.caller)) {
-              const props = event.properties
-              if (props.status === "started") owed.add(props.sessionID)
-              else owed.delete(props.sessionID)
-              reconsider()
-            }
-
-            if (event.type === "session.status" && sessions.has(event.properties.sessionID)) {
-              const id = event.properties.sessionID
-              const idle = event.properties.status.type === "idle"
-              if (idle) working.delete(id)
-              else working.add(id)
-              if (id === sessionID) rootIdle = idle
-
-              // Giving up ends the run at the root's next idle, without waiting
-              // out a settle nobody is going to fill.
-              if (abandoned && id === sessionID && idle) {
-                stopWaiting()
-                break
-              }
-
-              reconsider()
-            }
-
-            if (event.type === "permission.asked") {
-              const permission = event.properties
-              if (!sessions.has(permission.sessionID)) continue
-
-              if (auto) {
-                await client.permission.reply({
-                  requestID: permission.id,
-                  reply: "once",
-                })
-              } else {
-                UI.println(
-                  UI.Style.TEXT_WARNING_BOLD + "!",
-                  UI.Style.TEXT_NORMAL +
-                    `permission requested: ${permission.permission} (${permission.patterns.join(", ")}); auto-rejecting`,
-                )
-                await client.permission.reply({
-                  requestID: permission.id,
-                  reply: "reject",
-                })
-              }
-            }
-          }
-          stopWaiting()
-          if (abandoned) {
-            const message = `Gave up waiting for agents still running after ${Math.round(ceilingMs / 1000)}s; their work was stopped and any partial result dropped.`
-            error = error ? error + EOL + message : message
-            if (!emit("error", { error: { name: "AgentWaitCeiling", data: { message } } })) UI.error(message)
-          }
-          return error
-        }
         const cwd = args.attach ? (directory ?? sess.directory ?? (await current(sdk))) : (directory ?? root)
         const client = args.attach ? attachSDK(cwd) : sdk
 
@@ -980,53 +680,6 @@ export const RunCommand = effectCmd({
         const agent = await pickAgent(client)
 
         await share(client, sessionID)
-
-        if (!interactive) {
-          const events = await client.event.subscribe()
-          const completed = loop(client, events).catch((e) => {
-            console.error(e)
-            process.exitCode = 1
-          })
-          async function finish() {
-            if (args.attach) return
-            const error = await completed
-            if (error) process.exitCode = 1
-          }
-
-          if (args.command) {
-            const result = await client.session.command({
-              sessionID,
-              agent,
-              model: args.model,
-              command: args.command,
-              arguments: message,
-              variant: args.variant,
-            })
-            if (result.error) {
-              if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
-              process.exitCode = 1
-              return
-            }
-            await finish()
-            return
-          }
-
-          const model = pick(args.model)
-          const result = await client.session.prompt({
-            sessionID,
-            agent,
-            model,
-            variant: args.variant,
-            parts: [...files, { type: "text", text: message }],
-          })
-          if (result.error) {
-            if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
-            process.exitCode = 1
-            return
-          }
-          await finish()
-          return
-        }
 
         const model = pick(args.model)
         const { runInteractiveMode } = await import("./run/runtime")
@@ -1091,23 +744,34 @@ export const RunCommand = effectCmd({
 
       if (args.attach) {
         const sdk = attachSDK(directory)
-        return await execute(sdk)
+        return await execute(sdk, attachFetch)
       }
 
-      const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const { Server } = await import("@/server/server")
-        const request = new Request(input, init)
-        const headers = new Headers(request.headers)
-        const auth = ServerAuth.header()
-        if (auth) headers.set("Authorization", auth)
-        return Server.Default().app.fetch(new Request(request, { headers }))
-      }) as typeof globalThis.fetch
+      // zero-assertion local fetchFn with callable preconnect and pre/post-import abort checks
+      const noopPreconnect: typeof globalThis.fetch.preconnect = () => {}
+      const fetchFn: typeof globalThis.fetch = Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          if (request.signal.aborted) {
+            throw request.signal.reason !== undefined ? request.signal.reason : new DOMException("Aborted", "AbortError")
+          }
+          const { Server } = await import("@/server/server")
+          if (request.signal.aborted) {
+            throw request.signal.reason !== undefined ? request.signal.reason : new DOMException("Aborted", "AbortError")
+          }
+          const headers = new Headers(request.headers)
+          const auth = ServerAuth.header()
+          if (auth) headers.set("Authorization", auth)
+          return Server.Default().app.fetch(new Request(request, { headers, signal: request.signal }))
+        },
+        { preconnect: noopPreconnect },
+      )
       const sdk = createOpencodeClient({
         baseUrl: "http://opencode.internal",
         fetch: fetchFn,
         directory,
       })
-      await execute(sdk)
+      await execute(sdk, fetchFn)
     })
   }),
 })

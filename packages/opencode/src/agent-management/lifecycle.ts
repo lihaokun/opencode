@@ -9,8 +9,6 @@ import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
 import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
-import { AgentEvent } from "@opencode-ai/schema/agent-event"
-import { EventV2Bridge } from "@/event-v2-bridge"
 import { Permission } from "@/permission"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { AGENT_LIST_TOOL_ID } from "@/tool/agent"
@@ -95,7 +93,6 @@ const layer = Layer.effect(
     const background = yield* BackgroundJob.Service
     const runState = yield* SessionRunState.Service
     const truncate = yield* Truncate.Service
-    const events = yield* EventV2Bridge.Service
     // Captured here so the closures below carry them; prepareWorkdir needs the
     // filesystem, process and worktree services and the returned Interface must
     // have no outstanding requirements.
@@ -249,7 +246,6 @@ const layer = Layer.effect(
         : Parameters<AgentManagement.AgentPromptOps["prompt"]>[0]["parts"]
       description: string
       ops: AgentManagement.AgentPromptOps
-      notify: boolean
     }) {
       const limits = yield* truncate.limits()
 
@@ -265,23 +261,7 @@ const layer = Layer.effect(
         return yield* AgentDelegation.toExit(AgentDelegation.classify(result, input.session.id, limits))
       }).pipe(Effect.onInterrupt(() => input.ops.cancel(input.session.id)))
 
-      // A client watching the event stream cannot otherwise tell a finished tree
-      // from one whose result is still on its way to the caller: the subagent
-      // goes idle either way, and nothing else marks the difference. Published
-      // here, synchronously, because the caller may go idle the moment this tool
-      // returns and a client must already see the debt by then. The matching
-      // `settled` comes from SessionPrompt once the run-end notice has been
-      // delivered. Only for delegations that report back on their own — a
-      // caller awaiting the result itself never leaves that gap, and the pair
-      // would never close.
-      if (input.notify) {
-        yield* events.publish(AgentEvent.Delegation, {
-          sessionID: input.session.id,
-          caller: input.caller,
-          status: "started",
-        })
-      }
-
+      // job lifecycle is tracked passively by SessionTreeActivity
       // Job id is the child SessionID, keeping the existing identity convention.
       yield* background.start({
         id: input.session.id,
@@ -385,7 +365,6 @@ const layer = Layer.effect(
         parts,
         description: input.description,
         ops: input.ops,
-        notify: input.notify ?? true,
       })
 
       // No live status: the job may not have started yet, and status has exactly
@@ -541,7 +520,6 @@ export const node = LayerNode.make({
     Agent.node,
     Config.node,
     BackgroundJob.node,
-    EventV2Bridge.node,
     SessionRunState.node,
     Truncate.node,
     FSUtil.node,

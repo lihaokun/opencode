@@ -1,6 +1,13 @@
 import { Config as EffectConfig, Context, Effect, Layer } from "effect"
 import { HttpApiBuilder, OpenApi } from "effect/unstable/httpapi"
-import { HttpClient, HttpMiddleware, HttpRouter, HttpServer, HttpServerResponse } from "effect/unstable/http"
+import {
+  HttpClient,
+  HttpMiddleware,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/unstable/http"
 import * as Socket from "effect/unstable/socket/Socket"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Observability from "@opencode-ai/core/observability"
@@ -38,6 +45,7 @@ import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
+import { SessionTreeActivity } from "@/session/tree-activity"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { SessionShare } from "@/share/session"
@@ -211,6 +219,7 @@ type RouteRequirements =
   | HttpRouter.Request<"GlobalRequires", never>
 
 const app = LayerNode.group([
+  SessionTreeActivity.node,
   Npm.node,
   FSUtil.node,
   Database.node,
@@ -268,6 +277,8 @@ const app = LayerNode.group([
   ProjectV2.node,
   ProjectCopy.node,
   PtyTicket.node,
+  // drainBarrierNode is last so LIFO teardown finalizes it first, flipping shuttingDown before producers close
+  SessionTreeActivity.drainBarrierNode,
 ])
 
 export function createRoutes(
@@ -316,12 +327,31 @@ export function createRoutes(
 
 export const routes = createRoutes()
 
-export const webHandler = lazy(() =>
-  HttpRouter.toWebHandler(routes, {
+// reject already-aborted local requests before and after cold layer build
+const abortGuardMiddleware: HttpMiddleware.HttpMiddleware = (effect) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    if (request.source instanceof Request && request.source.signal.aborted) {
+      return HttpServerResponse.empty({ status: 499 })
+    }
+    return yield* disposeMiddleware(effect)
+  })
+
+export const webHandler = lazy(() => {
+  const built = HttpRouter.toWebHandler(routes, {
     disableLogger: true,
     memoMap,
-    middleware: disposeMiddleware,
-  }),
-)
+    middleware: abortGuardMiddleware,
+  })
+  const handler: typeof built.handler = (request, reqContext) => {
+    if (request.signal.aborted) {
+      return Promise.reject(
+        request.signal.reason !== undefined ? request.signal.reason : new DOMException("Aborted", "AbortError"),
+      )
+    }
+    return built.handler(request, reqContext)
+  }
+  return { dispose: built.dispose, handler }
+})
 
 export * as HttpApiApp from "./server"

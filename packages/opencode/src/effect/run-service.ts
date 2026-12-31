@@ -1,32 +1,54 @@
-import { Effect, Fiber, Layer, ManagedRuntime } from "effect"
-import * as Context from "effect/Context"
-import { InstanceRef, WorkspaceRef } from "./instance-ref"
+// propagate WorkspaceExplicitRef and CanonicalDirectoryRef across runtime attach boundaries
+import { Context, Effect, Fiber, Layer, ManagedRuntime } from "effect"
 import * as Observability from "@opencode-ai/core/observability"
+import { memoMap } from "@opencode-ai/core/effect/memo-map"
+import type { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { WorkspaceContext } from "@/control-plane/workspace-context"
 import type { InstanceContext } from "@/project/instance-context"
-import { memoMap } from "@opencode-ai/core/effect/memo-map"
+import {
+  type CanonicalDirectoryPin,
+  CanonicalDirectoryRef,
+  InstanceRef,
+  WorkspaceExplicitRef,
+  WorkspaceRef,
+  provideWorkspace,
+} from "./instance-ref"
 
 type Refs = {
-  instance?: InstanceContext
-  workspace?: string
+  readonly instance?: InstanceContext
+  readonly workspace?: WorkspaceV2.ID | undefined
+  readonly workspaceExplicit?: boolean
+  readonly hasCanonicalDirectory?: boolean
+  readonly canonicalDirectory?: CanonicalDirectoryPin | undefined
 }
 
 export function attachWith<A, E, R>(effect: Effect.Effect<A, E, R>, refs: Refs): Effect.Effect<A, E, R> {
-  if (!refs.instance && !refs.workspace) return effect
-  if (!refs.instance) return effect.pipe(Effect.provideService(WorkspaceRef, refs.workspace))
-  if (!refs.workspace) return effect.pipe(Effect.provideService(InstanceRef, refs.instance))
-  return effect.pipe(
-    Effect.provideService(InstanceRef, refs.instance),
-    Effect.provideService(WorkspaceRef, refs.workspace),
-  )
+  let out = effect
+  if (refs.instance !== undefined) out = out.pipe(Effect.provideService(InstanceRef, refs.instance))
+  if (refs.workspaceExplicit) out = provideWorkspace(refs.workspace, out)
+  if (!refs.workspaceExplicit && refs.workspace !== undefined) {
+    out = out.pipe(Effect.provideService(WorkspaceRef, refs.workspace))
+  }
+  if (refs.hasCanonicalDirectory) {
+    out = out.pipe(Effect.provideService(CanonicalDirectoryRef, refs.canonicalDirectory))
+  }
+  return out
 }
 
 export function attach<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
-  const workspace = WorkspaceContext.workspaceID
   const fiber = Fiber.getCurrent()
+  const instance = fiber ? Context.getReferenceUnsafe(fiber.context, InstanceRef) : undefined
+  const fiberExplicit = fiber ? Context.getReferenceUnsafe(fiber.context, WorkspaceExplicitRef) : false
+  const fiberWorkspace = fiber ? Context.getReferenceUnsafe(fiber.context, WorkspaceRef) : undefined
+  const workspace = fiberExplicit ? fiberWorkspace : (WorkspaceContext.workspaceID ?? fiberWorkspace)
+  const hasCanonicalDirectory = fiber !== undefined && fiber.context.mapUnsafe.has(CanonicalDirectoryRef.key)
+  const canonicalDirectory = fiber ? Context.getReferenceUnsafe(fiber.context, CanonicalDirectoryRef) : undefined
   return attachWith(effect, {
-    instance: fiber ? Context.getReferenceUnsafe(fiber.context, InstanceRef) : undefined,
-    workspace: workspace ?? (fiber ? Context.getReferenceUnsafe(fiber.context, WorkspaceRef) : undefined),
+    instance,
+    workspace,
+    workspaceExplicit: fiberExplicit,
+    hasCanonicalDirectory,
+    canonicalDirectory,
   })
 }
 
