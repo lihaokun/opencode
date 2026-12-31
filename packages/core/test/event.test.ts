@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Stream } from "effect"
+import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Event } from "@opencode-ai/schema/event"
 import { Session } from "@opencode-ai/schema/session"
@@ -1119,6 +1119,82 @@ describe("EventV2", () => {
       })
 
       expect(received[0]?.data).toEqual(durableData(aggregateID, "replayed"))
+    }),
+  )
+
+  it.effect("allBounded delivers same-host publishSync events, enforces overflow, and stays host-local across shared DB", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const hostLayer = EventV2.layerWith().pipe(Layer.provide(Layer.succeed(Database.Service, database)))
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const scope = yield* Scope.Scope
+          const ctxA = yield* Layer.buildWithMemoMap(hostLayer, yield* Layer.makeMemoMap, scope)
+          const ctxB = yield* Layer.buildWithMemoMap(hostLayer, yield* Layer.makeMemoMap, scope)
+          const hostA = Context.get(ctxA, EventV2.Service)
+          const hostB = Context.get(ctxB, EventV2.Service)
+
+          const consuming = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const fastA = yield* EventV2.allBounded(hostA, 8)
+          const slowA = yield* EventV2.allBounded(hostA, 1)
+          const fastB = yield* EventV2.allBounded(hostB, 8)
+
+          const fastAFiber = yield* fastA.pipe(Stream.take(3), Stream.runCollect, Effect.forkScoped)
+          const slowAFiber = yield* slowA.pipe(
+            Stream.runForEach(() =>
+              Deferred.succeed(consuming, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            ),
+            Effect.forkScoped,
+          )
+          const fastBFiber = yield* fastB.pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
+
+          hostA.publishSync(Message, { text: "sync-1" })
+          yield* Deferred.await(consuming).pipe(Effect.timeout("1 second"))
+          hostA.publishSync(Message, { text: "sync-2" })
+          hostA.publishSync(Message, { text: "sync-overflow" })
+          hostB.publishSync(Message, { text: "host-b-only" })
+          yield* Deferred.succeed(release, undefined)
+
+          const slowExit = yield* Fiber.await(slowAFiber).pipe(Effect.timeout("1 second"))
+          expect(Exit.findErrorOption(slowExit).pipe(Option.getOrUndefined)).toBeInstanceOf(
+            EventV2.SubscriberOverflowError,
+          )
+          expect(Array.from(yield* Fiber.join(fastAFiber).pipe(Effect.timeout("1 second"))).map((e) => e.data)).toEqual([
+            { text: "sync-1" },
+            { text: "sync-2" },
+            { text: "sync-overflow" },
+          ])
+          expect(Array.from(yield* Fiber.join(fastBFiber).pipe(Effect.timeout("1 second"))).map((e) => e.data)).toEqual([
+            { text: "host-b-only" },
+          ])
+        }),
+      )
+    }),
+  )
+
+  it.effect("throwing listenLocalSync onEnd callback does not abort sibling subscriber shutdown on layer disposal", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const hostLayer = EventV2.layerWith().pipe(Layer.provide(Layer.succeed(Database.Service, database)))
+      const scope = yield* Scope.make()
+      const ctx = yield* Layer.buildWithMemoMap(hostLayer, yield* Layer.makeMemoMap, scope)
+      const events = Context.get(ctx, EventV2.Service)
+      let siblingEnded = false
+      events.listenLocalSync?.(
+        () => {},
+        () => {
+          throw new Error("onEnd boom")
+        },
+      )
+      events.listenLocalSync?.(
+        () => {},
+        () => {
+          siblingEnded = true
+        },
+      )
+      yield* Scope.close(scope, Exit.void)
+      expect(siblingEnded).toBe(true)
     }),
   )
 })

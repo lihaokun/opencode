@@ -1,6 +1,5 @@
 export * as EventManifest from "./event-manifest"
 
-import { AgentEvent } from "./agent-event"
 import { Catalog } from "./catalog"
 import { Durable } from "./durable-event-manifest"
 import { Event } from "./event"
@@ -26,6 +25,8 @@ import { SessionCompactionEvent } from "./session-compaction-event"
 import { SessionEvent } from "./session-event"
 import { SessionStatusEvent } from "./session-status-event"
 import { SessionTodo } from "./session-todo"
+// register session.tree.activity in public event manifest
+import { SessionTreeActivityEvent } from "./session-tree-activity-event"
 import { SessionV1 } from "./session-v1"
 import { TuiEvent } from "./tui-event"
 import { VcsEvent } from "./vcs-event"
@@ -80,7 +81,8 @@ export const Definitions = Event.inventory(
   ...WorkspaceEvent.Definitions,
   ...WorktreeEvent.Definitions,
   ...ServerEvent.Definitions,
-  ...AgentEvent.Definitions,
+  // passive session tree activity event
+  ...SessionTreeActivityEvent.Definitions,
 )
 export const Latest = Event.latest(Definitions)
 export { Durable }

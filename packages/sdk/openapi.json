@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "opencode",
+    "title": "fcode",
     "version": "1.0.0",
-    "description": "opencode api"
+    "description": "fcode api"
   },
   "paths": {
     "/auth/{providerID}": {
@@ -15559,7 +15559,7 @@
             "$ref": "#/components/schemas/EventGlobalDisposed"
           },
           {
-            "$ref": "#/components/schemas/EventAgentDelegation"
+            "$ref": "#/components/schemas/EventSessionTreeActivity"
           },
           {
             "$ref": "#/components/schemas/EventServerInstanceDisposed"
@@ -17161,6 +17161,65 @@
         "required": ["id", "sessionID", "messageID", "type", "attempt", "error", "time"],
         "additionalProperties": false
       },
+      "CompactionCheckpoint": {
+        "type": "object",
+        "properties": {
+          "head_end_message_id": {
+            "type": "string",
+            "pattern": "^msg"
+          },
+          "last_message_id": {
+            "type": "string",
+            "pattern": "^msg"
+          },
+          "last_char_offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string"
+          },
+          "chunks_completed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "effective_budget": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["head_end_message_id", "last_message_id", "summary", "chunks_completed", "updated"],
+        "additionalProperties": false
+      },
+      "CompactionExhausted": {
+        "type": "object",
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["mandatory-overflow", "missing-anchor", "no-progress", "budget-unshrinkable", "chunk-limit"]
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["attempts", "reason", "fingerprint", "message", "updated"],
+        "additionalProperties": false
+      },
       "CompactionPart": {
         "type": "object",
         "properties": {
@@ -17185,6 +17244,12 @@
           },
           "overflow": {
             "type": "boolean"
+          },
+          "checkpoint": {
+            "$ref": "#/components/schemas/CompactionCheckpoint"
+          },
+          "exhausted": {
+            "$ref": "#/components/schemas/CompactionExhausted"
           },
           "tail_start_id": {
             "type": "string",
@@ -20486,25 +20551,30 @@
                   },
                   "type": {
                     "type": "string",
-                    "enum": ["agent.delegation"]
+                    "enum": ["session.tree.activity"]
                   },
                   "properties": {
                     "type": "object",
                     "properties": {
+                      "rootID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
                       "sessionID": {
                         "type": "string",
                         "pattern": "^ses"
                       },
-                      "caller": {
-                        "type": "string",
-                        "pattern": "^ses"
+                      "active": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
                       },
-                      "status": {
+                      "messageID": {
                         "type": "string",
-                        "enum": ["started", "settled"]
+                        "pattern": "^msg"
                       }
                     },
-                    "required": ["sessionID", "caller", "status"],
+                    "required": ["rootID", "sessionID", "active"],
                     "additionalProperties": false
                   }
                 },
@@ -20654,7 +20724,7 @@
           }
         },
         "additionalProperties": false,
-        "description": "Server configuration for opencode serve and web commands"
+        "description": "Server configuration for fcode serve and web commands"
       },
       "PermissionActionConfig": {
         "type": "string",
@@ -24425,7 +24495,7 @@
             "$ref": "#/components/schemas/GlobalDisposed"
           },
           {
-            "$ref": "#/components/schemas/AgentDelegation"
+            "$ref": "#/components/schemas/SessionTreeActivity"
           }
         ]
       },
@@ -33861,7 +33931,7 @@
         "required": ["id", "type", "data"],
         "additionalProperties": false
       },
-      "AgentDelegation": {
+      "SessionTreeActivity": {
         "type": "object",
         "properties": {
           "id": {
@@ -33873,7 +33943,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["agent.delegation"]
+            "enum": ["session.tree.activity"]
           },
           "durable": {
             "type": "object",
@@ -33897,20 +33967,25 @@
           "data": {
             "type": "object",
             "properties": {
+              "rootID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
               "sessionID": {
                 "type": "string",
                 "pattern": "^ses"
               },
-              "caller": {
-                "type": "string",
-                "pattern": "^ses"
+              "active": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
               },
-              "status": {
+              "messageID": {
                 "type": "string",
-                "enum": ["started", "settled"]
+                "pattern": "^msg"
               }
             },
-            "required": ["sessionID", "caller", "status"],
+            "required": ["rootID", "sessionID", "active"],
             "additionalProperties": false
           }
         },
@@ -36897,7 +36972,7 @@
         "required": ["id", "type", "properties"],
         "additionalProperties": false
       },
-      "EventAgentDelegation": {
+      "EventSessionTreeActivity": {
         "type": "object",
         "properties": {
           "id": {
@@ -36906,25 +36981,30 @@
           },
           "type": {
             "type": "string",
-            "enum": ["agent.delegation"]
+            "enum": ["session.tree.activity"]
           },
           "properties": {
             "type": "object",
             "properties": {
+              "rootID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
               "sessionID": {
                 "type": "string",
                 "pattern": "^ses"
               },
-              "caller": {
-                "type": "string",
-                "pattern": "^ses"
+              "active": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
               },
-              "status": {
+              "messageID": {
                 "type": "string",
-                "enum": ["started", "settled"]
+                "pattern": "^msg"
               }
             },
-            "required": ["sessionID", "caller", "status"],
+            "required": ["rootID", "sessionID", "active"],
             "additionalProperties": false
           }
         },

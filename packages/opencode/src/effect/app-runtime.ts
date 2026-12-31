@@ -23,6 +23,7 @@ import { Permission } from "@/permission"
 import { Todo } from "@/session/todo"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
+import { SessionTreeActivity } from "@/session/tree-activity"
 import { SessionRunState } from "@/session/run-state"
 import { SessionProcessor } from "@/session/processor"
 import { SessionCompaction } from "@/session/compaction"
@@ -57,6 +58,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 
 export const AppLayer = AppNodeBuilderV1.build(
   LayerNode.group([
+    SessionTreeActivity.node,
     Npm.node,
     FSUtil.node,
     Database.node,
@@ -105,6 +107,8 @@ export const AppLayer = AppNodeBuilderV1.build(
     Installation.node,
     ShareNext.node,
     SessionShare.node,
+    // drainBarrierNode is last so LIFO teardown finalizes it first, flipping shuttingDown before producers close
+    SessionTreeActivity.drainBarrierNode,
   ]),
 ).pipe(Layer.provideMerge(AppNodeBuilderV1.build(Ripgrep.node)), Layer.provideMerge(Observability.layer))
 

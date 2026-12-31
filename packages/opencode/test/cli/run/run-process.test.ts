@@ -4,6 +4,8 @@
 // `opencode.run(message, opts?)` to spawn `bun src/index.ts run ...` with
 // `OPENCODE_CONFIG_CONTENT` providing the test provider config inline.
 import { describe, expect } from "bun:test"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { Effect, Schema } from "effect"
 import { raw, reply, type Usage } from "../../lib/llm-server"
 import { CLI_PROCESS_TIMEOUT_MS, CLI_SERVE_READY_TIMEOUT_MS, cliIt } from "../../lib/cli-process"
@@ -1367,6 +1369,168 @@ describe("opencode run waits for the agents it started", () => {
 
         expect(result.exitCode).not.toBe(0)
         expect(result.stderr).toContain("Gave up waiting for agents")
+      }),
+    TEST_TIMEOUT_MS,
+  )
+
+  // R1 (#128) Round 2+ agent_send wakes existing subagent and waits for final parent reply
+  cliIt.concurrent(
+    "waits through Round 2 agent_send without exiting early or mis-aborting on slow parent turn",
+    ({ llm, opencode }) =>
+      Effect.gen(function* () {
+        const rootPrompt = "spawn named worker then follow up in round 2"
+        const firstTask = "round one worker task"
+        const secondTask = "round two follow up task"
+        const round1Finding = "round1-alpha-result"
+        const round2Finding = "round2-omega-result"
+        const lazyDelay = (ms: number): PromiseLike<void> => ({
+          then(onfulfilled) {
+            return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(onfulfilled)
+          },
+        })
+
+        yield* llm.pushMatch(
+          ({ body }) => hasUserText(body, rootPrompt) && !bodyIncludes(body, '"role":"tool"'),
+          reply().tool("agent", {
+            name: "helper",
+            description: "named helper",
+            prompt: firstTask,
+            subagent_type: "general",
+            cwd: ".",
+          }),
+        )
+        yield* llm.pushMatch(
+          ({ body }) => hasUserText(body, firstTask) && !hasUserText(body, secondTask),
+          reply().text(round1Finding).stop(),
+        )
+        // Parent finishes turn 1 right after spawning worker
+        yield* llm.pushMatch(
+          ({ body }) =>
+            hasUserText(body, rootPrompt) &&
+            bodyIncludes(body, '"role":"tool"') &&
+            !hasUserText(body, round1Finding),
+          reply().text("dispatched helper").stop(),
+        )
+        let workerRound2Hits = 0
+        let markParentRound2Sent!: () => void
+        const parentRound2Sent = new Promise<void>((resolve) => {
+          markParentRound2Sent = resolve
+        })
+        // Parent receives Round 1 report -> calls agent_send to wake the settled worker for Round 2
+        yield* llm.pushMatch(
+          ({ body }) =>
+            hasUserText(body, rootPrompt) &&
+            hasUserText(body, round1Finding) &&
+            !bodyIncludes(body, secondTask) &&
+            !hasUserText(body, round2Finding),
+          reply().tool("agent_send", { target: "helper", message: secondTask }),
+        )
+        // Worker receives Round 2 message -> waits until parent's Round 2 turn has been served and settled idle
+        yield* llm.pushMatch(
+          ({ body }) => {
+            if (!hasUserText(body, secondTask)) return false
+            workerRound2Hits += 1
+            return true
+          },
+          reply()
+            .wait({
+              then(onfulfilled) {
+                return parentRound2Sent
+                  .then(() => new Promise<void>((resolve) => setTimeout(resolve, 150)))
+                  .then(onfulfilled)
+              },
+            })
+            .text(round2Finding)
+            .stop(),
+        )
+        // Parent finishes its Round 2 turn right after agent_send returns accepted
+        yield* llm.pushMatch(
+          ({ body }) => {
+            const matched =
+              hasUserText(body, rootPrompt) &&
+              hasUserText(body, round1Finding) &&
+              bodyIncludes(body, secondTask) &&
+              !hasUserText(body, round2Finding)
+            if (matched) markParentRound2Sent()
+            return matched
+          },
+          reply().text("sent round 2").stop(),
+        )
+        // Parent receives Round 2 report -> takes > ceilingMs from request arrival while selectedBusy === true, must NOT false-abort
+        yield* llm.pushMatch(
+          ({ body }) => hasUserText(body, rootPrompt) && hasUserText(body, round2Finding),
+          reply().wait(lazyDelay(1200)).text(`final summary: ${round2Finding}`).stop(),
+        )
+
+        const result = yield* opencode.run(rootPrompt, {
+          timeoutMs: 30_000,
+          env: { OPENCODE_RUN_AGENT_WAIT_MS: "900" },
+          extraArgs: ["--dangerously-skip-permissions"],
+        })
+
+        expect(workerRound2Hits).toBeGreaterThanOrEqual(1)
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).not.toContain("Gave up waiting")
+        const round2Idx = result.stdout.indexOf("sent round 2")
+        const finalIdx = result.stdout.indexOf(`final summary: ${round2Finding}`)
+        expect(round2Idx).toBeGreaterThan(-1)
+        expect(finalIdx).toBeGreaterThan(round2Idx)
+      }),
+    TEST_TIMEOUT_MS,
+  )
+
+  // R2 (#128) root session background bash waits for completion notice and final reply
+  cliIt.concurrent(
+    "waits for root background bash completion notice before exiting",
+    ({ llm, opencode }) =>
+      Effect.gen(function* () {
+        const rootPrompt = "run background bash and report its output"
+        const marker = "bg-shell-finished-marker-128"
+        const gateFile = path.join(tmpdir(), `fcode-bg-gate-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+
+        yield* Effect.gen(function* () {
+          yield* llm.pushMatch(
+            ({ body }) => hasUserText(body, rootPrompt),
+            reply().tool("bash", {
+              // Wait until parent turn 1 response is served (plus settle margin) before printing marker; fail explicitly on gate timeout
+              command:
+                'bun -e "const fs = require(\'fs\'); const gate = process.env.FCODE_BG_GATE_FILE; if (!gate) process.exit(2); const end = Date.now() + 10000; while (!fs.existsSync(gate) && Date.now() < end) await Bun.sleep(20); if (!fs.existsSync(gate)) { console.error(\'gate-timeout\'); process.exit(1); } await Bun.sleep(150); console.log([\'bg-shell\',\'finished\',\'marker\',\'128\'].join(\'-\'))"',
+              description: "gated background shell",
+              run_in_background: true,
+            }),
+          )
+          // Parent finishes turn 1 while background shell is still running, then opens gateFile
+          yield* llm.pushMatch(
+            ({ body }) => {
+              const matched = JSON.stringify(body).includes('"role":"tool"') && !hasUserText(body, marker)
+              if (matched) void Bun.write(gateFile, "ok")
+              return matched
+            },
+            reply().text("started background command").stop(),
+          )
+          // Parent wakes on background shell completion notice in user message content and outputs final answer
+          yield* llm.pushMatch(
+            ({ body }) => hasUserText(body, marker),
+            reply().text(`observed background result: ${marker}`).stop(),
+          )
+
+          const result = yield* opencode.run(rootPrompt, {
+            timeoutMs: 30_000,
+            env: { FCODE_BG_GATE_FILE: gateFile },
+            extraArgs: ["--dangerously-skip-permissions"],
+          })
+
+          expect(result.exitCode).toBe(0)
+          expect(result.stderr).not.toContain("Gave up waiting")
+          const startedIdx = result.stdout.indexOf("started background command")
+          const observedIdx = result.stdout.indexOf(`observed background result: ${marker}`)
+          expect(startedIdx).toBeGreaterThan(-1)
+          expect(observedIdx).toBeGreaterThan(startedIdx)
+        }).pipe(
+          Effect.ensuring(
+            Effect.promise(() => Bun.file(gateFile).delete().catch(() => {})),
+          ),
+        )
       }),
     TEST_TIMEOUT_MS,
   )

@@ -33,23 +33,36 @@ export const shellTasks = new Map<string, ShellTaskEntry>()
  * shell_output's post-settle read report the real status. Undefined for a
  * task this process no longer owns (settled, foreign, or post-restart).
  */
-export function cancelSnapshot(taskId: string): string | undefined {
+export function cancelSnapshot(taskId: string, sessionID?: string): string | undefined {
   const entry = shellTasks.get(taskId)
   if (!entry) return undefined
+  if (sessionID !== undefined && entry.sessionID !== sessionID) return undefined
   return `stopped\n${entry.buffer}`
 }
 
+// cancelBackgroundJobsPass with cross-directory listAll, onOwner, and cancelMatching
 /**
  * Shared one-pass background-job cancel cascade for a session tree: discovers
- * descendant agent owners from BackgroundJob metadata, appends newly discovered
- * ids into `owners`, and cancels every running job owned by the tree while
- * preserving live shell output buffers via `cancelSnapshot`.
+ * descendant agent owners from BackgroundJob metadata across the DB domain,
+ * appends newly discovered ids into `owners`, and cancels/drains matching jobs
+ * while preserving live shell output buffers via `cancelSnapshot`.
  */
 export const cancelBackgroundJobsPass = Effect.fn("ShellTasks.cancelBackgroundJobsPass")(function* (
   background: BackgroundJob.Interface,
   owners: Set<string>,
+  options?: {
+    readonly onMarked?: (marked: ReadonlyArray<BackgroundJob.Info>) => void
+    readonly onClosing?: () => Effect.Effect<void>
+    readonly onOwner?: (id: string) => void
+    readonly filter?: (job: BackgroundJob.Info, meta?: BackgroundJob.CancelMatchMeta) => boolean
+    readonly onDeferredSelfClose?: (close: () => Effect.Effect<void>, token?: object) => void
+  },
 ) {
-  const all = yield* background.list()
+  const addOwner = (id: string) => {
+    owners.add(id)
+    options?.onOwner?.(id)
+  }
+  const all = yield* background.listAll()
   const children = new Map<string, string[]>()
   for (const job of all) {
     const parent = job.metadata?.parentSessionId
@@ -65,23 +78,51 @@ export const cancelBackgroundJobsPass = Effect.fn("ShellTasks.cancelBackgroundJo
   // A delegation can have finished while its shell is live. Set iteration
   // visits newly added descendants and terminates even if an edge repeats.
   for (const owner of owners) {
-    for (const child of children.get(owner) ?? []) owners.add(child)
+    for (const child of children.get(owner) ?? []) addOwner(child)
   }
-  const jobs = all.filter((job) => {
-    if (job.status !== "running") return false
-    if (owners.has(job.id)) return true
-    if (typeof job.metadata?.sessionId === "string" && owners.has(job.metadata.sessionId)) return true
-    return typeof job.metadata?.parentSessionId === "string" && owners.has(job.metadata.parentSessionId)
-  })
-  yield* Effect.forEach(
-    jobs,
-    (job) => {
-      owners.add(job.id)
-      if (typeof job.metadata?.sessionId === "string") owners.add(job.metadata.sessionId)
-      // The interrupted shell cannot settle its own output.
-      return background.cancel(job.id, { output: cancelSnapshot(job.id) })
+  let drainedExtra = 0
+  const drained = yield* background.cancelMatching(
+    (job, meta) => {
+      const matchesOwner =
+        (job.type === "agent" && owners.has(job.id)) ||
+        (typeof job.metadata?.sessionId === "string" && owners.has(job.metadata.sessionId)) ||
+        (typeof job.metadata?.parentSessionId === "string" && owners.has(job.metadata.parentSessionId))
+      if (!matchesOwner) return false
+      return options?.filter !== undefined ? options.filter(job, meta) : true
     },
-    { concurrency: "unbounded", discard: true },
+    {
+      output: (job) =>
+        job.type === "shell"
+          ? cancelSnapshot(job.id, typeof job.metadata?.sessionId === "string" ? job.metadata.sessionId : undefined)
+          : undefined,
+      onMarked: (marked) => {
+        for (const job of marked) {
+          if (job.type === "agent") addOwner(job.id)
+          if (typeof job.metadata?.sessionId === "string") addOwner(job.metadata.sessionId)
+        }
+        options?.onMarked?.(marked)
+      },
+      onClosing:
+        options?.onClosing !== undefined
+          ? (closing) => {
+              for (const job of closing) {
+                if (job.type === "agent") addOwner(job.id)
+                if (typeof job.metadata?.sessionId === "string") addOwner(job.metadata.sessionId)
+              }
+              return options.onClosing!()
+            }
+          : undefined,
+      onDrained: (job) => {
+        drainedExtra += 1
+        if (job.type === "agent") addOwner(job.id)
+        if (typeof job.metadata?.sessionId === "string") addOwner(job.metadata.sessionId)
+      },
+      onDeferredSelfClose: options?.onDeferredSelfClose,
+    },
   )
-  return jobs.length
+  for (const job of drained) {
+    if (job.type === "agent") addOwner(job.id)
+    if (typeof job.metadata?.sessionId === "string") addOwner(job.metadata.sessionId)
+  }
+  return drained.length + drainedExtra
 })

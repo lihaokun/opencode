@@ -8,7 +8,7 @@ import { asc } from "drizzle-orm"
 import { eq } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
 import { Project } from "@/project/project"
-import { GlobalBus } from "@/bus/global"
+import { GlobalBus, frameDomainOf, tagFrameDomain } from "@/bus/global"
 import { Auth } from "@/auth"
 import { EventV2 } from "@opencode-ai/core/event"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -34,6 +34,7 @@ import { InstanceStore } from "@/project/instance-store"
 import { WorkspaceAdapterRuntime } from "./workspace-adapter-runtime"
 import { AppNodeBuilderV1 } from "@/effect/app-node-builder-v1"
 import { WorkspaceEvent } from "@opencode-ai/schema/workspace-event"
+import { SessionTreeActivityEvent } from "@opencode-ai/schema/session-tree-activity-event"
 
 export const Info = Schema.Struct({
   ...WorkspaceInfoSchema.fields,
@@ -158,6 +159,7 @@ const layer = Layer.effect(
     const prompt = yield* SessionPrompt.Service
     const http = yield* HttpClient.HttpClient
     const events = yield* EventV2Bridge.Service
+    const domainToken = EventV2.domainTokenOf(events)
     const vcs = yield* Vcs.Service
     const flags = yield* RuntimeFlags.Service
     const fs = yield* FSUtil.Service
@@ -171,14 +173,20 @@ const layer = Layer.effect(
       const next = { workspaceID: id, status }
       connections.set(id, next)
 
-      GlobalBus.emit("event", {
-        directory: "global",
-        workspace: id,
-        payload: {
-          type: Event.Status.type,
-          properties: next,
-        },
-      })
+      GlobalBus.emit(
+        "event",
+        tagFrameDomain(
+          {
+            directory: "global",
+            workspace: id,
+            payload: {
+              type: Event.Status.type,
+              properties: next,
+            },
+          },
+          domainToken,
+        ),
+      )
     }
 
     const connectSSE = Effect.fn("Workspace.connectSSE")(function* (
@@ -396,29 +404,38 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               if (!evt || typeof evt !== "object" || !("payload" in evt)) return
               const payload = evt.payload as { type?: string; syncEvent?: EventV2.SerializedEvent }
-              if (payload.type === "server.heartbeat") return
+              if (payload.type === "server.heartbeat" || payload.type === SessionTreeActivityEvent.Activity.type) return
 
               if (payload.type === "sync" && payload.syncEvent) {
-                const failed = yield* events.replay(payload.syncEvent, { publish: true, ownerID: space.id }).pipe(
-                  Effect.as(false),
-                  Effect.catchCause((error) =>
-                    Effect.logWarning("failed to replay global event", error).pipe(
-                      Effect.annotateLogs({ workspaceID: space.id }),
-                      Effect.as(true),
+                const failed = yield* events
+                  .replay(payload.syncEvent, { publish: true, ownerID: space.id })
+                  .pipe(
+                    Effect.provideService(WorkspaceRef, space.id),
+                    Effect.as(false),
+                    Effect.catchCause((error) =>
+                      Effect.logWarning("failed to replay global event", error).pipe(
+                        Effect.annotateLogs({ workspaceID: space.id }),
+                        Effect.as(true),
+                      ),
                     ),
-                  ),
-                )
+                  )
                 if (failed) return
               }
 
               try {
                 const event = evt as { directory?: string; project?: string; payload: unknown }
-                GlobalBus.emit("event", {
-                  directory: event.directory,
-                  project: event.project,
-                  workspace: space.id,
-                  payload: event.payload,
-                })
+                GlobalBus.emit(
+                  "event",
+                  tagFrameDomain(
+                    {
+                      directory: event.directory,
+                      project: event.project,
+                      workspace: space.id,
+                      payload: event.payload,
+                    },
+                    domainToken,
+                  ),
+                )
               } catch (error) {
                 yield* Effect.logWarning("failed to emit global event", {
                   workspaceID: space.id,
@@ -541,6 +558,8 @@ const layer = Layer.effect(
           waitEvent({
             timeout: TIMEOUT,
             fn(event) {
+              const frameDomain = frameDomainOf(event)
+              if (frameDomain !== undefined && frameDomain !== domainToken) return false
               if (event.workspace === info.id && event.payload.type === Event.Status.type) {
                 const { status } = event.payload.properties
                 return status === "error" || status === "connected"
@@ -830,10 +849,35 @@ const layer = Layer.effect(
       signal?: AbortSignal,
       timeout = TIMEOUT,
     ) {
-      if (yield* synced(db, state)) return
+      if (signal?.aborted) {
+        return yield* Effect.fail(
+          new SyncAbortedError({
+            message: signal.reason instanceof Error ? signal.reason.message : "Request aborted",
+            cause: signal.reason,
+          }),
+        )
+      }
+      const deadline = Date.now() + timeout
+      const waitBody = Effect.gen(function* () {
+        if (yield* synced(db, state)) return
+        yield* waitUntilSynced({ db, workspaceID, state, domainToken, deadline, signal })
+      })
+      const abortEffect =
+        signal === undefined
+          ? Effect.never
+          : Effect.callback<never, Error>((resume) => {
+              if (signal.aborted) {
+                resume(Effect.fail(new Error("Request aborted")))
+                return
+              }
+              const onAbort = () => resume(Effect.fail(new Error("Request aborted")))
+              signal.addEventListener("abort", onAbort, { once: true })
+              return Effect.sync(() => signal.removeEventListener("abort", onAbort))
+            })
+      const bounded = Effect.raceFirst(waitBody, abortEffect).pipe(Effect.timeout(Math.max(0, timeout)))
 
       yield* Effect.catch(
-        waitUntilSynced({ db, workspaceID, state, signal, timeout }),
+        bounded,
         (): Effect.Effect<never, WaitForSyncError> =>
           signal?.aborted
             ? Effect.fail(
@@ -901,21 +945,26 @@ function waitUntilSynced(input: {
   db: Database.Interface["db"]
   workspaceID: WorkspaceV2.ID
   state: Record<string, number>
+  domainToken: string | symbol
+  deadline: number
   signal?: AbortSignal
-  timeout: number
 }): Effect.Effect<void, unknown> {
-  return Effect.suspend(() =>
-    waitEvent({
-      timeout: input.timeout,
+  return Effect.suspend(() => {
+    const remaining = input.deadline - Date.now()
+    if (remaining <= 0) return Effect.fail(new Error("Timed out waiting for global event"))
+    return waitEvent({
+      timeout: remaining,
       signal: input.signal,
       fn(event) {
+        const frameDomain = frameDomainOf(event)
+        if (frameDomain !== undefined && frameDomain !== input.domainToken) return false
         return event.workspace === input.workspaceID || event.payload.type === "sync"
       },
     }).pipe(
       Effect.andThen(synced(input.db, input.state)),
       Effect.flatMap((done): Effect.Effect<void, unknown> => (done ? Effect.void : waitUntilSynced(input))),
-    ),
-  )
+    )
+  })
 }
 
 function synced(db: Database.Interface["db"], state: Record<string, number>): Effect.Effect<boolean> {

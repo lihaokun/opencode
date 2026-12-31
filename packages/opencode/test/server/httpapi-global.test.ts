@@ -5,6 +5,7 @@ import { HttpBody, HttpClient, HttpClientRequest, HttpRouter } from "effect/unst
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { Auth } from "../../src/auth"
 import { Config } from "../../src/config/config"
+import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Installation } from "../../src/installation"
 import { MoveSession } from "@opencode-ai/core/control-plane/move-session"
 import { ServerAuth } from "../../src/server/auth"
@@ -30,6 +31,16 @@ const apiLayer = HttpRouter.serve(
   Layer.provideMerge(NodeHttpServer.layerTest),
   Layer.provide(Layer.mock(Auth.Service)({})),
   Layer.provide(Layer.mock(Config.Service)({})),
+  Layer.provide(
+    Layer.mock(EventV2Bridge.Service)({
+      publishSync: (definition, data, options) =>
+        ({ id: options?.id ?? "", type: definition.type, data }) as never,
+      listenSync: () => () => {},
+      onPublishedSync: () => () => {},
+      onSequenceChange: () => () => {},
+      runOrderedSync: (run) => run(),
+    }),
+  ),
   Layer.provide(Layer.mock(MoveSession.Service)({})),
   Layer.provide(
     Layer.mock(Installation.Service)({

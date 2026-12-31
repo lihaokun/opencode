@@ -1,7 +1,10 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { DrainGuard } from "@opencode-ai/core/drain-guard"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import os from "os"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
@@ -51,13 +54,14 @@ import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
 import { Process } from "@/util/process"
 import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { CanonicalDirectoryRef, InstanceRef, WorkspaceRef, provideWorkspace } from "@/effect/instance-ref"
 import { InstanceState } from "@/effect/instance-state"
+import { Runner, RUNNER_INFRASTRUCTURE_ERROR_REF } from "@/effect/runner"
 import { AGENT_LIST_TOOL_ID, AGENT_TOOL_ID } from "@/tool/agent"
 import { AgentManagement } from "@/agent-management/schema"
 import { AgentDelegation } from "@/agent-management/delegation"
 import { AgentRun } from "@/agent-management/run"
-import { AgentEvent } from "@opencode-ai/schema/agent-event"
-import { SessionRunState } from "./run-state"
+import { SessionRunState, toLocation, toTargetLocation } from "./run-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
@@ -185,54 +189,78 @@ const layer = Layer.effect(
       yield* state.cancel(sessionID)
     })
 
+    // provideTargetInstance
+    const provideTargetInstance = <A, E>(target: Session.Info, effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+      Effect.gen(function* () {
+        const here = yield* InstanceState.context
+        const effectiveWs = Flag.OPENCODE_WORKSPACE_ID
+          ? WorkspaceV2.ID.make(Flag.OPENCODE_WORKSPACE_ID)
+          : target.workspaceID
+        const scoped = provideWorkspace(effectiveWs, effect.pipe(Effect.provideService(CanonicalDirectoryRef, undefined)))
+        if (target.directory === here.directory) return yield* scoped
+        const store = yield* Effect.serviceOption(InstanceStore.Service)
+        if (Option.isNone(store)) {
+          return yield* Effect.die(
+            new Error(
+              `cannot deliver to session ${target.id}: it belongs to ${target.directory}, this instance is ${here.directory}, and no InstanceStore is available to switch`,
+            ),
+          )
+        }
+        return yield* store.value.provide({ directory: target.directory }, scoped)
+      })
+
+    // deliverAsync
     const deliverAsync = Effect.fn("SessionPrompt.deliverAsync")(function* (input: PromptInput, identity?: "current") {
-      const target = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      const here = yield* InstanceState.context
-
-      // Everything the fork does is reported this way, or the failure escapes
-      // as a defect. The caller is already gone by then, so the event is the
-      // only report left. Note that this wraps the instance switch as well as
-      // the run: loading the target's instance can fail too, and a failure
-      // there is just as invisible.
-      const report = (effect: Effect.Effect<unknown, unknown>) =>
-        effect.pipe(
-          Effect.catchCause((cause) =>
-            Effect.gen(function* () {
-              yield* Effect.logError("async delivery failed", { sessionID: input.sessionID, cause })
-              yield* events.publish(Session.Event.Error, {
+      const fallbackLocation = toLocation(yield* InstanceRef, yield* WorkspaceRef)
+      let handedOff = false
+      yield* Effect.gen(function* () {
+        const here = yield* InstanceState.context
+        const target = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+        const targetLocation = toTargetLocation(target, here)
+        const wrapped = provideTargetInstance(
+          target,
+          prompt(input, identity).pipe(
+            Effect.asVoid,
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterrupts(cause) && !Cause.hasDies(cause),
+              (cause) =>
+                Effect.gen(function* () {
+                  yield* Effect.logError("async delivery failed", { sessionID: input.sessionID, cause })
+                  yield* events.publish(Session.Event.Error, {
+                    sessionID: input.sessionID,
+                    error: new NamedError.Unknown({ message: Cause.pretty(cause) }).toObject(),
+                  })
+                }),
+            ),
+          ),
+        )
+        yield* state.trackDelivery(input.sessionID, wrapped, targetLocation)
+        handedOff = true
+      }).pipe(
+        Effect.onError((cause) =>
+          Effect.gen(function* () {
+            if (handedOff) return
+            const owner = yield* DrainGuard.ActiveDrainOwner
+            if (
+              Cause.hasInterruptsOnly(cause) &&
+              (owner?.isExplicitlyCancelled?.() === true || state.isCancellingSession(input.sessionID))
+            ) {
+              return
+            }
+            events.publishSync(
+              SessionV1.Event.Error,
+              {
                 sessionID: input.sessionID,
-                error: new NamedError.Unknown({ message: Cause.pretty(cause) }).toObject(),
-              })
-            }),
-          ),
-          Effect.forkIn(scope, { startImmediately: true }),
-          Effect.asVoid,
-        )
-
-      // Same directory means this instance already is the target's, and loading
-      // it again would be a detour to the same place.
-      if (target.directory === here.directory) {
-        yield* report(prompt(input, identity))
-        return
-      }
-
-      // Swapping InstanceRef is what routing is: every per-instance service
-      // reads its state through it, so the whole run lands in the target's
-      // instance. Same mechanism the control plane uses for a local workspace.
-      const store = yield* Effect.serviceOption(InstanceStore.Service)
-      if (store._tag === "None") {
-        // Refuse rather than quietly run it here. Running a session against
-        // another directory's files is worse than not delivering, and silence
-        // is how this went unnoticed the first time. Every entry point that
-        // builds SessionPrompt has the store, so this is a guard against a
-        // layer assembled without it rather than a path a user can reach.
-        return yield* Effect.die(
-          new Error(
-            `cannot deliver to session ${input.sessionID}: it belongs to ${target.directory}, this instance is ${here.directory}, and no InstanceStore is available to switch`,
-          ),
-        )
-      }
-      yield* report(store.value.provide({ directory: target.directory }, prompt(input, identity)))
+                error: new NamedError.Unknown({
+                  message: Runner.safeCausePretty(cause),
+                  ref: RUNNER_INFRASTRUCTURE_ERROR_REF,
+                }).toObject(),
+              },
+              fallbackLocation ? { location: fallbackLocation } : undefined,
+            )
+          }),
+        ),
+      )
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -398,6 +426,7 @@ const layer = Layer.effect(
         const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
         const error = new NamedError.Unknown({ message: `Agent not found: "${task.agent}".${hint}` })
         yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
+        DrainGuard.markHandledBusinessError(error)
         throw error
       }
 
@@ -586,8 +615,9 @@ const layer = Layer.effect(
       } satisfies SessionV1.TextPart)
     })
 
-    const shellImpl = Effect.fn("SessionPrompt.shellImpl")(function* (input: ShellInput, ready?: Latch.Latch) {
-      return yield* Effect.uninterruptibleMask((restore) =>
+    // outermost uninterruptibleMask on shellImpl to avoid span wrapper yield before ready preparation
+    const shellImpl = (input: ShellInput, ready?: Latch.Latch) =>
+      Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const markReady = ready ? ready.open.pipe(Effect.asVoid) : Effect.void
           const { msg, part, cwd } = yield* Effect.gen(function* () {
@@ -602,6 +632,7 @@ const layer = Layer.effect(
               const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
               const error = new NamedError.Unknown({ message: `Agent not found: "${input.agent}".${hint}` })
               yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+              DrainGuard.markHandledBusinessError(error)
               throw error
             }
             const model = input.model ?? agent.model ?? (yield* currentModel(input.sessionID))
@@ -729,10 +760,10 @@ const layer = Layer.effect(
           }
 
           return { info: msg, parts: [part] }
-        }),
+        }).pipe(Effect.withSpan("SessionPrompt.shellImpl")),
       )
-    })
 
+    // getModel markHandledBusinessError while preserving mixed Cause reasons
     const getModel = Effect.fn("SessionPrompt.getModel")(function* (
       providerID: ProviderV2.ID,
       modelID: ModelV2.ID,
@@ -749,8 +780,22 @@ const layer = Layer.effect(
             message: `Model not found: ${err.providerID}/${err.modelID}.${hint}`,
           }).toObject(),
         })
+        DrainGuard.markHandledBusinessError(err)
+        const remaining = exit.cause.reasons.filter(
+          (r) => !(Cause.isFailReason(r) && r.error === err) && !(Cause.isDieReason(r) && r.defect === err),
+        )
+        const combined = remaining.reduce<Cause.Cause<never>>(
+          (acc, r) => Cause.combine(acc, Cause.isFailReason(r) ? Cause.die(r.error) : Cause.fromReasons([r])),
+          Cause.die(err),
+        )
+        return yield* Effect.failCause(combined)
       }
-      return yield* Effect.die(err)
+      if (exit.cause.reasons.length === 0) return yield* Effect.die(err)
+      const combined = exit.cause.reasons.reduce<Cause.Cause<never>>(
+        (acc, r) => Cause.combine(acc, Cause.isFailReason(r) ? Cause.die(r.error) : Cause.fromReasons([r])),
+        Cause.empty,
+      )
+      return yield* Effect.failCause(combined)
     })
 
     const currentModel = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -786,6 +831,7 @@ const layer = Layer.effect(
             variant: target.model?.variant === "default" ? undefined : target.model?.variant,
           }
         : request
+      const checkCancelled = yield* state.getAdmissionCancelCheck(input.sessionID)
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
       if (!ag) {
@@ -793,6 +839,7 @@ const layer = Layer.effect(
         const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
         const error = new NamedError.Unknown({ message: `Agent not found: "${agentName}".${hint}` })
         yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+        DrainGuard.markHandledBusinessError(error)
         throw error
       }
 
@@ -1152,25 +1199,33 @@ const layer = Layer.effect(
         Effect.map((x) => x.flat().map(assign)),
       )
 
-      yield* plugin.trigger(
-        "chat.message",
-        {
-          sessionID: input.sessionID,
-          agent: input.agent,
-          model: input.model,
-          messageID: input.messageID,
-          variant: input.variant,
-        },
-        { message: info, parts: resolvedParts },
+      yield* Effect.suspend(() =>
+        checkCancelled()
+          ? Effect.interrupt
+          : plugin.trigger(
+              "chat.message",
+              {
+                sessionID: input.sessionID,
+                agent: input.agent,
+                model: input.model,
+                messageID: input.messageID,
+                variant: input.variant,
+              },
+              { message: info, parts: resolvedParts },
+            ),
       )
 
       const parts = yield* Effect.forEach(resolvedParts, (part) =>
         part.type === "file" && part.mime.startsWith("image/")
-          ? image.normalize(part).pipe(
-              Effect.catchIf(
-                (error) => error instanceof Image.ResizerUnavailableError,
-                () => Effect.succeed(part),
-              ),
+          ? Effect.suspend(() =>
+              checkCancelled()
+                ? Effect.interrupt
+                : image.normalize(part).pipe(
+                    Effect.catchIf(
+                      (error) => error instanceof Image.ResizerUnavailableError,
+                      () => Effect.succeed(part),
+                    ),
+                  ),
             )
           : Effect.succeed(part),
       )
@@ -1199,32 +1254,56 @@ const layer = Layer.effect(
         })
       }
 
-      yield* sessions.updateMessage(info)
-      for (const part of parts) yield* sessions.updatePart(part)
+      // atomic persistence boundary T_persist
+      yield* state.beginPersistence(input.sessionID, () =>
+        Effect.gen(function* () {
+          yield* sessions.updateMessage(info)
+          for (const part of parts) yield* sessions.updatePart(part)
+        }),
+      )
 
       return { info, parts }
     }, Effect.scoped)
 
-    const prompt: (input: PromptInput, identity?: "current") => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
-      "SessionPrompt.prompt",
-    )(function* (input: PromptInput, identity?: "current") {
-      const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      yield* revert.cleanup(session)
-      const message = yield* createUserMessage(input, identity === "current" ? session : undefined)
-      yield* sessions.touch(input.sessionID)
+    // promptImpl with single admission S1a, cancellation checkpoints, and noReply terminal boundary
+    const promptImpl = Effect.fn("SessionPrompt.prompt")(function* (
+      input: PromptInput,
+      identity?: "current",
+      skipAdmission = false,
+    ): Effect.fn.Return<SessionV1.WithParts, Image.Error> {
+      const body = Effect.gen(function* () {
+        const checkCancelled = yield* state.getAdmissionCancelCheck(input.sessionID)
+        const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+        yield* Effect.suspend(() => (checkCancelled() ? Effect.interrupt : revert.cleanup(session)))
+        const message = yield* createUserMessage(input, identity === "current" ? session : undefined)
+        yield* Effect.suspend(() => (checkCancelled() ? Effect.interrupt : sessions.touch(input.sessionID)))
 
-      const permissions: PermissionV1.Rule[] = []
-      for (const [t, enabled] of Object.entries(input.tools ?? {})) {
-        permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
-      }
-      if (permissions.length > 0) {
-        session.permission = permissions
-        yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
-      }
+        const permissions: PermissionV1.Rule[] = []
+        for (const [t, enabled] of Object.entries(input.tools ?? {})) {
+          permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
+        }
+        if (permissions.length > 0) {
+          session.permission = permissions
+          yield* Effect.suspend(() =>
+            checkCancelled()
+              ? Effect.interrupt
+              : sessions.setPermission({ sessionID: session.id, permission: permissions }),
+          )
+        }
 
-      if (input.noReply === true) return message
-      return yield* loop({ sessionID: input.sessionID })
+        if (input.noReply === true) {
+          return yield* Effect.suspend(() => (checkCancelled() ? Effect.interrupt : Effect.succeed(message)))
+        }
+        return yield* Effect.suspend(() => (checkCancelled() ? Effect.interrupt : loop({ sessionID: input.sessionID })))
+      })
+      if (skipAdmission) return yield* body
+      return yield* state.withPromptAdmission(input.sessionID, input.messageID, body)
     })
+
+    const prompt: (input: PromptInput, identity?: "current") => Effect.Effect<SessionV1.WithParts, Image.Error> = (
+      input,
+      identity,
+    ) => promptImpl(input, identity, false)
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
       const match = yield* sessions.findMessage(sessionID, (m) => m.info.role !== "user").pipe(Effect.orDie)
@@ -1597,6 +1676,7 @@ const layer = Layer.effect(
             const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
             const error = new NamedError.Unknown({ message: `Agent not found: "${lastUser.agent}".${hint}` })
             yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
+            DrainGuard.markHandledBusinessError(error)
             throw error
           }
           const maxSteps = agent.steps ?? Infinity
@@ -2045,22 +2125,65 @@ const layer = Layer.effect(
       // (re)start, undefined when the open write failed.
       let own: number | undefined
       const viewState: { previousStepStart?: number } = {}
+      // guardTurn (turn > 1) and subagent onExit shield
+      let turn = 0
+      const guardTurn = (body: Effect.Effect<SessionV1.WithParts>) =>
+        Effect.suspend(() => {
+          turn += 1
+          const currentTurn = turn
+          return body.pipe(
+            Effect.onError((cause) =>
+              Effect.withFiber((selfFiber) =>
+                Effect.gen(function* () {
+                  if (currentTurn <= 1) return
+                  const owner = yield* DrainGuard.ActiveDrainOwner
+                  const hasInfra = DrainGuard.hasUnhandledFailureOrDefect(cause)
+                  const hasExtInt = DrainGuard.hasExternalInterrupt(cause, selfFiber.id)
+                  if (!hasInfra && !hasExtInt) return
+                  if (
+                    !hasInfra &&
+                    (owner?.isExplicitlyCancelled?.() === true ||
+                      state.isCancellingSession(input.sessionID) ||
+                      (parentID !== undefined && state.isCancellingSession(parentID)))
+                  ) {
+                    return
+                  }
+                  const fallback = toLocation(yield* InstanceRef, yield* WorkspaceRef)
+                  events.publishSync(
+                    SessionV1.Event.Error,
+                    {
+                      sessionID: input.sessionID,
+                      error: new NamedError.Unknown({
+                        message: Runner.safeCausePretty(cause),
+                        ref: RUNNER_INFRASTRUCTURE_ERROR_REF,
+                      }).toObject(),
+                    },
+                    fallback ? { location: fallback } : undefined,
+                  )
+                }),
+              ),
+            ),
+          )
+        })
       const work = parentID
-        ? Effect.gen(function* () {
-            const fresh = !started
-            started = true
-            // Busy before the record opens, or a reader in between sees an
-            // open record on an idle session and calls the run cut off (H9b).
-            yield* status.set(input.sessionID, { type: "busy" })
-            const next = yield* recordRunStart(input.sessionID, parentID, fresh, own)
-            // The continuation window can open the next run on this same
-            // work object. Only a new record resets its view window.
-            if (next !== undefined && next !== own) viewState.previousStepStart = undefined
-            own = next
-            return yield* runLoop(input.sessionID, viewState)
-          }).pipe(
-            Effect.onExit((exit) =>
-              Effect.gen(function* () {
+        ? guardTurn(
+            Effect.gen(function* () {
+              const fresh = !started
+              started = true
+              // Busy before the record opens, or a reader in between sees an
+              // open record on an idle session and calls the run cut off (H9b).
+              yield* status.set(input.sessionID, { type: "busy" })
+              const next = yield* recordRunStart(input.sessionID, parentID, fresh, own)
+              // The continuation window can open the next run on this same
+              // work object. Only a new record resets its view window.
+              if (next !== undefined && next !== own) viewState.previousStepStart = undefined
+              own = next
+              return yield* runLoop(input.sessionID, viewState)
+            }),
+          ).pipe(
+            Effect.onExit((exit) => {
+              let reportHandled = false
+              return Effect.gen(function* () {
                 // One read of the re-arm predicate for both the record and the
                 // report, so they agree on whether this run is over (H10). A
                 // message landing between this read and the runner's own is the
@@ -2071,11 +2194,44 @@ const layer = Layer.effect(
                 const closed = outcome
                   ? yield* recordRunEnd(input.sessionID, AgentRun.outcomeOf(outcome.kind), own)
                   : undefined
-                if (notify) yield* reportRunEnd(session, parentID, outcome, closed)
-              }),
-            ),
+                if (notify) {
+                  reportHandled = true
+                  yield* reportRunEnd(session, parentID, outcome, closed)
+                }
+              }).pipe(
+                Effect.onError((cause) =>
+                  Effect.withFiber((selfFiber) =>
+                    Effect.gen(function* () {
+                      if (reportHandled) return
+                      const owner = yield* DrainGuard.ActiveDrainOwner
+                      if (
+                        Cause.hasInterruptsOnly(cause) &&
+                        (!DrainGuard.hasExternalInterrupt(cause, selfFiber.id) ||
+                          owner?.isExplicitlyCancelled?.() === true ||
+                          state.isCancellingSession(input.sessionID) ||
+                          state.isCancellingSession(parentID))
+                      ) {
+                        return
+                      }
+                      const fallback = toLocation(yield* InstanceRef, yield* WorkspaceRef)
+                      events.publishSync(
+                        SessionV1.Event.Error,
+                        {
+                          sessionID: input.sessionID,
+                          error: new NamedError.Unknown({
+                            message: Runner.safeCausePretty(cause),
+                            ref: RUNNER_INFRASTRUCTURE_ERROR_REF,
+                          }).toObject(),
+                        },
+                        fallback ? { location: fallback } : undefined,
+                      )
+                    }),
+                  ),
+                ),
+              )
+            }),
           )
-        : runLoop(input.sessionID, viewState)
+        : guardTurn(runLoop(input.sessionID, viewState))
       return yield* state.ensureRunning(
         input.sessionID,
         lastAssistant(input.sessionID),
@@ -2115,10 +2271,11 @@ const layer = Layer.effect(
     })
 
     /**
-     * Tells the parent how a subagent's run ended, then settles the delegation
-     * ledger. Cancelled runs say nothing: agent_stop sends its own notice, and a
+     * Tells the parent how a subagent's run ended once its subtree is quiet.
+     * Cancelled runs say nothing: agent_stop sends its own notice, and a
      * second one here would make two for one stop.
      */
+    // reportRunEnd with supervised S3 trackDelivery and pre-handoff error reporting
     const reportRunEnd = Effect.fn("SessionPrompt.reportRunEnd")(function* (
       child: Session.Info,
       parentID: SessionID,
@@ -2128,78 +2285,88 @@ const layer = Layer.effect(
       // No outcome: a message landed inside the run's last iteration and the
       // runner starts the next run straight away (#32). The child is not
       // stopping, so there is nothing to report yet; that run reports.
+      // passive tree activity replaces explicit delegation settlement events
       if (!outcome) return
-      const settled = events.publish(AgentEvent.Delegation, {
-        sessionID: child.id,
-        caller: parentID,
-        status: "settled",
-      })
-      if (outcome.kind === "cancelled") return yield* settled
-      // A stop with one of its own agents still running is not the end of the
-      // child's work either: that agent reports to it when it finishes, which
-      // wakes it again. The parent hears once the whole subtree is quiet — the
-      // rule Claude Code states as "stops with no live background children of
-      // its own".
-      if (yield* hasLiveDescendant(child.id)) return
-      // The summary's wording is owned here: the TUI displays it verbatim and
-      // never re-derives it from state or description.
-      const description = child.metadata?.[AgentManagement.METADATA_AGENT_DESCRIPTION] ?? child.title
-      const name = child.metadata?.[AgentManagement.METADATA_AGENT_NAME]
-      // Step S18: the run this report closes, from the record closed a moment
-      // ago. Without a closed record there is no number to claim (I6).
-      const ended = closed ? AgentRun.ended(closed) : undefined
-      const suffix = ended ? ` (run ${ended.number}, ended ${AgentRun.formatClock(ended.ended_at)})` : ""
-      const summary = `${outcome.kind === "completed" ? "Agent completed" : "Agent failed"}: ${description}${suffix}`
-      // Forked: the parent's run is awaited so that `settled` means the result
-      // has been read, and awaiting it here would keep the child busy for as
-      // long as the parent takes.
+      if (outcome.kind === "cancelled") return
+
+      const fallbackLocation = toLocation(yield* InstanceRef, yield* WorkspaceRef)
+      let handedOff = false
       yield* Effect.gen(function* () {
-        // Re-read the parent's identity at delivery time. Passing no model lets
-        // the parent's agent definition override and persist over its current
-        // model, and a variant captured when the child was created would revert
-        // a parent that switched mid-flight.
-        const parent = yield* sessions.get(parentID)
-        yield* prompt({
-          sessionID: parentID,
-          // Never fall back to the child's agent type. Doing so switches the
-          // parent to the subagent's definition and persists it — including
-          // that definition's model, which is how a subagent pinned to a broken
-          // model used to take its parent down. Omitting it lets
-          // createUserMessage pick the default agent, which is the right answer
-          // for a session that never bound one.
-          agent: parent.agent,
-          model: parent.model ? { providerID: parent.model.providerID, modelID: parent.model.id } : undefined,
-          variant: parent.model?.variant === "default" ? undefined : parent.model?.variant,
-          parts: [
-            {
-              type: "text",
-              synthetic: true,
-              text: AgentDelegation.renderOutput({
-                sessionID: child.id,
-                state: outcome.kind === "completed" ? "completed" : "error",
-                summary,
-                text: outcome.text,
-                ...(ended ? { run: ended.number, ended: AgentRun.formatInstant(ended.ended_at) } : {}),
-              }),
-              // The TUI renders one line from this metadata and never parses
-              // the model-facing text above. The sender is for the record of
-              // the parent's next run, which this report wakes (Step S13).
-              metadata: {
-                kind: AgentManagement.NOTIFICATION_METADATA_KIND,
-                summary,
-                sender: child.id,
-                ...(typeof name === "string" ? { sender_name: name } : {}),
-                ...(child.agent === undefined ? {} : { sender_agent: child.agent }),
+        // A stop with one of its own agents still running is not the end of the
+        // child's work either: that agent reports to it when it finishes, which
+        // wakes it again. The parent hears once the whole subtree is quiet.
+        if (yield* hasLiveDescendant(child.id)) return
+        const here = yield* InstanceState.context
+        const parent = yield* sessions.get(parentID).pipe(Effect.orDie)
+        const targetLocation = toTargetLocation(parent, here)
+        const description = child.metadata?.[AgentManagement.METADATA_AGENT_DESCRIPTION] ?? child.title
+        const name = child.metadata?.[AgentManagement.METADATA_AGENT_NAME]
+        const ended = closed ? AgentRun.ended(closed) : undefined
+        const suffix = ended ? ` (run ${ended.number}, ended ${AgentRun.formatClock(ended.ended_at)})` : ""
+        const summary = `${outcome.kind === "completed" ? "Agent completed" : "Agent failed"}: ${description}${suffix}`
+        const work = provideTargetInstance(
+          parent,
+          prompt({
+            sessionID: parentID,
+            agent: parent.agent,
+            model: parent.model ? { providerID: parent.model.providerID, modelID: parent.model.id } : undefined,
+            variant: parent.model?.variant === "default" ? undefined : parent.model?.variant,
+            parts: [
+              {
+                type: "text",
+                synthetic: true,
+                text: AgentDelegation.renderOutput({
+                  sessionID: child.id,
+                  state: outcome.kind === "completed" ? "completed" : "error",
+                  summary,
+                  text: outcome.text,
+                  ...(ended ? { run: ended.number, ended: AgentRun.formatInstant(ended.ended_at) } : {}),
+                }),
+                metadata: {
+                  kind: AgentManagement.NOTIFICATION_METADATA_KIND,
+                  summary,
+                  sender: child.id,
+                  ...(typeof name === "string" ? { sender_name: name } : {}),
+                  ...(child.agent === undefined ? {} : { sender_agent: child.agent }),
+                },
               },
-            },
-          ],
-        })
+            ],
+          }).pipe(
+            Effect.asVoid,
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterrupts(cause) && !Cause.hasDies(cause),
+              (cause) => Effect.logError("run-end notice failed", { "session.id": child.id, parentID, cause }),
+            ),
+          ),
+        )
+        yield* state.trackDelivery(parentID, work, targetLocation)
+        handedOff = true
       }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logError("run-end notice failed", { "session.id": child.id, parentID, cause }),
+        Effect.onError((cause) =>
+          Effect.gen(function* () {
+            if (handedOff) return
+            const owner = yield* DrainGuard.ActiveDrainOwner
+            if (
+              Cause.hasInterruptsOnly(cause) &&
+              (owner?.isExplicitlyCancelled?.() === true ||
+                state.isCancellingSession(child.id) ||
+                state.isCancellingSession(parentID))
+            ) {
+              return
+            }
+            events.publishSync(
+              SessionV1.Event.Error,
+              {
+                sessionID: child.id,
+                error: new NamedError.Unknown({
+                  message: Runner.safeCausePretty(cause),
+                  ref: RUNNER_INFRASTRUCTURE_ERROR_REF,
+                }).toObject(),
+              },
+              fallbackLocation ? { location: fallbackLocation } : undefined,
+            )
+          }),
         ),
-        Effect.ensuring(settled),
-        Effect.forkIn(scope, { startImmediately: true }),
       )
     })
 
@@ -2216,124 +2383,170 @@ const layer = Layer.effect(
       )
     })
 
+    // command with single S1a admission, T_shell boundary, and skipAdmission handoff
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
-      yield* Effect.logInfo("command", {
-        "session.id": input.sessionID,
-        command: input.command,
-        agent: input.agent,
-      })
-      const cmd = yield* commands.get(input.command)
-      if (!cmd) {
-        const available = (yield* commands.list()).map((c) => c.name)
-        const hint = available.length ? ` Available commands: ${available.join(", ")}` : ""
-        const error = new NamedError.Unknown({ message: `Command not found: "${input.command}".${hint}` })
-        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
-        throw error
-      }
-      const agentName = cmd.agent ?? input.agent
-
-      const raw = input.arguments.match(argsRegex) ?? []
-      const args = raw.map((arg) => arg.replace(quoteTrimRegex, ""))
-      const templateCommand = yield* Effect.promise(async () => cmd.template)
-
-      const placeholders = templateCommand.match(placeholderRegex) ?? []
-      let last = 0
-      for (const item of placeholders) {
-        const value = Number(item.slice(1))
-        if (value > last) last = value
-      }
-
-      const withArgs = templateCommand.replaceAll(placeholderRegex, (_, index) => {
-        const position = Number(index)
-        const argIndex = position - 1
-        if (argIndex >= args.length) return ""
-        if (position === last) return args.slice(argIndex).join(" ")
-        return args[argIndex]
-      })
-      const usesArgumentsPlaceholder = templateCommand.includes("$ARGUMENTS")
-      let template = withArgs.replaceAll("$ARGUMENTS", input.arguments)
-
-      if (placeholders.length === 0 && !usesArgumentsPlaceholder && input.arguments.trim()) {
-        template = template + "\n\n" + input.arguments
-      }
-
-      const shellMatches = ConfigMarkdown.shell(template)
-      if (shellMatches.length > 0) {
-        const cfg = yield* config.get()
-        const sh = Shell.preferred(cfg.shell)
-        const results = yield* Effect.promise(() =>
-          Promise.all(
-            shellMatches.map(async ([, cmd]) => (await Process.text([cmd], { shell: sh, nothrow: true })).text),
-          ),
-        )
-        let index = 0
-        template = template.replace(bashRegex, () => results[index++])
-      }
-      template = template.trim()
-
-      const taskModel = yield* Effect.gen(function* () {
-        if (cmd.model) return Provider.parseModel(cmd.model)
-        if (cmd.agent) {
-          const cmdAgent = yield* agents.get(cmd.agent)
-          if (cmdAgent?.model) return cmdAgent.model
+      const body = Effect.gen(function* () {
+        const checkCancelled = yield* state.getAdmissionCancelCheck(input.sessionID)
+        yield* Effect.logInfo("command", {
+          "session.id": input.sessionID,
+          command: input.command,
+          agent: input.agent,
+        })
+        const cmd = yield* commands.get(input.command)
+        if (!cmd) {
+          const available = (yield* commands.list()).map((c) => c.name)
+          const hint = available.length ? ` Available commands: ${available.join(", ")}` : ""
+          const error = new NamedError.Unknown({ message: `Command not found: "${input.command}".${hint}` })
+          yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+          DrainGuard.markHandledBusinessError(error)
+          throw error
         }
-        if (input.model) return Provider.parseModel(input.model)
-        return yield* currentModel(input.sessionID)
-      })
+        const agentName = cmd.agent ?? input.agent
 
-      yield* getModel(taskModel.providerID, taskModel.modelID, input.sessionID)
-
-      const agent = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
-      if (!agent) {
-        const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
-        const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
-        const error = new NamedError.Unknown({ message: `Agent not found: "${agentName}".${hint}` })
-        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
-        throw error
-      }
-
-      const templateParts = yield* resolvePromptParts(template)
-      const inputFiles = new Set(
-        input.parts?.filter((part) => new URL(part.url).protocol === "file:").map((part) => fileURLToPath(part.url)),
-      )
-      const uniqueTemplateParts = templateParts.filter(
-        (part) => part.type !== "file" || !inputFiles.has(fileURLToPath(part.url)),
-      )
-      const isSubtask = (agent.mode === "subagent" && cmd.subtask !== false) || cmd.subtask === true
-      const parts = isSubtask
-        ? [
-            {
-              type: "subtask" as const,
-              agent: agent.name,
-              description: cmd.description ?? "",
-              command: input.command,
-              model: { providerID: taskModel.providerID, modelID: taskModel.modelID },
-              prompt: templateParts.find((y) => y.type === "text")?.text ?? "",
+        const raw = input.arguments.match(argsRegex) ?? []
+        const args = raw.map((arg) => arg.replace(quoteTrimRegex, ""))
+        const templateCommand = yield* Effect.callback<string>((resume) => {
+          let settled = false
+          Promise.resolve(cmd.template).then(
+            (val) => {
+              if (settled) return
+              settled = true
+              resume(Effect.succeed(val))
             },
-          ]
-        : [...uniqueTemplateParts, ...(input.parts ?? [])]
+            (err) => {
+              if (settled) return
+              settled = true
+              resume(Effect.die(err))
+            },
+          )
+          return Effect.sync(() => {
+            settled = true
+          })
+        })
+        if (checkCancelled()) return yield* Effect.interrupt
 
-      const userAgent = isSubtask ? (input.agent ?? (yield* agents.defaultInfo()).name) : agent.name
-      const userModel = isSubtask
-        ? input.model
-          ? Provider.parseModel(input.model)
-          : yield* currentModel(input.sessionID)
-        : taskModel
+        const placeholders = templateCommand.match(placeholderRegex) ?? []
+        let last = 0
+        for (const item of placeholders) {
+          const value = Number(item.slice(1))
+          if (value > last) last = value
+        }
 
-      yield* plugin.trigger(
-        "command.execute.before",
-        { command: input.command, sessionID: input.sessionID, arguments: input.arguments },
-        { parts },
-      )
+        const withArgs = templateCommand.replaceAll(placeholderRegex, (_, index) => {
+          const position = Number(index)
+          const argIndex = position - 1
+          if (argIndex >= args.length) return ""
+          if (position === last) return args.slice(argIndex).join(" ")
+          return args[argIndex]
+        })
+        const usesArgumentsPlaceholder = templateCommand.includes("$ARGUMENTS")
+        let template = withArgs.replaceAll("$ARGUMENTS", input.arguments)
 
-      const result = yield* prompt({
-        sessionID: input.sessionID,
-        messageID: input.messageID,
-        model: userModel,
-        agent: userAgent,
-        parts,
-        variant: input.variant,
+        if (placeholders.length === 0 && !usesArgumentsPlaceholder && input.arguments.trim()) {
+          template = template + "\n\n" + input.arguments
+        }
+
+        const shellMatches = ConfigMarkdown.shell(template)
+        if (shellMatches.length > 0) {
+          const cfg = yield* Effect.suspend(() => (checkCancelled() ? Effect.interrupt : config.get()))
+          const sh = Shell.preferred(cfg.shell)
+          const results = yield* Effect.suspend(() =>
+            checkCancelled()
+              ? Effect.interrupt
+              : Effect.promise(async (signal) => {
+                  if (checkCancelled() || signal.aborted) return undefined
+                  return Promise.all(
+                    shellMatches.map(async ([, shellCmd]) => {
+                      if (checkCancelled() || signal.aborted) return ""
+                      return (await Process.text([shellCmd], { shell: sh, nothrow: true, abort: signal })).text
+                    }),
+                  )
+                }),
+          )
+          if (results === undefined || checkCancelled()) return yield* Effect.interrupt
+          let index = 0
+          template = template.replace(bashRegex, () => results[index++])
+        }
+        template = template.trim()
+
+        const taskModel = yield* Effect.gen(function* () {
+          if (cmd.model) return Provider.parseModel(cmd.model)
+          if (cmd.agent) {
+            const cmdAgent = yield* agents.get(cmd.agent)
+            if (cmdAgent?.model) return cmdAgent.model
+          }
+          if (input.model) return Provider.parseModel(input.model)
+          return yield* currentModel(input.sessionID)
+        })
+
+        yield* getModel(taskModel.providerID, taskModel.modelID, input.sessionID)
+
+        const agent = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
+        if (!agent) {
+          const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
+          const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
+          const error = new NamedError.Unknown({ message: `Agent not found: "${agentName}".${hint}` })
+          yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+          DrainGuard.markHandledBusinessError(error)
+          throw error
+        }
+
+        const templateParts = yield* resolvePromptParts(template)
+        const inputFiles = new Set(
+          input.parts?.filter((part) => new URL(part.url).protocol === "file:").map((part) => fileURLToPath(part.url)),
+        )
+        const uniqueTemplateParts = templateParts.filter(
+          (part) => part.type !== "file" || !inputFiles.has(fileURLToPath(part.url)),
+        )
+        const isSubtask = (agent.mode === "subagent" && cmd.subtask !== false) || cmd.subtask === true
+        const parts = isSubtask
+          ? [
+              {
+                type: "subtask" as const,
+                agent: agent.name,
+                description: cmd.description ?? "",
+                command: input.command,
+                model: { providerID: taskModel.providerID, modelID: taskModel.modelID },
+                prompt: templateParts.find((y) => y.type === "text")?.text ?? "",
+              },
+            ]
+          : [...uniqueTemplateParts, ...(input.parts ?? [])]
+
+        const userAgent = isSubtask ? (input.agent ?? (yield* agents.defaultInfo()).name) : agent.name
+        const userModel = isSubtask
+          ? input.model
+            ? Provider.parseModel(input.model)
+            : yield* currentModel(input.sessionID)
+          : taskModel
+
+        yield* Effect.suspend(() =>
+          checkCancelled()
+            ? Effect.interrupt
+            : plugin.trigger(
+                "command.execute.before",
+                { command: input.command, sessionID: input.sessionID, arguments: input.arguments },
+                { parts },
+              ),
+        )
+
+        return yield* Effect.suspend(() =>
+          checkCancelled()
+            ? Effect.interrupt
+            : promptImpl(
+                {
+                  sessionID: input.sessionID,
+                  messageID: input.messageID,
+                  model: userModel,
+                  agent: userAgent,
+                  parts,
+                  variant: input.variant,
+                },
+                undefined,
+                true,
+              ),
+        )
       })
+      const result = yield* state.withPromptAdmission(input.sessionID, input.messageID, body)
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
         sessionID: input.sessionID,

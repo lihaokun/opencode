@@ -30,6 +30,18 @@ const capture = () => {
     all: () => Stream.empty,
     durable: () => Stream.empty,
     listen: () => Effect.succeed(Effect.void),
+    publishSync: (definition, data, options) =>
+      ({
+        id: options?.id ?? EventV2.ID.create(),
+        ...(options?.metadata ? { metadata: options.metadata } : {}),
+        type: definition.type,
+        ...(options?.location ? { location: options.location } : {}),
+        data,
+      }) as EventV2.Payload<typeof definition>,
+    listenSync: () => () => {},
+    onPublishedSync: () => () => {},
+    onSequenceChange: () => () => {},
+    runOrderedSync: (run) => run(),
     project: () => Effect.void,
     replay: () => Effect.void,
     replayAll: () => Effect.succeed(undefined),

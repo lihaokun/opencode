@@ -15,8 +15,10 @@ function configData(input: unknown, tag: string): Record<string, unknown> | unde
   return undefined
 }
 
+// single-read stringField and side-effect-free bounded FormatErrorMessage
 function stringField(input: Record<string, unknown>, key: string): string | undefined {
-  return typeof input[key] === "string" ? input[key] : undefined
+  const value = input[key]
+  return typeof value === "string" ? value : undefined
 }
 
 function configIssues(input: Record<string, unknown>): ConfigIssue[] {
@@ -32,15 +34,27 @@ function configIssues(input: Record<string, unknown>): ConfigIssue[] {
     : []
 }
 
-export function FormatError(input: unknown): string | undefined {
+function formatErrorInner(
+  input: unknown,
+  setExitCode: boolean,
+  seen: WeakSet<object>,
+  maxDepth: number,
+  depth: number,
+): string | undefined {
+  if (depth > maxDepth) return undefined
+  if (typeof input === "object" && input !== null) {
+    if (seen.has(input)) return undefined
+    seen.add(input)
+  }
+
   if (input instanceof Error && isRecord(input.cause) && "body" in input.cause) {
-    const formatted = FormatError(input.cause.body)
+    const formatted = formatErrorInner(input.cause.body, setExitCode, seen, maxDepth, depth + 1)
     if (formatted) return formatted
   }
 
   // CliError: domain failure surfaced from an effectCmd handler via fail("...")
   if (isTaggedError(input, "CliError")) {
-    if (typeof input.exitCode === "number") process.exitCode = input.exitCode
+    if (setExitCode && typeof input.exitCode === "number") process.exitCode = input.exitCode
     return stringField(input, "message") ?? ""
   }
 
@@ -123,6 +137,19 @@ export function FormatError(input: unknown): string | undefined {
     return ""
   }
   return undefined
+}
+
+export function FormatError(input: unknown): string | undefined {
+  return formatErrorInner(input, true, new WeakSet(), Number.POSITIVE_INFINITY, 0)
+}
+
+export function FormatErrorMessage(input: unknown): string | undefined {
+  try {
+    const result = formatErrorInner(input, false, new WeakSet(), 32, 0)
+    return typeof result === "string" ? result : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export function FormatUnknownError(input: unknown): string {
